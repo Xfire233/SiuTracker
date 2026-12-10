@@ -7,6 +7,7 @@ import {
   extractTimeHm,
   resolveDue,
 } from './time';
+import { isTaskClosed } from './tree';
 import type { AppState, Task } from './types';
 
 const DEFAULT_TIMED_DURATION_MIN = 60;
@@ -136,7 +137,7 @@ function buildPushItem(
 export function projectCalendarPushItems(tasks: Readonly<Record<string, Task>>): CalendarPushItem[] {
   const items: CalendarPushItem[] = [];
   for (const task of Object.values(tasks)) {
-    if (task.deletedAt !== null || task.status === 'done') continue;
+    if (task.deletedAt !== null || isTaskClosed(task.status)) continue;
     if (task.scheduledAt !== null) {
       items.push(buildPushItem(task, task.scheduledAt, task.scheduledEndAt, task.scheduledHasTime));
       continue;
@@ -176,7 +177,7 @@ export function projectWidgetSummary(
   const live = Object.values(state.tasks).filter((t) => t.deletedAt === null);
   const inboxCount = live.filter((t) => t.status === 'inbox').length;
   const focused = live
-    .filter((t) => t.status !== 'done' && t.isFocused)
+    .filter((t) => !isTaskClosed(t.status) && t.isFocused)
     .sort(
       (a, b) =>
         (a.focusOrder ?? Number.MAX_SAFE_INTEGER) - (b.focusOrder ?? Number.MAX_SAFE_INTEGER) ||

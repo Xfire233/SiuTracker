@@ -1,3 +1,4 @@
+import { isDateSkippedByRecurrence } from './recurrence';
 import { extractTimeHm, parseYmd, resolveDue } from './time';
 import type { ScheduledReminder, Task } from './types';
 
@@ -11,16 +12,99 @@ export function parseLocalDateTimeMs(ymd: string, timeHm: string): number | null
   return new Date(parts.year, parts.month - 1, parts.day, h, min, 0, 0).getTime();
 }
 
-export function getTaskReminderMs(task: Task, defaultDateReminderTime: string | null): number | null {
-  if (task.deletedAt !== null || task.status === 'done') return null;
+export function normalizeReminderOffsets(raw: readonly number[] | null | undefined): number[] {
+  if (!Array.isArray(raw)) return [];
+  return [
+    ...new Set(
+      raw
+        .filter((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 43200)
+        .map((n) => (n === 0 ? 0 : n)),
+    ),
+  ]
+    .sort((a, b) => a - b)
+    .slice(0, 6);
+}
+
+export function formatReminderOffsetLabel(offsetMinutes: number): string {
+  if (offsetMinutes <= 0) return '已到时间';
+  if (offsetMinutes < 60) return `${offsetMinutes} 分钟后到期`;
+  if (offsetMinutes % 1440 === 0) return `${offsetMinutes / 1440} 天后到期`;
+  if (offsetMinutes % 60 === 0) return `${offsetMinutes / 60} 小时后到期`;
+  return `${Math.floor(offsetMinutes / 60)} 小时 ${offsetMinutes % 60} 分钟后到期`;
+}
+
+function compareReminder(a: ScheduledReminder, b: ScheduledReminder): number {
+  return (
+    a.fireAtMs - b.fireAtMs ||
+    a.taskId.localeCompare(b.taskId) ||
+    (a.offsetMinutes ?? 0) - (b.offsetMinutes ?? 0)
+  );
+}
+
+export function getTaskReminders(task: Task, defaultDateReminderTime: string | null): ScheduledReminder[] {
+  if (
+    task.deletedAt !== null ||
+    task.status === 'done' ||
+    task.status === 'abandoned' ||
+    task.nonCompletable === true
+  ) {
+    return [];
+  }
+
+  let snoozeMs: number | null = null;
+  if (typeof task.snoozedUntil === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(task.snoozedUntil)) {
+    snoozeMs = parseLocalDateTimeMs(task.snoozedUntil.slice(0, 10), task.snoozedUntil.slice(11, 16));
+  }
+
+  let dueMs: number | null = null;
   const due = resolveDue(task);
-  if (!due) return null;
-  const ymd = due.value.slice(0, 10);
-  const hm = due.hasTime
-    ? extractTimeHm(due.value, true)
-    : (task.reminderTime ?? defaultDateReminderTime);
-  if (!hm) return null;
-  return parseLocalDateTimeMs(ymd, hm);
+  if (due) {
+    const ymd = due.value.slice(0, 10);
+    if (!isDateSkippedByRecurrence(ymd, task.recurrence)) {
+      const hm = due.hasTime
+        ? extractTimeHm(due.value, true)
+        : (task.reminderTime ?? defaultDateReminderTime);
+      if (hm) {
+        dueMs = parseLocalDateTimeMs(ymd, hm);
+      }
+    }
+  }
+
+  const entries: ScheduledReminder[] = [];
+  if (snoozeMs !== null) {
+    entries.push({
+      taskId: task.id,
+      title: task.title,
+      fireAtMs: snoozeMs,
+      dueLabel: '稍后提醒',
+      offsetMinutes: 0,
+      isSnooze: true,
+    });
+  }
+
+  if (dueMs !== null) {
+    const normalized = normalizeReminderOffsets(task.reminderOffsets);
+    const offsets = normalized.length > 0 ? normalized : [0];
+    for (const offset of offsets) {
+      const fireAtMs = dueMs - offset * 60_000;
+      if (snoozeMs !== null && fireAtMs <= snoozeMs) continue;
+      entries.push({
+        taskId: task.id,
+        title: task.title,
+        fireAtMs,
+        dueLabel: formatReminderOffsetLabel(offset),
+        offsetMinutes: offset,
+      });
+    }
+  }
+
+  entries.sort((a, b) => a.fireAtMs - b.fireAtMs || (a.offsetMinutes ?? 0) - (b.offsetMinutes ?? 0));
+  return entries;
+}
+
+export function getTaskReminderMs(task: Task, defaultDateReminderTime: string | null): number | null {
+  const entries = getTaskReminders(task, defaultDateReminderTime);
+  return entries.length > 0 ? entries[0]!.fireAtMs : null;
 }
 
 export function computeNextReminder(
@@ -30,11 +114,11 @@ export function computeNextReminder(
 ): ScheduledReminder | null {
   let best: ScheduledReminder | null = null;
   for (const task of Object.values(tasks)) {
-    const fireAtMs = getTaskReminderMs(task, defaultDateReminderTime);
-    if (fireAtMs === null || fireAtMs <= nowMs) continue;
-    if (best === null || fireAtMs < best.fireAtMs) {
-      const due = resolveDue(task)!;
-      best = { taskId: task.id, title: task.title, fireAtMs, dueLabel: due.value };
+    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
+      if (rem.fireAtMs <= nowMs) continue;
+      if (best === null || compareReminder(rem, best) < 0) {
+        best = rem;
+      }
     }
   }
   return best;
@@ -48,14 +132,13 @@ export function findDueReminders(
 ): ScheduledReminder[] {
   const hits: ScheduledReminder[] = [];
   for (const task of Object.values(tasks)) {
-    const fireAtMs = getTaskReminderMs(task, defaultDateReminderTime);
-    if (fireAtMs === null) continue;
-    if (fireAtMs > sinceMs && fireAtMs <= nowMs) {
-      const due = resolveDue(task)!;
-      hits.push({ taskId: task.id, title: task.title, fireAtMs, dueLabel: due.value });
+    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
+      if (rem.fireAtMs > sinceMs && rem.fireAtMs <= nowMs) {
+        hits.push(rem);
+      }
     }
   }
-  hits.sort((a, b) => a.fireAtMs - b.fireAtMs || a.taskId.localeCompare(b.taskId));
+  hits.sort(compareReminder);
   return hits;
 }
 
@@ -69,11 +152,11 @@ export function listUpcomingReminders(
   if (limit <= 0) return [];
   const upcoming: ScheduledReminder[] = [];
   for (const task of Object.values(tasks)) {
-    const fireAtMs = getTaskReminderMs(task, defaultDateReminderTime);
-    if (fireAtMs === null || fireAtMs <= nowMs) continue;
-    const due = resolveDue(task)!;
-    upcoming.push({ taskId: task.id, title: task.title, fireAtMs, dueLabel: due.value });
+    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
+      if (rem.fireAtMs <= nowMs) continue;
+      upcoming.push(rem);
+    }
   }
-  upcoming.sort((a, b) => a.fireAtMs - b.fireAtMs || a.taskId.localeCompare(b.taskId));
+  upcoming.sort(compareReminder);
   return upcoming.slice(0, limit);
 }

@@ -4,7 +4,7 @@ import { isDueOverdue, resolveDue } from './time';
 import { getBreadcrumb } from './tree';
 import type { AppState, EffectivePriority, Task } from './types';
 
-export type AiScenario = 'inbox-triage' | 'capture-breakdown' | 'qa-focus';
+export type AiScenario = 'inbox-triage' | 'capture-breakdown' | 'qa-focus' | 'board-design';
 
 export interface AiContextStats {
   scenario: AiScenario;
@@ -27,7 +27,7 @@ const PRIO_RANK: Readonly<Record<EffectivePriority, number>> = {
   none: 0,
 };
 
-const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTracker 只有单一递归实体 Task（既可是单条待办也可包含子 Task），状态仅 inbox / active / done，无 Project/Folder/Waiting/Someday。
+const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTracker 只有单一递归实体 Task（既可是单条待办也可包含子 Task），状态仅 inbox / active / done / abandoned（不再做），无 Project/Folder/Waiting/Someday。
 优先级（inherit / none / low / medium / high / urgent）与日期严格正交：无日期的高优/紧急 Task 是一等公民，切勿催填或编造日期。
 请始终返回严格 JSON（不要输出多余前缀），格式如下：
 {
@@ -36,8 +36,8 @@ const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTr
   "operations": [
     // 如仅回答问题无需改动，返回空数组 []
     // 允许的 op（绝不编造不存在的 taskId；不可彻底删除）：
-    // {"op":"create_task","tempId":"t1","parentId":null,"parentTempId":"t0","title":"...","note":"","status":"active","priority":"inherit","isFocused":false,"scheduledAt":"YYYY-MM-DD 或 YYYY-MM-DDTHH:mm","dueAt":null,"tagNames":["标签"]}
-    // {"op":"update_task","taskId":"...","patch":{"title":"...","priority":"high","isFocused":true,"scheduledAt":"...","dueAt":"...","note":"..."},"tagNames":["追加标签"]}
+    // {"op":"create_task","tempId":"t1","parentId":null,"parentTempId":"t0","title":"...","note":"","status":"active","priority":"inherit","isFocused":false,"isList":false,"nonCompletable":false,"scheduledAt":"YYYY-MM-DD 或 YYYY-MM-DDTHH:mm","dueAt":null,"tagNames":["标签"]}
+    // {"op":"update_task","taskId":"...","patch":{"title":"...","priority":"high","isFocused":true,"isList":false,"nonCompletable":false,"scheduledAt":"...","dueAt":"...","note":"..."},"tagNames":["追加标签"]}
     // {"op":"move_task","taskId":"...","newParentId":"...|null","targetScope":"active"}
     // {"op":"triage_inbox","taskId":"...","targetParentId":"...|null","addTagNames":["标签"],"priority":"medium","isFocused":false,"scheduledAt":"..."}
     // {"op":"toggle_done","taskId":"...","stopRecurrence":false}
@@ -45,7 +45,16 @@ const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTr
     // {"op":"create_tag","name":"标签名"}
   ]
 }
-仅修改用户请求直接涉及的条目；涉及父子拆解时可用 tempId 与 parentTempId 一次建立层级。`;
+仅修改用户请求直接涉及的条目；涉及父子拆解时可用 tempId 与 parentTempId 一次建立层级。
+可选字段：isList(boolean，声明为可容纳子任务的清单；有子任务时自动为 true)；recurrence 可配 skipWeekdays(0=周日..6=周六，最多6天) 与 skipDates(["YYYY-MM-DD"]) 跳过特定星期或日期。`;
+
+const BOARD_DESIGN_CONTRACT = `【自定义视图 / 看板设计扩展】
+当用户需要创建看板、四象限、流程阶段列或主题聚合页时，可使用 create_custom_page（可先搭配 create_tag 或 create_task）：
+- {"op":"create_custom_page","title":"页面标题(<=40字)","icon":"dashboard","layout":"stack|grid-2","pinToNav":false,"addToMenu":true,"sections":[{"title":"分区标题","source":{"kind":"all-active|focus|inbox|tag|parent","tagId":"...","tagName":"标签名","parentId":"...","parentTempId":"t0"},"filter":{"statuses":["active"],"priorities":["urgent","high"],"dueState":"any|has-due|no-due|overdue|today|week|due-soon|later-or-none","dateState":"any|has-date|no-date","focusedOnly":false,"pinnedOnly":false,"leavesOnly":false,"tagMatch":"any|all","tagIds":[],"tagNames":[],"query":""},"presentation":"list|board|agenda","boardDimension":"priority|tag|due-bucket|parent","boardParentId":"...|null","boardParentTempId":"t0","sort":"manual|priority|due"}]}
+设计原则：
+1. 优先复用已有标签或容器（isList/nonCompletable: true 的待办）。若需流程阶段列（如「待处理 / 进行中 / 已完成」），可先 create_task 建父容器（设 "nonCompletable":true 与 "tempId":"board_root"）及各阶段子列（parentTempId:"board_root"，同样设 "nonCompletable":true），再用 create_custom_page 的分区设 presentation:"board"、boardDimension:"parent"、boardParentTempId:"board_root"。
+2. 四象限等宫格对比页可用 layout:"grid-2" 搭配多个 list 分区（常用 leavesOnly:true + priorities + dueState）。
+3. 主题/标签聚合可直接用 source.kind:"tag" + tagName 或 filter.tagNames（支持自动建标签）；日程流可用 presentation:"agenda"。`;
 
 function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso: string, tagNameById: Map<string, string>) {
   const eff = resolveEffectivePriority(task.id, state.tasks).value;
@@ -62,6 +71,8 @@ function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso:
     ...(task.scheduledAt ? { scheduledAt: task.scheduledAt } : {}),
     ...(task.scheduledEndAt ? { scheduledEndAt: task.scheduledEndAt } : {}),
     ...(due ? { due: due.value, ...(isDueOverdue(due, todayYmd, nowLocalIso) ? { overdue: true } : {}) } : {}),
+    ...(task.isList ? { isList: true } : {}),
+    ...(task.nonCompletable ? { nonCompletable: true } : {}),
     ...(task.tagIds.length > 0 ? { tags: task.tagIds.map((id) => tagNameById.get(id)).filter(Boolean) } : {}),
     ...(task.note ? { note: task.note.slice(0, 140) } : {}),
   };
@@ -94,8 +105,8 @@ export function buildAiScenarioContext(input: {
       .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
       .slice(0, 50)
       .map((t) => compactTask(state, t, todayYmd, nowLocalIso, tagNameById));
-    const candidateParents = live
-      .filter((t) => t.status === 'active' && t.parentId === null)
+    const activeLists = live.filter((t) => t.status === 'active' && t.isList === true);
+    const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
       .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
       .slice(0, 35)
       .map((t) => ({ id: t.id, title: t.title }));
@@ -131,8 +142,8 @@ export function buildAiScenarioContext(input: {
         instruction: input.userPrompt.trim() || '请将该待办拆解为可执行、粒度适中的子 Task 树（通过 create_task 挂在该 parentId 下，可用 tempId 建多层）。',
       };
     } else {
-      const candidateParents = live
-        .filter((t) => t.status === 'active' && t.parentId === null)
+      const activeLists = live.filter((t) => t.status === 'active' && t.isList === true);
+      const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
         .slice(0, 25)
         .map((t) => ({ id: t.id, title: t.title }));
@@ -145,9 +156,48 @@ export function buildAiScenarioContext(input: {
         instruction: input.userPrompt.trim(),
       };
     }
+  } else if (scenario === 'board-design') {
+    const containers = live
+      .filter((t) => t.status !== 'done' && t.status !== 'abandoned' && (t.parentId === null || t.isList === true || t.nonCompletable === true))
+      .sort(
+        (a, b) =>
+          (a.nonCompletable ? 0 : a.isList ? 1 : 2) - (b.nonCompletable ? 0 : b.isList ? 1 : 2) ||
+          a.order - b.order ||
+          a.id.localeCompare(b.id),
+      )
+      .slice(0, 40)
+      .map((t) => ({
+        id: t.id,
+        parentId: t.parentId,
+        title: t.title,
+        isList: t.isList === true || t.nonCompletable === true,
+        nonCompletable: t.nonCompletable === true,
+      }));
+    const customPages = state.viewConfig.customPages.map((p) => ({
+      id: p.id,
+      title: p.title,
+      layout: p.layout ?? 'stack',
+      sections: p.sections.map((s) => ({
+        title: s.title,
+        presentation: s.presentation,
+        sourceKind: s.source.kind,
+        ...(s.boardDimension ? { boardDimension: s.boardDimension } : {}),
+      })),
+    }));
+    sentTaskCount = containers.length;
+    payload = {
+      scenario: 'board-design',
+      today: todayYmd,
+      containers,
+      tags: tagPayload,
+      customPages,
+      instruction:
+        input.userPrompt.trim() ||
+        '请结合现有分类容器、标签与已建页面，设计一个清晰好用的自定义看板或聚合页面（使用 create_custom_page，必要时搭配 create_tag 或 nonCompletable 阶段列）。',
+    };
   } else {
     const incomplete = live
-      .filter((t) => t.status !== 'done')
+      .filter((t) => t.status !== 'done' && t.status !== 'abandoned')
       .sort((a, b) => {
         if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1;
         const pa = PRIO_RANK[resolveEffectivePriority(a.id, state.tasks).value];
@@ -171,15 +221,17 @@ export function buildAiScenarioContext(input: {
     };
   }
 
+  const systemPrompt =
+    scenario === 'board-design' ? `${RESPONSE_CONTRACT}\n\n${BOARD_DESIGN_CONTRACT}` : RESPONSE_CONTRACT;
   const userMessage = JSON.stringify(payload);
   return {
-    systemPrompt: RESPONSE_CONTRACT,
+    systemPrompt,
     userMessage,
     stats: {
       scenario,
       taskCount: sentTaskCount,
       tagCount: activeTags.length,
-      approxChars: RESPONSE_CONTRACT.length + userMessage.length,
+      approxChars: systemPrompt.length + userMessage.length,
     },
   };
 }

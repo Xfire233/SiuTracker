@@ -8,6 +8,22 @@
     { id: 'inbox-triage', label: '收集箱整理' },
     { id: 'capture-breakdown', label: '创建 / 拆解' },
     { id: 'qa-focus', label: '问答与焦点' },
+    { id: 'board-design', label: '设计看板' },
+  ];
+
+  const BOARD_DESIGN_STARTERS: readonly { label: string; prompt: string }[] = [
+    {
+      label: '按阶段建研发看板',
+      prompt: '请帮我设计一个研发流程看板，包含待评估、开发中、提测、已上线四列',
+    },
+    {
+      label: '工作四象限视图',
+      prompt: '请为我的「工作」清单设计一个双列宫格的重要×紧急四象限页面',
+    },
+    {
+      label: '本周推进总览',
+      prompt: '请设计一个包含今日焦点、本周截止和无日期高优待办的总览页面',
+    },
   ];
 
   let sessionKeyInput = $state('');
@@ -28,6 +44,9 @@
       return targetTask
         ? '补充拆解要求（例如：拆成 3–5 个可执行子步骤；留空则直接拆解该待办）…'
         : '用自然语言描述要创建的待办或层级计划（例如：准备下周产品评审，包含收集反馈、整理大纲、制作演示）…';
+    }
+    if (aiController.scenario === 'board-design') {
+      return '描述想设计的看板或页面视图（例如：按阶段建研发看板、工作四象限、本周推进总览）…';
     }
     return '输入待办相关问题或调度需求（例如：今天优先做哪 3 件事？留空则推荐今日焦点）…';
   });
@@ -110,6 +129,19 @@
       </label>
     {/if}
 
+    {#if aiController.scenario === 'board-design'}
+      <m3e-chip-set aria-label="看板设计快捷模板">
+        {#each BOARD_DESIGN_STARTERS as starter (starter.label)}
+          <m3e-assist-chip
+            disabled={aiController.busy}
+            onclick={() => (aiController.prompt = starter.prompt)}
+          >
+            {starter.label}
+          </m3e-assist-chip>
+        {/each}
+      </m3e-chip-set>
+    {/if}
+
     <div class="field-group">
       <label class="sr-only" for="ai-prompt-input">向 AI 助手提问或下达指令</label>
       <textarea
@@ -165,7 +197,7 @@
         <div class="ai-proposal-head">
           <div>
             <strong>{prop.summary}</strong>
-            <div class="trash-meta">共 {prop.diffs.length} 项变更，确认后支持单次撤销</div>
+            <div class="trash-meta">共 {prop.diffs.length} 项修改，确认后可一键撤销</div>
           </div>
         </div>
 
@@ -183,7 +215,7 @@
           <div class="ai-staleness-banner" role="alert">
             <div class="ai-warning-head">
               <Icon name="warning" size={16} />
-              <strong>以下目标在生成提案后发生变更，已阻止直接应用：</strong>
+              <strong>以下待办刚才有改动，已暂停应用：</strong>
             </div>
             <ul class="ics-warn-list">
               {#each aiController.staleness.reasons as reason, idx (idx)}
@@ -232,7 +264,7 @@
             size="small"
             onclick={() => aiController.discardProposal()}
           >
-            放弃提案
+            放弃修改
           </m3e-button>
           <m3e-button
             variant="filled"

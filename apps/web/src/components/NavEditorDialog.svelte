@@ -23,7 +23,7 @@
 
   let activeTasks = $derived(
     Object.values(store.state.tasks)
-      .filter((t) => t.deletedAt === null)
+      .filter((t) => t.deletedAt === null && Boolean(t.isList || t.nonCompletable))
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)),
   );
 
@@ -37,7 +37,7 @@
     if (!pickedTagId && store.tags[0]) {
       pickedTagId = store.tags[0].id;
     }
-    if (!pickedTaskId && activeTasks[0]) {
+    if ((!pickedTaskId || !activeTasks.some((t) => t.id === pickedTaskId)) && activeTasks[0]) {
       pickedTaskId = activeTasks[0].id;
     }
   });
@@ -81,7 +81,7 @@
   open={store.navEditorOpen}
   onclosed={() => (store.navEditorOpen = false)}
 >
-  <span slot="header">编辑导航与菜单</span>
+  <span slot="header">编辑底栏与菜单</span>
   <div class="detail-body">
     <m3e-segmented-button aria-label="选择要编辑的区域">
       <m3e-button-segment value="desktop" checked={tab === 'desktop'} onclick={() => (tab = 'desktop')}>
@@ -91,7 +91,7 @@
         移动底栏
       </m3e-button-segment>
       <m3e-button-segment value="menu" checked={tab === 'menu'} onclick={() => (tab = 'menu')}>
-        常驻菜单
+        「更多」菜单
       </m3e-button-segment>
     </m3e-segmented-button>
 
@@ -111,7 +111,7 @@
             <m3e-icon-button
               size="extra-small"
               disabled={idx === 0}
-              aria-label="上移槽位"
+              aria-label="上移入口"
               onclick={() => store.moveNavSlot(tab as NavSurface, entry.id, -1)}
             >
               <Icon name="arrowUpward" size={16} />
@@ -119,13 +119,13 @@
             <m3e-icon-button
               size="extra-small"
               disabled={idx === slots.length - 1}
-              aria-label="下移槽位"
+              aria-label="下移入口"
               onclick={() => store.moveNavSlot(tab as NavSurface, entry.id, 1)}
             >
               <Icon name="arrowDownward" size={16} />
             </m3e-icon-button>
             {#if entry.kind === 'persistent-menu'}
-              <span class="expand-slot" title="常驻菜单按钮不可删除">
+              <span class="expand-slot" title="「更多」菜单按钮不可删除">
                 <Icon name="lock" size={15} />
               </span>
             {:else}
@@ -143,7 +143,7 @@
 
       <div class="triage-actions">
         <m3e-button variant="outlined" size="extra-small" onclick={() => store.clearNavSurface(tab as NavSurface)}>
-          清空可移除槽位
+          清空可移除项
         </m3e-button>
         <m3e-button variant="text" size="extra-small" onclick={() => store.resetNavSurface(tab as NavSurface)}>
           恢复此栏默认
@@ -240,7 +240,7 @@
           <option value="action">快捷动作（新建待办）</option>
           <option value="page">自定义页面</option>
           <option value="tag">标签</option>
-          <option value="task">任意待办 / 列表</option>
+          <option value="task">任意待办 / 清单</option>
         </select>
 
         {#if addKind === 'builtin'}
@@ -264,7 +264,7 @@
             {/each}
           </select>
         {:else}
-          <select class="native-input" aria-label="选择待办" bind:value={pickedTaskId}>
+          <select class="native-input" aria-label="选择待办或清单" bind:value={pickedTaskId}>
             {#each activeTasks as t (t.id)}
               <option value={t.id}>{t.title}</option>
             {/each}
@@ -283,7 +283,7 @@
       <div>
         <m3e-button variant="filled" size="small" onclick={addEntry}>
           <Icon slot="icon" name="add" size={18} />
-          添加到{tab === 'desktop' ? '桌面侧栏' : tab === 'mobile' ? '移动底栏' : '菜单'}
+          添加到{tab === 'desktop' ? '桌面侧栏' : tab === 'mobile' ? '移动底栏' : '「更多」菜单'}
         </m3e-button>
       </div>
     </div>

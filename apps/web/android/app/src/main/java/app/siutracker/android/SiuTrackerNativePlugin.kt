@@ -375,6 +375,37 @@ class SiuTrackerNativePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun peekReminderActions(call: PluginCall) {
+        val items = CaptureQueueStore.peekReminderActions(context)
+        val arr = JSArray()
+        for (item in items) {
+            arr.put(
+                JSObject().apply {
+                    put("id", item.id)
+                    put("taskId", item.taskId)
+                    put("action", item.action)
+                    if (item.snoozedUntilIso != null) put("snoozedUntilIso", item.snoozedUntilIso)
+                    else put("snoozedUntilIso", JSObject.NULL)
+                    put("createdAtIso", item.createdAtIso)
+                },
+            )
+        }
+        call.resolve(JSObject().put("items", arr))
+    }
+
+    @PluginMethod
+    fun ackReminderActions(call: PluginCall) {
+        val raw = call.getArray("ids") ?: JSArray()
+        val ids = LinkedHashSet<String>()
+        for (i in 0 until raw.length()) {
+            val id = raw.optString(i, "")
+            if (id.isNotBlank()) ids.add(id)
+        }
+        CaptureQueueStore.ackReminderActions(context, ids)
+        call.resolve()
+    }
+
+    @PluginMethod
     fun updateWidgetSummary(call: PluginCall) {
         val focusCount = call.getInt("focusCount") ?: 0
         val inboxCount = call.getInt("inboxCount") ?: 0

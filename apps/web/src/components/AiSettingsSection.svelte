@@ -8,7 +8,7 @@
   const isNative = isAndroidNative();
 
   const PROVIDER_OPTIONS: readonly { value: AiProvider; label: string }[] = [
-    { value: 'openai-compatible', label: 'OpenAI 兼容' },
+    { value: 'openai-compatible', label: 'OpenAI 兼容（通用）' },
     { value: 'anthropic', label: 'Anthropic' },
     { value: 'gemini', label: 'Gemini' },
   ];
@@ -69,7 +69,7 @@
       }
       apiKeyInput = '';
       statusError = false;
-      statusMessage = '已保存 AI 配置。';
+      statusMessage = '已保存 AI 设置。';
     } finally {
       saving = false;
     }
@@ -96,7 +96,7 @@
       await aiController.clearSecret();
       apiKeyInput = '';
       statusError = false;
-      statusMessage = '已清除本机 AI 密钥（未影响 WebDAV 同步凭据）。';
+      statusMessage = '已清除本机 AI 密钥（不会影响网盘同步）。';
     } finally {
       clearing = false;
     }
@@ -106,23 +106,23 @@
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
     <div class="detail-section-head">
-      <h2 class="settings-heading">AI 助手（自定义模型端点）</h2>
+      <h2 class="settings-heading">AI 助手</h2>
       <span class="meta-pill">
         <Icon name="autoAwesome" size={14} />
-        {aiController.enabled ? '已启用' : '默认关闭'}
+        {aiController.enabled ? '已开启' : '已关闭'}
       </span>
     </div>
 
     <div class="setting-row ai-toggle-row">
       <div class="setting-copy">
-        <span class="setting-label">启用应用内 AI 助手</span>
+        <span class="setting-label">开启 AI 助手</span>
         <span class="setting-desc">
-          默认严格关闭；关闭时界面不显示任何 AI 入口。API Key 仅保留在本机，绝不导出或经 WebDAV 同步；浏览器直连需模型服务端允许 CORS（Android 原生端经 OkHttp 直连无此限制）。
+          填入你自己的大模型服务地址和密钥，就能用 AI 帮忙整理收集箱、拆解任务和生成页面。关闭后会隐藏页面上的 AI 入口，不会消耗任何额度；所有修改都会先给你预览确认，不会擅自改动数据。密钥仅保存在本机，不会导出或同步；网页版连接部分接口可能受浏览器限制，手机 App 可直接连接。
         </span>
       </div>
       <m3e-switch
         checked={enabled}
-        aria-label="启用应用内 AI 助手"
+        aria-label="开启 AI 助手"
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
           void handleToggleEnabled(Boolean(el.checked));
@@ -135,10 +135,10 @@
     <div class="dialog-stack">
       <div class="time-grid-2">
         <label class="field-group">
-          <span>模型协议通道</span>
+          <span>接口格式</span>
           <select
             class="native-input"
-            aria-label="模型协议通道"
+            aria-label="接口格式"
             value={provider}
             onchange={(e) => handleProviderChange((e.currentTarget as HTMLSelectElement).value as AiProvider)}
           >
@@ -160,7 +160,7 @@
       </div>
 
       <label class="field-group">
-        <span>Base URL</span>
+        <span>服务地址</span>
         <input
           class="native-input"
           type="url"
@@ -170,12 +170,12 @@
       </label>
 
       <label class="field-group">
-        <span>API Key</span>
+        <span>密钥（API Key）</span>
         <input
           class="native-input"
           type="password"
           autocomplete="off"
-          placeholder={aiController.hasSavedSecret ? '已保存，留空保持不变' : '输入 API Key（不会写入导出或同步数据）'}
+          placeholder={aiController.hasSavedSecret ? '已保存密钥，不改请留空' : '输入密钥（不会导出或同步到网盘）'}
           bind:value={apiKeyInput}
         />
       </label>
@@ -191,7 +191,7 @@
               checked={secretMode === 'local'}
               onchange={() => (secretMode = 'local')}
             />
-            <span>设备安全存储（Android Keystore 加密，推荐）</span>
+            <span>加密保存在本机安全空间（推荐）</span>
           </label>
           <label class="ai-radio-option">
             <input
@@ -201,7 +201,7 @@
               checked={secretMode === 'session'}
               onchange={() => (secretMode = 'session')}
             />
-            <span>仅本次会话（内存，退出后清除）</span>
+            <span>仅本次打开有效（关闭应用后清除）</span>
           </label>
         {:else}
           <label class="ai-radio-option">
@@ -212,7 +212,7 @@
               checked={secretMode === 'session'}
               onchange={() => (secretMode = 'session')}
             />
-            <span>仅本次会话（内存，刷新后清除，推荐）</span>
+            <span>仅本次打开有效（关闭或刷新页面后清除，推荐）</span>
           </label>
           <label class="ai-radio-option">
             <input
@@ -222,16 +222,16 @@
               checked={secretMode === 'local'}
               onchange={() => (secretMode = 'local')}
             />
-            <span>记住在本机浏览器（localStorage 明文，风险自担）</span>
+            <span>保存在当前浏览器（安全性较低，公共电脑勿选）</span>
           </label>
 
           {#if secretMode === 'local'}
             <div class="ai-risk-callout" role="note">
-              <strong>浏览器明文存储提醒：</strong>
-              <span><code>localStorage</code> 中的内容可被同源脚本或浏览器扩展读取，仅建议在个人受信任设备上使用。</span>
+              <strong>安全提醒：</strong>
+              <span>选择此方式时，密钥会明文存在当前浏览器里，可能被浏览器扩展或页面脚本读取，建议仅在自己的个人设备上使用。</span>
               <label class="ai-checkbox-row">
                 <input type="checkbox" bind:checked={webLocalRiskAccepted} />
-                <span>我已了解浏览器明文存储风险，仅在受信任设备启用</span>
+                <span>我已了解密钥会明文存在当前浏览器里的风险，仅在个人受信任设备上使用</span>
               </label>
             </div>
           {/if}
@@ -246,7 +246,7 @@
           onclick={() => void handleSave()}
         >
           <Icon slot="icon" name="check" size={18} />
-          {saving ? '保存中…' : '保存配置'}
+          {saving ? '保存中…' : '保存设置'}
         </m3e-button>
 
         <m3e-button

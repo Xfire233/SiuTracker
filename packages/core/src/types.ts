@@ -1,4 +1,4 @@
-export type TaskStatus = 'inbox' | 'active' | 'done';
+export type TaskStatus = 'inbox' | 'active' | 'done' | 'abandoned';
 
 export type EffectivePriority = 'none' | 'low' | 'medium' | 'high' | 'urgent';
 
@@ -6,17 +6,42 @@ export type ExplicitPriority = 'inherit' | EffectivePriority;
 
 export type SortField = 'manual' | 'priority' | 'due';
 
-export type RecurrenceFreq = 'daily' | 'weekly' | 'monthly' | 'interval_days';
+export type RecurrenceFreq = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'interval_days';
 
 export type RecurrenceBasis = 'scheduled' | 'completion';
+
+export type RecurrenceHolidayMode = 'none' | 'cn-workday' | 'cn-holiday';
+
+export interface MonthDayNth {
+  week: 1 | 2 | 3 | 4 | -1;
+  /** 0 = Sunday .. 6 = Saturday */
+  weekday: number;
+}
+
+export type DeferDelta = { kind: 'days'; days: number } | { kind: 'next-monday' };
+
+export type TrashRetentionDays = 0 | 7 | 30 | 90;
 
 export interface RecurrenceRule {
   freq: RecurrenceFreq;
   interval: number;
   /** 0 = Sunday .. 6 = Saturday (used when freq === 'weekly'). */
   weekdays?: number[];
+  /** 0 = Sunday .. 6 = Saturday weekdays excluded from scheduled occurrences (max 6 entries). */
+  skipWeekdays?: number[];
+  /** Sorted unique YYYY-MM-DD dates excluded from scheduled occurrences and reminders. */
+  skipDates?: string[];
   /** Original day-of-month 1..31 preserved across shorter months when freq === 'monthly'. */
   anchorDay?: number;
+  monthDayNth?: MonthDayNth;
+  endDate?: string;
+  maxCount?: number;
+  completedCount?: number;
+  calendar?: 'gregorian' | 'lunar';
+  lunarMonth?: number;
+  lunarDay?: number;
+  lunarLeap?: boolean;
+  holidayMode?: RecurrenceHolidayMode;
   basis: RecurrenceBasis;
   resetChildrenOnRepeat: boolean;
 }
@@ -29,6 +54,7 @@ export interface Task {
   note: string;
   status: TaskStatus;
   completedAt: string | null;
+  abandonedAt?: string | null;
   priority: ExplicitPriority;
   isPinned: boolean;
   pinnedOrder: number | null;
@@ -44,9 +70,13 @@ export interface Task {
   recurrence: RecurrenceRule | null;
   /** Optional HH:mm reminder time overriding defaultDateReminderTime for pure-date deadlines. */
   reminderTime?: string | null;
+  reminderOffsets?: number[];
+  snoozedUntil?: string | null;
   tagIds: string[];
   childSortOverride: SortField | null;
   syncToDeviceCalendar?: boolean;
+  isList?: boolean;
+  nonCompletable?: boolean;
   externalIcsUid?: string | null;
   externalIcsRecurrenceId?: string | null;
   createdAt: string;
@@ -93,11 +123,15 @@ export type RowFieldKey =
 
 export type ListDensity = 'compact' | 'standard' | 'comfortable';
 
+export type RowQuickAction = 'none' | 'add-child' | 'zoom' | 'focus' | 'pin' | 'due' | 'priority';
+
 export interface RowDisplayConfig {
   fieldOrder: RowFieldKey[];
   visibleFields: Record<RowFieldKey, boolean>;
   showBreadcrumb: boolean;
   showQuickActions: boolean;
+  rowActions: [RowQuickAction, RowQuickAction];
+  addChildInSwipe: boolean;
   density: ListDensity;
   priorityTint: boolean;
 }
@@ -136,7 +170,15 @@ export interface MenuGroup {
   items: NavEntryRef[];
 }
 
-export type DueFilterState = 'any' | 'has-due' | 'no-due' | 'overdue' | 'today' | 'week';
+export type DueFilterState =
+  | 'any'
+  | 'has-due'
+  | 'no-due'
+  | 'overdue'
+  | 'today'
+  | 'week'
+  | 'due-soon'
+  | 'later-or-none';
 
 export type DateFilterState = 'any' | 'has-date' | 'no-date';
 
@@ -150,6 +192,8 @@ export interface TaskFilterSpec {
   dateState?: DateFilterState;
   focusedOnly?: boolean;
   pinnedOnly?: boolean;
+  /** When true, excludes tasks that currently have live (non-deleted) child tasks. */
+  leavesOnly?: boolean;
 }
 
 export type SectionSource =
@@ -177,11 +221,93 @@ export interface PageSectionConfig {
   rowDisplayOverride?: RowDisplayOverride;
 }
 
+export type CustomPageLayout = 'stack' | 'grid-2';
+
 export interface CustomPageConfig {
   id: string;
   title: string;
   icon: string;
+  layout?: CustomPageLayout;
   sections: PageSectionConfig[];
+}
+
+export interface IcsSubscription {
+  id: string;
+  name: string;
+  url: string;
+  targetStatus: 'active' | 'inbox';
+  parentId: string | null;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  lastCount: number;
+  mode?: 'import' | 'overlay';
+  color?: string;
+}
+
+export interface TaskTemplateNode {
+  title: string;
+  note: string;
+  priority: ExplicitPriority;
+  isList?: boolean;
+  nonCompletable?: boolean;
+  tagIds: string[];
+  recurrence?: RecurrenceRule | null;
+  reminderTime?: string | null;
+  reminderOffsets?: number[];
+  children: TaskTemplateNode[];
+}
+
+export interface TaskTemplate {
+  id: string;
+  name: string;
+  createdAt: string;
+  root: TaskTemplateNode;
+}
+
+export interface IcsOverlayEvent {
+  instanceId: string;
+  eventId: string;
+  subscriptionId: string;
+  calendarName: string;
+  color: string;
+  title: string;
+  description: string;
+  allDay: boolean;
+  startYmd: string;
+  endYmd: string;
+  startTime: string | null;
+  endTime: string | null;
+}
+
+export type CustomPageTemplateId =
+  | 'eisenhower'
+  | 'today-cockpit'
+  | 'weekly-sprint'
+  | 'gtd-flow'
+  | 'overdue-rescue'
+  | 'priority-board'
+  | 'blank';
+
+export interface CustomPageTemplateMeta {
+  id: CustomPageTemplateId;
+  title: string;
+  description: string;
+  icon: string;
+  layout: 'stack' | 'grid-2';
+  supportsSource: boolean;
+  previewSections: readonly string[];
+}
+
+export type BoardTemplateId = 'workflow' | 'sprint' | 'study';
+
+export interface BoardTemplateMeta {
+  id: BoardTemplateId;
+  title: string;
+  description: string;
+  rootTitle: string;
+  icon: string;
+  columns: readonly string[];
 }
 
 export interface ViewConfig {
@@ -198,6 +324,10 @@ export interface ViewConfig {
   };
   menu: MenuGroup[];
   customPages: CustomPageConfig[];
+  icsSubscriptions: IcsSubscription[];
+  boardHideEmpty: boolean;
+  trashRetentionDays: TrashRetentionDays;
+  taskTemplates: TaskTemplate[];
 }
 
 export interface AppState {
@@ -233,8 +363,12 @@ export interface CreateTaskInput {
   clearDue?: boolean;
   recurrence?: RecurrenceRule | null;
   reminderTime?: string | null;
+  reminderOffsets?: number[];
+  snoozedUntil?: string | null;
   tagIds?: string[];
   note?: string;
+  isList?: boolean;
+  nonCompletable?: boolean;
 }
 
 export interface TaskPatch {
@@ -252,9 +386,14 @@ export interface TaskPatch {
   clearDue?: boolean;
   recurrence?: RecurrenceRule | null;
   reminderTime?: string | null;
+  abandonedAt?: string | null;
+  reminderOffsets?: number[];
+  snoozedUntil?: string | null;
   syncToDeviceCalendar?: boolean;
   tagIds?: string[];
   childSortOverride?: SortField | null;
+  isList?: boolean;
+  nonCompletable?: boolean;
 }
 
 export interface MoveTaskOptions {
@@ -272,6 +411,7 @@ export interface ToggleDoneResult {
   state: AppState;
   allSiblingsDoneParentId: string | null;
   repeatedNextDate: string | null;
+  recurrenceEnded?: boolean;
 }
 
 export interface OutlineNode {
@@ -385,20 +525,26 @@ export interface CalendarProjection {
   unscheduled: ProjectedTaskRow[];
 }
 
-export type QuickTokenKind = 'date' | 'time' | 'priority' | 'tag';
+export type QuickTokenKind = 'date' | 'time' | 'priority' | 'tag' | 'recurrence';
 
 export interface QuickTokenMatch {
   kind: QuickTokenKind;
   raw: string;
   label: string;
+  auto?: boolean;
 }
+
+export type QuickParseToken = QuickTokenMatch;
 
 export interface QuickParseResult {
   title: string;
   scheduledAt: string | null;
+  scheduledEndAt?: string | null;
   scheduledHasTime: boolean;
   priority: ExplicitPriority | null;
   tagNames: string[];
+  recurrence?: RecurrenceRule | null;
+  defaultedDateFromRecurrence?: boolean;
   tokens: QuickTokenMatch[];
 }
 
@@ -432,6 +578,8 @@ export interface ScheduledReminder {
   title: string;
   fireAtMs: number;
   dueLabel: string;
+  offsetMinutes?: number;
+  isSnooze?: boolean;
 }
 
 export interface UndoEntry {
@@ -441,6 +589,8 @@ export interface UndoEntry {
   tasksAfter: Record<string, Task | null>;
   tagsBefore: Record<string, Tag | null>;
   tagsAfter: Record<string, Tag | null>;
+  beforeViewConfig?: ViewConfig;
+  afterViewConfig?: ViewConfig;
 }
 
 export type UndoResult =
@@ -466,6 +616,7 @@ export type BackupPreviewResult =
         active: number;
         inbox: number;
         done: number;
+        abandoned: number;
         trash: number;
         tags: number;
         customPages: number;

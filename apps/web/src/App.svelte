@@ -7,7 +7,9 @@
     type SortField,
   } from '@siutracker/core';
   import type { M3eMenuElement } from '@m3e/web/menu';
+  import { M3eSnackbar } from '@m3e/web/snackbar';
   import { onMount } from 'svelte';
+  import BatchActionBar from './components/BatchActionBar.svelte';
   import DeletedTargetView from './components/DeletedTargetView.svelte';
   import Icon from './components/Icon.svelte';
   import InboxView from './components/InboxView.svelte';
@@ -19,7 +21,6 @@
   import TreeList from './components/TreeList.svelte';
   import { asIconName } from './lib/icons';
   import { aiController } from './lib/aiController.svelte';
-  import { SORT_LABELS } from './lib/priorityMeta';
   import { generateId, store } from './lib/store.svelte';
 
   // Cached lazy chunks for secondary M2 views so default home transfer stays minimal.
@@ -47,6 +48,24 @@
       (store.builtinRoute === 'board' ||
         store.builtinRoute === 'calendar' ||
         store.activeCustomPage !== null),
+  );
+
+  let showInboxTriageFab = $derived(
+    store.ready &&
+      store.pinnedTargetStatus.status !== 'deleted' &&
+      store.builtinRoute === 'inbox' &&
+      store.zoomTask === null &&
+      store.counts.inboxRoots > 0 &&
+      store.inboxMode === 'list',
+  );
+
+  let showAddFab = $derived(
+    store.ready &&
+      store.pinnedTargetStatus.status !== 'deleted' &&
+      store.builtinRoute !== 'settings' &&
+      store.builtinRoute !== 'trash' &&
+      store.builtinRoute !== 'search' &&
+      !(store.builtinRoute === 'inbox' && store.zoomTask === null && store.inboxMode === 'process'),
   );
 
   let pinnedTagProjection = $derived(
@@ -78,6 +97,155 @@
     return '待办';
   });
 
+  let currentSelectableTaskIds = $derived.by<string[]>(() => {
+    if (!store.ready || store.pinnedTargetStatus.status === 'deleted') return [];
+    const seen: Record<string, true> = {};
+    const ids: string[] = [];
+    const addFromRows = (rows: typeof store.mainRows) => {
+      for (const r of rows) {
+        if (r.kind === 'task' && !seen[r.task.id]) {
+          seen[r.task.id] = true;
+          ids.push(r.task.id);
+        }
+      }
+    };
+    if (store.zoomTask) {
+      addFromRows(store.mainRows);
+    } else if (store.activePinnedTag && pinnedTagProjection) {
+      addFromRows(pinnedTagProjection.rows);
+    } else if (store.builtinRoute === 'tasks') {
+      if (!store.focusCollapsed) addFromRows(store.focusRows);
+      addFromRows(store.mainRows);
+    } else if (store.builtinRoute === 'inbox' && store.inboxMode === 'list') {
+      addFromRows(store.inboxRows);
+    }
+    return [...ids];
+  });
+
+  let navDrag = $state<{
+    surface: NavSurface;
+    fromIndex: number;
+    overIndex: number;
+    entryId: string;
+  } | null>(null);
+  let suppressNavClickUntil = 0;
+  let navPressTimer: number | null = null;
+  let navPressOrigin: {
+    surface: NavSurface;
+    fromIndex: number;
+    entryId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    el: HTMLElement;
+  } | null = null;
+
+  function clearNavPress(): void {
+    if (navPressTimer !== null) {
+      window.clearTimeout(navPressTimer);
+      navPressTimer = null;
+    }
+    navPressOrigin = null;
+  }
+
+  function handleNavPointerDown(
+    e: PointerEvent,
+    surface: NavSurface,
+    fromIndex: number,
+    entryId: string,
+  ): void {
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    clearNavPress();
+    const el = e.currentTarget as HTMLElement;
+    const origin = {
+      surface,
+      fromIndex,
+      entryId,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      el,
+    };
+    navPressOrigin = origin;
+    navPressTimer = window.setTimeout(() => {
+      if (navPressOrigin !== origin) return;
+      navPressTimer = null;
+      navDrag = {
+        surface: origin.surface,
+        fromIndex: origin.fromIndex,
+        overIndex: origin.fromIndex,
+        entryId: origin.entryId,
+      };
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Ignore unsupported vibration API.
+      }
+      try {
+        origin.el.setPointerCapture(origin.pointerId);
+      } catch {
+        // Ignore pointer capture errors on detached nodes.
+      }
+    }, 280);
+  }
+
+  function handleNavPointerMove(e: PointerEvent, surface: NavSurface): void {
+    if (!navDrag) {
+      if (navPressOrigin && e.pointerId === navPressOrigin.pointerId) {
+        if (Math.hypot(e.clientX - navPressOrigin.startX, e.clientY - navPressOrigin.startY) >= 8) {
+          clearNavPress();
+        }
+      }
+      return;
+    }
+    if (navDrag.surface !== surface) return;
+    e.preventDefault();
+    const container = (e.currentTarget as HTMLElement).parentElement;
+    if (!container) return;
+    const siblings = [...container.querySelectorAll<HTMLElement>('[data-nav-entry]')];
+    if (siblings.length === 0) return;
+    const coord = surface === 'mobile' ? e.clientX : e.clientY;
+    let nextOver = navDrag.fromIndex;
+    for (let i = 0; i < siblings.length; i += 1) {
+      const rect = siblings[i]!.getBoundingClientRect();
+      const mid = surface === 'mobile' ? rect.left + rect.width / 2 : rect.top + rect.height / 2;
+      if (i < navDrag.fromIndex && coord < mid) {
+        nextOver = i;
+        break;
+      }
+      if (i > navDrag.fromIndex && coord > mid) {
+        nextOver = i;
+      }
+    }
+    if (nextOver !== navDrag.overIndex) {
+      navDrag = { ...navDrag, overIndex: nextOver };
+    }
+  }
+
+  function handleNavPointerUp(e: PointerEvent, surface: NavSurface): void {
+    const active = navDrag;
+    clearNavPress();
+    if (!active || active.surface !== surface) return;
+    try {
+      const el = e.currentTarget as HTMLElement;
+      if (el.hasPointerCapture(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors.
+    }
+    suppressNavClickUntil = Date.now() + 350;
+    if (active.fromIndex !== active.overIndex) {
+      store.reorderNav(surface, active.fromIndex, active.overIndex);
+    }
+    navDrag = null;
+  }
+
+  function handleNavPointerCancel(): void {
+    clearNavPress();
+    navDrag = null;
+  }
+
   function isEditableElement(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
     const tag = target.tagName;
@@ -90,11 +258,13 @@
       store.persistentMenuOpen ||
       store.navEditorOpen ||
       store.globalQuickAddOpen ||
+      store.onboardingOpen ||
       store.editingCustomPageId !== null ||
       store.detailTaskId !== null ||
       store.dueDialogTaskId !== null ||
       store.tagDialogTaskId !== null ||
       store.moveDialogTaskId !== null ||
+      store.batchDialogMode !== null ||
       store.renameTagId !== null ||
       store.pendingOutlinePaste !== null ||
       store.pendingBoardDateDrop !== null ||
@@ -137,6 +307,12 @@
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       store.undoLast();
+      return;
+    }
+
+    if (store.selectionMode && e.key === 'Escape') {
+      e.preventDefault();
+      store.clearSelection();
       return;
     }
 
@@ -225,6 +401,7 @@
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('online', onOnline);
     return () => {
+      clearNavPress();
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('online', onOnline);
@@ -261,13 +438,26 @@
         <img src="/icon.svg" alt="SiuTracker" width="36" height="36" />
       </div>
       <m3e-nav-rail class="rail-nav" mode="compact">
-        {#each store.viewConfig.nav.desktop as entry (entry.id)}
+        {#each store.viewConfig.nav.desktop as entry, idx (entry.id)}
           {@const resolved = resolveNavEntryTarget(entry, store.state)}
           <m3e-nav-item
             use:syncSelected={store.isNavEntrySelected(entry)}
+            class:nav-item-dragging={navDrag?.surface === 'desktop' && navDrag.fromIndex === idx}
+            class:nav-drop-before={navDrag?.surface === 'desktop' && navDrag.overIndex === idx && idx < navDrag.fromIndex}
+            class:nav-drop-after={navDrag?.surface === 'desktop' && navDrag.overIndex === idx && idx > navDrag.fromIndex}
             data-nav-entry={entry.id}
             data-nav-kind={entry.kind}
-            onclick={() => store.openNavEntry(entry, { surface: 'desktop', entryId: entry.id })}
+            onpointerdown={(e: PointerEvent) => handleNavPointerDown(e, 'desktop', idx, entry.id)}
+            onpointermove={(e: PointerEvent) => handleNavPointerMove(e, 'desktop')}
+            onpointerup={(e: PointerEvent) => handleNavPointerUp(e, 'desktop')}
+            onpointercancel={handleNavPointerCancel}
+            oncontextmenu={(e: MouseEvent) => {
+              if (navDrag || navPressOrigin) e.preventDefault();
+            }}
+            onclick={() => {
+              if (Date.now() < suppressNavClickUntil) return;
+              store.openNavEntry(entry, { surface: 'desktop', entryId: entry.id });
+            }}
           >
             <span slot="icon" class="nav-icon-box">
               <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
@@ -287,23 +477,27 @@
     <main class="canvas-pane">
       <header class="top-header">
         <div class="header-leading">
-          {#if store.zoomTask}
+          {#if store.isDrilledDown}
             <m3e-icon-button
               aria-label="返回上一级"
-              onclick={() => store.zoomInto(store.zoomTask?.parentId ?? null)}
+              onclick={() => store.navigateBackOneLevel()}
             >
               <Icon name="arrowBack" size={22} />
             </m3e-icon-button>
           {/if}
 
           <div class="title-stack">
-            {#if store.zoomTask}
+            {#if store.isDrilledDown}
               <nav class="breadcrumb-line" aria-label="路径">
-                <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(null)}>
-                  {store.builtinRoute === 'inbox' ? '收集箱' : '待办'}
-                </m3e-button>
-                {#each store.zoomBreadcrumb as crumb (crumb.id)}
-                  <span class="crumb-sep">/</span>
+                {#if store.pinnedRootTaskId === null}
+                  <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(null)}>
+                    {store.builtinRoute === 'inbox' ? '收集箱' : '待办'}
+                  </m3e-button>
+                {/if}
+                {#each store.visibleZoomBreadcrumb as crumb, idx (crumb.id)}
+                  {#if store.pinnedRootTaskId === null || idx > 0}
+                    <span class="crumb-sep">/</span>
+                  {/if}
                   <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(crumb.id)}>
                     {crumb.title}
                   </m3e-button>
@@ -322,18 +516,6 @@
         </div>
 
         <div class="header-actions">
-          {#if store.zoomTask}
-            <m3e-icon-button
-              aria-label="查看待办详情与备注"
-              title="详情、计划与重复"
-              onclick={() => {
-                if (store.zoomTask) store.detailTaskId = store.zoomTask.id;
-              }}
-            >
-              <Icon name="notes" size={20} />
-            </m3e-icon-button>
-          {/if}
-
           {#if store.activeCustomPage}
             <m3e-button
               variant="outlined"
@@ -347,44 +529,14 @@
             </m3e-button>
           {/if}
 
-          {#if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && store.inboxMode === 'list'}
-            <m3e-button variant="filled" size="small" onclick={() => store.setInboxMode('process')}>
-              <Icon slot="icon" name="playArrow" size={18} />
-              开始整理 ({store.counts.inboxRoots})
-            </m3e-button>
-            {#if aiController.enabled}
-              <m3e-button variant="tonal" size="small" onclick={() => aiController.openDialog('inbox-triage')}>
-                <Icon slot="icon" name="autoAwesome" size={18} />
-                AI 整理
-              </m3e-button>
-            {/if}
-          {/if}
-
-          {#if supportsTreeToolbar}
+          {#if supportsTreeToolbar || store.zoomTask !== null}
             <m3e-icon-button
-              variant={store.currentLevelSort !== 'manual' ? 'tonal' : 'standard'}
-              aria-label={`排序：${SORT_LABELS[store.currentLevelSort]}`}
-              title={`排序：${SORT_LABELS[store.currentLevelSort]}`}
+              variant={store.currentLevelSort !== 'manual' || store.outlineMode ? 'tonal' : 'standard'}
+              aria-label="视图与排序"
+              title="视图与排序"
               onclick={(e: MouseEvent) => void sortMenuEl?.toggle(e.currentTarget as HTMLElement)}
             >
-              <Icon name="sort" size={20} />
-            </m3e-icon-button>
-
-            <m3e-icon-button
-              variant={store.outlineMode ? 'tonal' : 'standard'}
-              aria-label={store.outlineMode ? '退出键盘大纲态' : '进入键盘大纲态'}
-              title={store.outlineMode ? '退出键盘大纲态 (Esc)' : '键盘大纲态 (Tab/Shift+Tab/方向键)'}
-              onclick={() => store.toggleOutlineMode()}
-            >
-              <Icon name="keyboard" size={20} />
-            </m3e-icon-button>
-
-            <m3e-icon-button
-              aria-label={store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
-              title={store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
-              onclick={() => store.patchViewConfig({ showCompleted: !store.viewConfig.showCompleted })}
-            >
-              <Icon name={store.viewConfig.showCompleted ? 'visibility' : 'visibilityOff'} size={20} />
+              <Icon name="tune" size={20} />
             </m3e-icon-button>
           {/if}
 
@@ -397,7 +549,7 @@
         </div>
       </header>
 
-      <div class="scroll-body">
+      <div class="scroll-body" class:has-fab={showInboxTriageFab || showAddFab || store.selectionMode}>
         <div class="content-column" class:wide={isWideView}>
           {#if !store.ready}
             <div class="empty-state" aria-busy="true">
@@ -414,10 +566,10 @@
             {#if store.outlineMode && supportsTreeToolbar}
               <div class="outline-bar" role="status">
                 <div class="outline-bar-info">
-                  <strong>大纲态</strong>
+                  <strong>键盘整理</strong>
                   <span><span class="kbd">↑</span><span class="kbd">↓</span> 移动</span>
                   <span><span class="kbd">←</span><span class="kbd">→</span> 折展</span>
-                  <span><span class="kbd">Tab</span> / <span class="kbd">Shift+Tab</span> 缩进升级</span>
+                  <span><span class="kbd">Tab</span> / <span class="kbd">Shift+Tab</span> 调整层级</span>
                   <span><span class="kbd">Alt+↑↓</span> 调序</span>
                   <span><span class="kbd">Enter</span> 编辑</span>
                   <span><span class="kbd">Esc</span> 退出</span>
@@ -429,17 +581,32 @@
             {/if}
 
             {#if store.zoomTask}
-              <QuickAdd
-                parentId={store.zoomTask.id}
-                expandParentKey={store.zoomTask.id}
-                placeholder={`在「${store.zoomTask.title}」下添加子项…`}
-              />
+              <div class="inline-quick-add-desktop">
+                <QuickAdd
+                  parentId={store.zoomTask.id}
+                  expandParentKey={store.zoomTask.id}
+                  placeholder={`在「${store.zoomTask.title}」下添加子项…`}
+                />
+              </div>
               {#if store.mainRows.length > 0}
-                <TreeList rows={store.mainRows} context="main" />
+                <TreeList
+                  rows={store.mainRows}
+                  context="main"
+                  footerAddLabel="添加子项"
+                  onFooterAdd={() => store.openQuickAdd({ parentId: store.zoomTask!.id })}
+                />
               {:else}
                 <div class="empty-state">
                   <p class="empty-title">暂无子项</p>
-                  <p class="empty-hint">直接输入即可在此项下无限拆分。</p>
+                  <p class="empty-hint">随时在下面添加一条子项，逐步拆分。</p>
+                  <m3e-button
+                    variant="tonal"
+                    size="small"
+                    onclick={() => store.openQuickAdd({ parentId: store.zoomTask!.id })}
+                  >
+                    <Icon slot="icon" name="add" size={18} />
+                    添加子项
+                  </m3e-button>
                 </div>
               {/if}
             {:else if store.activeCustomPage}
@@ -450,25 +617,58 @@
                 <mod.default page={currentPage} />
               {/await}
             {:else if store.activePinnedTag && pinnedTagProjection}
-              <QuickAdd
-                status="active"
-                tagIds={[store.activePinnedTag.id]}
-                placeholder={`添加带 #${store.activePinnedTag.name} 的待办…`}
-              />
+              <div class="inline-quick-add-desktop">
+                <QuickAdd
+                  status="active"
+                  tagIds={[store.activePinnedTag.id]}
+                  placeholder={`添加 #${store.activePinnedTag.name} 的待办…`}
+                />
+              </div>
               {#if pinnedTagProjection.rows.length > 0}
                 <TreeList
                   rows={pinnedTagProjection.rows}
                   context={`pinned-tag:${store.activePinnedTag.id}`}
                   keyPrefix={`pinned-tag:${store.activePinnedTag.id}:`}
+                  footerAddLabel={`添加 #${store.activePinnedTag.name} 待办`}
+                  onFooterAdd={() =>
+                    store.openQuickAdd({
+                      parentId: null,
+                      status: 'active',
+                      tagIds: [store.activePinnedTag!.id],
+                    })}
                 />
               {:else}
                 <div class="empty-state">
                   <Icon name="label" size={32} />
                   <p class="empty-title">暂无待办</p>
+                  <m3e-button
+                    variant="tonal"
+                    size="small"
+                    onclick={() =>
+                      store.openQuickAdd({
+                        parentId: null,
+                        status: 'active',
+                        tagIds: [store.activePinnedTag!.id],
+                      })}
+                  >
+                    <Icon slot="icon" name="add" size={18} />
+                    添加 #{store.activePinnedTag.name} 待办
+                  </m3e-button>
                 </div>
               {/if}
             {:else if store.builtinRoute === 'tasks'}
-              <QuickAdd status="active" />
+              <div class="inline-quick-add-desktop">
+                <QuickAdd
+                  placeholder={store.createDefaults.defaultDestination === 'inbox'
+                    ? '先记到收集箱，回车继续（支持 @明天 !高 #标签）…'
+                    : '记一条待办，回车继续（支持 @明天 !高 #标签）…'}
+                  onSubmitted={() => {
+                    if (store.createDefaults.defaultDestination === 'inbox') {
+                      M3eSnackbar.open('已记入收集箱', { duration: 2200 });
+                    }
+                  }}
+                />
+              </div>
 
               {#if store.focusRows.length > 0}
                 <section class="focus-band" aria-label="今日焦点">
@@ -492,7 +692,7 @@
                           size="extra-small"
                           onclick={() => store.clearFocusItems('carried')}
                         >
-                          清理延续 ({store.carriedFocusCount})
+                          清理昨日未完 ({store.carriedFocusCount})
                         </m3e-button>
                       {/if}
                       <m3e-button
@@ -511,12 +711,25 @@
               {/if}
 
               {#if store.mainRows.length > 0}
-                <TreeList rows={store.mainRows} context="main" />
+                <TreeList
+                  rows={store.mainRows}
+                  context="main"
+                  footerAddLabel="添加待办"
+                  onFooterAdd={() => store.openQuickAdd({ parentId: null, status: 'active' })}
+                />
               {:else}
                 <div class="empty-state">
                   <Icon name="checklist" size={32} />
                   <p class="empty-title">待办列表为空</p>
-                  <p class="empty-hint">直接输入任务（支持 @明天 !高 #标签），或粘贴多行大纲自动拆树。</p>
+                  <p class="empty-hint">随时记事（支持 @明天 !高 #标签），粘贴多行会自动分成多条。</p>
+                  <m3e-button
+                    variant="tonal"
+                    size="small"
+                    onclick={() => store.openQuickAdd({ parentId: null, status: 'active' })}
+                  >
+                    <Icon slot="icon" name="add" size={18} />
+                    添加待办
+                  </m3e-button>
                 </div>
               {/if}
             {:else if store.builtinRoute === 'inbox'}
@@ -551,6 +764,82 @@
       </div>
     </main>
 
+    {#if (showInboxTriageFab || showAddFab) && !store.selectionMode}
+      <div class="fab-stack">
+        {#if showInboxTriageFab}
+          {#if aiController.enabled}
+            <m3e-fab
+              size="small"
+              variant="secondary-container"
+              aria-label="AI 整理收集箱"
+              title="AI 整理收集箱"
+              onclick={() => aiController.openDialog('inbox-triage')}
+            >
+              <Icon name="autoAwesome" size={20} />
+            </m3e-fab>
+          {/if}
+          <m3e-fab
+            size="small"
+            variant="primary-container"
+            aria-label="新建待办"
+            title="快速新建待办"
+            onclick={() => store.openQuickAdd()}
+          >
+            <Icon name="add" size={20} />
+          </m3e-fab>
+          <m3e-fab size="small" extended variant="primary" onclick={() => store.setInboxMode('process')}>
+            <Icon name="playArrow" size={20} />
+            <span slot="label">开始整理 ({store.counts.inboxRoots})</span>
+          </m3e-fab>
+        {:else if showAddFab}
+          <m3e-fab
+            size="small"
+            variant="primary"
+            aria-label="新建待办"
+            title="快速新建待办"
+            onclick={() => store.openQuickAdd()}
+          >
+            <Icon name="add" size={24} />
+          </m3e-fab>
+        {/if}
+      </div>
+    {/if}
+
+    {#if store.activeReminders.length > 0}
+      <aside class="reminder-toast-stack" aria-label="到期提醒">
+        {#each store.activeReminders as rem (`${rem.taskId}:${rem.fireAtMs}:${rem.offsetMinutes ?? 0}`)}
+          <div class="reminder-toast" role="alert">
+            <div class="reminder-toast-head">
+              <Icon name="notifications" size={18} />
+              <div class="reminder-toast-title">{rem.title}</div>
+              <span class="reminder-toast-sub">{rem.dueLabel}</span>
+              <m3e-icon-button
+                size="extra-small"
+                aria-label="关闭提醒"
+                onclick={() => store.dismissActiveReminder(rem.taskId, rem.fireAtMs)}
+              >
+                <Icon name="close" size={16} />
+              </m3e-icon-button>
+            </div>
+            <div class="reminder-toast-actions">
+              <m3e-button variant="tonal" size="extra-small" onclick={() => store.snoozeTask(rem.taskId, '15m')}>
+                推迟 15 分
+              </m3e-button>
+              <m3e-button variant="outlined" size="extra-small" onclick={() => store.snoozeTask(rem.taskId, '1h')}>
+                1 小时后
+              </m3e-button>
+              <m3e-button variant="outlined" size="extra-small" onclick={() => store.snoozeTask(rem.taskId, 'tomorrow')}>
+                明天 9:00
+              </m3e-button>
+              <m3e-button variant="text" size="extra-small" onclick={() => store.toggleDone(rem.taskId)}>
+                完成
+              </m3e-button>
+            </div>
+          </div>
+        {/each}
+      </aside>
+    {/if}
+
     <!-- Mobile bottom navigation bar (drop any task to pin) -->
     <nav
       class="bottom-nav-wrap"
@@ -569,13 +858,26 @@
         style={`--m3e-nav-bar-vertical-item-width: ${mobileItemWidth}px;`}
         mode="compact"
       >
-        {#each store.viewConfig.nav.mobile as entry (entry.id)}
+        {#each store.viewConfig.nav.mobile as entry, idx (entry.id)}
           {@const resolved = resolveNavEntryTarget(entry, store.state)}
           <m3e-nav-item
             use:syncSelected={store.isNavEntrySelected(entry)}
+            class:nav-item-dragging={navDrag?.surface === 'mobile' && navDrag.fromIndex === idx}
+            class:nav-drop-before={navDrag?.surface === 'mobile' && navDrag.overIndex === idx && idx < navDrag.fromIndex}
+            class:nav-drop-after={navDrag?.surface === 'mobile' && navDrag.overIndex === idx && idx > navDrag.fromIndex}
             data-nav-entry={entry.id}
             data-nav-kind={entry.kind}
-            onclick={() => store.openNavEntry(entry, { surface: 'mobile', entryId: entry.id })}
+            onpointerdown={(e: PointerEvent) => handleNavPointerDown(e, 'mobile', idx, entry.id)}
+            onpointermove={(e: PointerEvent) => handleNavPointerMove(e, 'mobile')}
+            onpointerup={(e: PointerEvent) => handleNavPointerUp(e, 'mobile')}
+            onpointercancel={handleNavPointerCancel}
+            oncontextmenu={(e: MouseEvent) => {
+              if (navDrag || navPressOrigin) e.preventDefault();
+            }}
+            onclick={() => {
+              if (Date.now() < suppressNavClickUntil) return;
+              store.openNavEntry(entry, { surface: 'mobile', entryId: entry.id });
+            }}
           >
             <span slot="icon" class="nav-icon-box">
               <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
@@ -590,21 +892,65 @@
         {/each}
       </m3e-nav-bar>
     </nav>
+
+    {#if store.selectionMode}
+      <BatchActionBar visibleTaskIds={currentSelectableTaskIds} />
+    {/if}
   </div>
 
-  <!-- Sort menu -->
+  <!-- View & sort menu -->
   <m3e-menu bind:this={sortMenuEl} position-x="before" position-y="below">
-    {#each ['manual', 'priority', 'due'] as SortField[] as field (field)}
-      <m3e-menu-item-radio
-        checked={store.currentLevelSort === field}
+    {#if supportsTreeToolbar}
+      {#each ['manual', 'priority', 'due'] as SortField[] as field (field)}
+        <m3e-menu-item-radio
+          checked={store.currentLevelSort === field}
+          onclick={() => {
+            store.setCurrentLevelSort(field);
+            sortMenuEl?.hide();
+          }}
+        >
+          {field === 'manual' ? '手动排序' : field === 'priority' ? '按优先级排序' : '按截止日期排序'}
+        </m3e-menu-item-radio>
+      {/each}
+
+      <m3e-divider></m3e-divider>
+
+      <m3e-menu-item
         onclick={() => {
-          store.setCurrentLevelSort(field);
+          store.patchViewConfig({ showCompleted: !store.viewConfig.showCompleted });
           sortMenuEl?.hide();
         }}
       >
-        {SORT_LABELS[field]}
-      </m3e-menu-item-radio>
-    {/each}
+        <Icon slot="icon" name={store.viewConfig.showCompleted ? 'visibilityOff' : 'visibility'} size={18} />
+        {store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
+      </m3e-menu-item>
+
+      <m3e-menu-item
+        class="desktop-only-menu-item"
+        onclick={() => {
+          store.toggleOutlineMode();
+          sortMenuEl?.hide();
+        }}
+      >
+        <Icon slot="icon" name="keyboard" size={18} />
+        {store.outlineMode ? '退出键盘整理' : '开启键盘整理'}
+      </m3e-menu-item>
+    {/if}
+
+    {#if store.zoomTask}
+      {#if supportsTreeToolbar}
+        <m3e-divider></m3e-divider>
+      {/if}
+      <m3e-menu-item
+        onclick={() => {
+          if (store.zoomTask) store.detailTaskId = store.zoomTask.id;
+          sortMenuEl?.hide();
+        }}
+      >
+        <Icon slot="icon" name="notes" size={18} />
+        {store.zoomTask.nonCompletable ? '清单设置与备注…' : '详情与备注…'}
+      </m3e-menu-item>
+    {/if}
   </m3e-menu>
 
   <Overlays />

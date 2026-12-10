@@ -1,5 +1,6 @@
 import type { IdGenerator } from './ports';
 import { resolveEffectivePriority } from './priority';
+import { formatRecurrenceLabel, normalizeRecurrenceExclusions } from './recurrence';
 import { matchesTaskFilter } from './search';
 import { createTag, findTagByName, listActiveTags, normalizeTagName } from './tags';
 import { addDaysYmd, isDueOverdue, parseYmd, resolveDue } from './time';
@@ -15,32 +16,64 @@ import {
 } from './tree';
 import type {
   AppState,
+  BoardDimension,
+  CustomPageConfig,
+  CustomPageLayout,
+  DateFilterState,
+  DueFilterState,
   EffectivePriority,
   ExplicitPriority,
+  MonthDayNth,
+  PageSectionConfig,
   RecurrenceBasis,
   RecurrenceFreq,
+  RecurrenceHolidayMode,
   RecurrenceRule,
+  SectionPresentation,
+  SectionSource,
+  SortField,
   Tag,
   Task,
   TaskFilterSpec,
   TaskPatch,
   TaskStatus,
+  ViewConfig,
 } from './types';
-
+import { addMenuItem, addNavEntry } from './viewConfig';
 export const MAX_PROPOSAL_OPS = 50;
 
-const VALID_STATUSES = new Set<TaskStatus>(['inbox', 'active', 'done']);
+const VALID_STATUSES = new Set<TaskStatus>(['inbox', 'active', 'done', 'abandoned']);
 const VALID_EXPLICIT_PRIOS = new Set<ExplicitPriority>(['inherit', 'none', 'low', 'medium', 'high', 'urgent']);
 const VALID_EFFECTIVE_PRIOS = new Set<EffectivePriority>(['none', 'low', 'medium', 'high', 'urgent']);
-const VALID_REC_FREQS = new Set<RecurrenceFreq>(['daily', 'weekly', 'monthly', 'interval_days']);
+const VALID_REC_FREQS = new Set<RecurrenceFreq>(['daily', 'weekly', 'monthly', 'yearly', 'interval_days']);
 const VALID_REC_BASES = new Set<RecurrenceBasis>(['scheduled', 'completion']);
+const VALID_REC_HOLIDAYS = new Set<RecurrenceHolidayMode>(['none', 'cn-workday', 'cn-holiday']);
+const VALID_SORT: Record<SortField, true> = { manual: true, priority: true, due: true };
+const VALID_PRESENTATION: Record<SectionPresentation, true> = { list: true, board: true, agenda: true };
+const VALID_BOARD_DIM: Record<BoardDimension, true> = {
+  priority: true,
+  tag: true,
+  'due-bucket': true,
+  parent: true,
+};
+const VALID_DUE_STATE: Record<DueFilterState, true> = {
+  any: true,
+  'has-due': true,
+  'no-due': true,
+  overdue: true,
+  today: true,
+  week: true,
+  'due-soon': true,
+  'later-or-none': true,
+};
+const VALID_DATE_STATE: Record<DateFilterState, true> = { any: true, 'has-date': true, 'no-date': true };
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const LOCAL_DT_RE = /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
 const HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const PRIO_LABELS: Readonly<Record<ExplicitPriority, string>> = {
-  inherit: '继承祖先',
-  none: '显式无',
+  inherit: '跟随上级',
+  none: '无（不随上级）',
   low: '低',
   medium: '中',
   high: '高',
@@ -51,6 +84,18 @@ const STATUS_LABELS: Readonly<Record<TaskStatus, string>> = {
   inbox: '收集箱',
   active: '活跃',
   done: '已完成',
+  abandoned: '不再做',
+};
+
+const PRESENTATION_LABELS: Readonly<Record<SectionPresentation, string>> = {
+  list: '列表',
+  board: '看板',
+  agenda: '日程',
+};
+
+const LAYOUT_LABELS: Readonly<Record<CustomPageLayout, string>> = {
+  stack: '纵向堆叠',
+  'grid-2': '双列宫格',
 };
 
 export interface CreateTaskProposalOp {
@@ -64,6 +109,8 @@ export interface CreateTaskProposalOp {
   priority?: ExplicitPriority;
   isPinned?: boolean;
   isFocused?: boolean;
+  isList?: boolean;
+  nonCompletable?: boolean;
   scheduledAt?: string | null;
   scheduledEndAt?: string | null;
   scheduledHasTime?: boolean;
@@ -123,6 +170,33 @@ export interface CreateTagProposalOp {
   color?: string | null;
 }
 
+
+export interface CreateCustomPageSectionInput {
+  title: string;
+  source:
+    | { kind: 'all-active' }
+    | { kind: 'focus' }
+    | { kind: 'inbox' }
+    | { kind: 'tag'; tagId?: string; tagName?: string }
+    | { kind: 'parent'; parentId?: string; parentTempId?: string };
+  filter?: Omit<TaskFilterSpec, 'tagIds'> & { tagIds?: string[]; tagNames?: string[] };
+  presentation: SectionPresentation;
+  boardDimension?: BoardDimension;
+  boardParentId?: string | null;
+  boardParentTempId?: string;
+  sort?: SortField;
+}
+
+export interface CreateCustomPageProposalOp {
+  op: 'create_custom_page';
+  title: string;
+  icon?: string;
+  layout?: CustomPageLayout;
+  sections: CreateCustomPageSectionInput[];
+  pinToNav?: boolean;
+  addToMenu?: boolean;
+}
+
 export type ProposalOp =
   | CreateTaskProposalOp
   | UpdateTaskProposalOp
@@ -130,7 +204,8 @@ export type ProposalOp =
   | TriageInboxProposalOp
   | ToggleDoneProposalOp
   | SoftDeleteTaskProposalOp
-  | CreateTagProposalOp;
+  | CreateTagProposalOp
+  | CreateCustomPageProposalOp;
 
 export interface ProposalBaseSnapshot {
   taskRevs: Record<string, number | null>;
@@ -162,6 +237,7 @@ export interface Proposal {
   /** Preview state computed at proposal creation; verified fresh before commit. */
   previewState: AppState;
   warnings: string[];
+  createdPageIds?: string[];
 }
 
 export interface ProposalBuildContext {
@@ -219,7 +295,7 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        status: { type: 'string', enum: ['inbox', 'active', 'done'] },
+        status: { type: 'string', enum: ['inbox', 'active', 'done', 'abandoned'] },
         parentId: { type: ['string', 'null'] },
         tagId: { type: 'string' },
         priority: { type: 'string', enum: ['none', 'low', 'medium', 'high', 'urgent'] },
@@ -263,11 +339,11 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
       type: 'object',
       properties: {
         query: { type: 'string' },
-        statuses: { type: 'array', items: { type: 'string', enum: ['inbox', 'active', 'done'] } },
+        statuses: { type: 'array', items: { type: 'string', enum: ['inbox', 'active', 'done', 'abandoned'] } },
         priorities: { type: 'array', items: { type: 'string', enum: ['none', 'low', 'medium', 'high', 'urgent'] } },
         tagIds: { type: 'array', items: { type: 'string' } },
         tagMatch: { type: 'string', enum: ['any', 'all'] },
-        dueState: { type: 'string', enum: ['any', 'has-due', 'no-due', 'overdue', 'today', 'week'] },
+        dueState: { type: 'string', enum: ['any', 'has-due', 'no-due', 'overdue', 'today', 'week', 'due-soon', 'later-or-none'] },
         dateState: { type: 'string', enum: ['any', 'has-date', 'no-date'] },
         focusedOnly: { type: 'boolean' },
         pinnedOnly: { type: 'boolean' },
@@ -378,18 +454,145 @@ function validateRecurrence(raw: unknown, path: string, errors: string[]): Recur
     }
     weekdays = [...new Set(raw.weekdays)];
   }
+  let skipWeekdays: number[] | undefined;
+  if (raw.skipWeekdays !== undefined) {
+    if (
+      !Array.isArray(raw.skipWeekdays) ||
+      raw.skipWeekdays.some((d) => typeof d !== 'number' || !Number.isInteger(d) || d < 0 || d > 6)
+    ) {
+      errors.push(`${path}.recurrence.skipWeekdays 须为 0–6 整数数组。`);
+      return undefined;
+    }
+    const uniqueSkip = [...new Set(raw.skipWeekdays)];
+    if (uniqueSkip.length >= 7) {
+      errors.push(`${path}.recurrence.skipWeekdays 不能跳过全部 7 天（请至少保留一天）。`);
+      return undefined;
+    }
+    skipWeekdays = uniqueSkip;
+  }
+  let skipDates: string[] | undefined;
+  if (raw.skipDates !== undefined) {
+    if (
+      !Array.isArray(raw.skipDates) ||
+      raw.skipDates.some((s) => typeof s !== 'string' || !YMD_RE.test(s.trim()) || parseYmd(s.trim()) === null)
+    ) {
+      errors.push(`${path}.recurrence.skipDates 须为有效的 YYYY-MM-DD 日期数组。`);
+      return undefined;
+    }
+    skipDates = [...new Set(raw.skipDates.map((s) => (s as string).trim()))].sort();
+  }
   const anchorDay =
     typeof raw.anchorDay === 'number' && Number.isInteger(raw.anchorDay) && raw.anchorDay >= 1 && raw.anchorDay <= 31
       ? raw.anchorDay
       : undefined;
-  return {
+  let monthDayNth: MonthDayNth | undefined;
+  if (raw.monthDayNth !== undefined) {
+    if (
+      !isRecord(raw.monthDayNth) ||
+      (raw.monthDayNth.week !== 1 &&
+        raw.monthDayNth.week !== 2 &&
+        raw.monthDayNth.week !== 3 &&
+        raw.monthDayNth.week !== 4 &&
+        raw.monthDayNth.week !== -1) ||
+      typeof raw.monthDayNth.weekday !== 'number' ||
+      !Number.isInteger(raw.monthDayNth.weekday) ||
+      raw.monthDayNth.weekday < 0 ||
+      raw.monthDayNth.weekday > 6
+    ) {
+      errors.push(`${path}.recurrence.monthDayNth 无效。`);
+      return undefined;
+    }
+    monthDayNth = { week: raw.monthDayNth.week, weekday: raw.monthDayNth.weekday };
+  }
+  let endDate: string | undefined;
+  if (raw.endDate !== undefined && raw.endDate !== null && raw.endDate !== '') {
+    if (typeof raw.endDate !== 'string' || !YMD_RE.test(raw.endDate.trim()) || parseYmd(raw.endDate.trim()) === null) {
+      errors.push(`${path}.recurrence.endDate 须为有效的 YYYY-MM-DD 日期。`);
+      return undefined;
+    }
+    endDate = raw.endDate.trim();
+  }
+  let maxCount: number | undefined;
+  if (raw.maxCount !== undefined && raw.maxCount !== null) {
+    if (
+      typeof raw.maxCount !== 'number' ||
+      !Number.isInteger(raw.maxCount) ||
+      raw.maxCount < 1 ||
+      raw.maxCount > 999
+    ) {
+      errors.push(`${path}.recurrence.maxCount 须为 1–999 的整数。`);
+      return undefined;
+    }
+    maxCount = raw.maxCount;
+  }
+  let calendar: 'gregorian' | 'lunar' | undefined;
+  if (raw.calendar !== undefined) {
+    if (raw.calendar !== 'gregorian' && raw.calendar !== 'lunar') {
+      errors.push(`${path}.recurrence.calendar 仅允许 gregorian 或 lunar。`);
+      return undefined;
+    }
+    calendar = raw.calendar;
+  }
+  let lunarMonth: number | undefined;
+  if (raw.lunarMonth !== undefined) {
+    if (
+      typeof raw.lunarMonth !== 'number' ||
+      !Number.isInteger(raw.lunarMonth) ||
+      raw.lunarMonth < 1 ||
+      raw.lunarMonth > 12
+    ) {
+      errors.push(`${path}.recurrence.lunarMonth 须为 1–12 的整数。`);
+      return undefined;
+    }
+    lunarMonth = raw.lunarMonth;
+  }
+  let lunarDay: number | undefined;
+  if (raw.lunarDay !== undefined) {
+    if (
+      typeof raw.lunarDay !== 'number' ||
+      !Number.isInteger(raw.lunarDay) ||
+      raw.lunarDay < 1 ||
+      raw.lunarDay > 30
+    ) {
+      errors.push(`${path}.recurrence.lunarDay 须为 1–30 的整数。`);
+      return undefined;
+    }
+    lunarDay = raw.lunarDay;
+  }
+  let lunarLeap: boolean | undefined;
+  if (raw.lunarLeap !== undefined) {
+    if (typeof raw.lunarLeap !== 'boolean') {
+      errors.push(`${path}.recurrence.lunarLeap 须为布尔值。`);
+      return undefined;
+    }
+    lunarLeap = raw.lunarLeap;
+  }
+  let holidayMode: RecurrenceHolidayMode | undefined;
+  if (raw.holidayMode !== undefined) {
+    if (typeof raw.holidayMode !== 'string' || !VALID_REC_HOLIDAYS.has(raw.holidayMode as RecurrenceHolidayMode)) {
+      errors.push(`${path}.recurrence.holidayMode 无效。`);
+      return undefined;
+    }
+    holidayMode = raw.holidayMode as RecurrenceHolidayMode;
+  }
+  return normalizeRecurrenceExclusions({
     freq: freq as RecurrenceFreq,
     interval,
     ...(weekdays && weekdays.length > 0 ? { weekdays } : {}),
+    ...(skipWeekdays && skipWeekdays.length > 0 ? { skipWeekdays } : {}),
+    ...(skipDates && skipDates.length > 0 ? { skipDates } : {}),
     ...(anchorDay !== undefined ? { anchorDay } : {}),
+    ...(monthDayNth !== undefined ? { monthDayNth } : {}),
+    ...(endDate !== undefined ? { endDate } : {}),
+    ...(maxCount !== undefined ? { maxCount } : {}),
+    ...(calendar !== undefined ? { calendar } : {}),
+    ...(lunarMonth !== undefined ? { lunarMonth } : {}),
+    ...(lunarDay !== undefined ? { lunarDay } : {}),
+    ...(lunarLeap !== undefined ? { lunarLeap } : {}),
+    ...(holidayMode !== undefined ? { holidayMode } : {}),
     basis,
     resetChildrenOnRepeat: raw.resetChildrenOnRepeat === true,
-  };
+  });
 }
 
 function readOptionalDate(
@@ -421,6 +624,81 @@ function readStringArray(
     return undefined;
   }
   return val.map((x) => x.trim()).filter(Boolean);
+}
+
+function validateSectionFilter(
+  rawFilter: unknown,
+  path: string,
+  errors: string[],
+): CreateCustomPageSectionInput['filter'] | undefined {
+  if (rawFilter === undefined) return undefined;
+  if (!isRecord(rawFilter)) {
+    errors.push(`${path} 必须为对象。`);
+    return undefined;
+  }
+  const out: NonNullable<CreateCustomPageSectionInput['filter']> = {};
+  if (rawFilter.query !== undefined) {
+    if (typeof rawFilter.query !== 'string') errors.push(`${path}.query 须为字符串。`);
+    else if (rawFilter.query.trim()) out.query = rawFilter.query.trim();
+  }
+  if (rawFilter.statuses !== undefined) {
+    if (
+      !Array.isArray(rawFilter.statuses) ||
+      rawFilter.statuses.some((s) => typeof s !== 'string' || !VALID_STATUSES.has(s as TaskStatus))
+    ) {
+      errors.push(`${path}.statuses 包含无效状态。`);
+    } else {
+      out.statuses = [...new Set(rawFilter.statuses as TaskStatus[])];
+    }
+  }
+  if (rawFilter.priorities !== undefined) {
+    if (
+      !Array.isArray(rawFilter.priorities) ||
+      rawFilter.priorities.some((p) => typeof p !== 'string' || !VALID_EFFECTIVE_PRIOS.has(p as EffectivePriority))
+    ) {
+      errors.push(`${path}.priorities 包含无效优先级。`);
+    } else {
+      out.priorities = [...new Set(rawFilter.priorities as EffectivePriority[])];
+    }
+  }
+  if (rawFilter.dueState !== undefined) {
+    if (typeof rawFilter.dueState !== 'string' || !VALID_DUE_STATE[rawFilter.dueState as DueFilterState]) {
+      errors.push(`${path}.dueState 无效。`);
+    } else {
+      out.dueState = rawFilter.dueState as DueFilterState;
+    }
+  }
+  if (rawFilter.dateState !== undefined) {
+    if (typeof rawFilter.dateState !== 'string' || !VALID_DATE_STATE[rawFilter.dateState as DateFilterState]) {
+      errors.push(`${path}.dateState 无效。`);
+    } else {
+      out.dateState = rawFilter.dateState as DateFilterState;
+    }
+  }
+  if (rawFilter.focusedOnly !== undefined) {
+    if (typeof rawFilter.focusedOnly !== 'boolean') errors.push(`${path}.focusedOnly 须为布尔值。`);
+    else out.focusedOnly = rawFilter.focusedOnly;
+  }
+  if (rawFilter.pinnedOnly !== undefined) {
+    if (typeof rawFilter.pinnedOnly !== 'boolean') errors.push(`${path}.pinnedOnly 须为布尔值。`);
+    else out.pinnedOnly = rawFilter.pinnedOnly;
+  }
+  if (rawFilter.leavesOnly !== undefined) {
+    if (typeof rawFilter.leavesOnly !== 'boolean') errors.push(`${path}.leavesOnly 须为布尔值。`);
+    else out.leavesOnly = rawFilter.leavesOnly;
+  }
+  if (rawFilter.tagMatch !== undefined) {
+    if (rawFilter.tagMatch !== 'any' && rawFilter.tagMatch !== 'all') {
+      errors.push(`${path}.tagMatch 仅允许 any 或 all。`);
+    } else {
+      out.tagMatch = rawFilter.tagMatch;
+    }
+  }
+  const tagIds = readStringArray(rawFilter, 'tagIds', path, errors);
+  if (tagIds !== undefined) out.tagIds = tagIds;
+  const tagNames = readStringArray(rawFilter, 'tagNames', path, errors);
+  if (tagNames !== undefined) out.tagNames = tagNames;
+  return out;
 }
 
 /** Validates and normalizes untrusted operation records (from LLM JSON, MCP, CLI, or local HTTP API). */
@@ -467,6 +745,12 @@ export function validateRawProposalOperations(
           errors.push(`${path}.parentTempId 须为字符串。`);
           continue;
         }
+        if (raw.isList !== undefined && typeof raw.isList !== 'boolean') {
+          errors.push(`${path}.isList 须为布尔值。`);
+        }
+        if (raw.nonCompletable !== undefined && typeof raw.nonCompletable !== 'boolean') {
+          errors.push(`${path}.nonCompletable 须为布尔值。`);
+        }
         const scheduledAt = readOptionalDate(raw, 'scheduledAt', path, errors);
         const scheduledEndAt = readOptionalDate(raw, 'scheduledEndAt', path, errors);
         const dueAt = readOptionalDate(raw, 'dueAt', path, errors);
@@ -490,6 +774,8 @@ export function validateRawProposalOperations(
           ...(raw.priority !== undefined ? { priority: raw.priority as ExplicitPriority } : {}),
           ...(typeof raw.isPinned === 'boolean' ? { isPinned: raw.isPinned } : {}),
           ...(typeof raw.isFocused === 'boolean' ? { isFocused: raw.isFocused } : {}),
+          ...(typeof raw.isList === 'boolean' ? { isList: raw.isList } : {}),
+          ...(typeof raw.nonCompletable === 'boolean' ? { nonCompletable: raw.nonCompletable } : {}),
           ...(scheduledAt !== undefined ? { scheduledAt } : {}),
           ...(scheduledEndAt !== undefined ? { scheduledEndAt } : {}),
           ...(typeof raw.scheduledHasTime === 'boolean'
@@ -544,6 +830,14 @@ export function validateRawProposalOperations(
         if (p.isFocused !== undefined) {
           if (typeof p.isFocused !== 'boolean') errors.push(`${path}.patch.isFocused 须为布尔值。`);
           else patch.isFocused = p.isFocused;
+        }
+        if (p.isList !== undefined) {
+          if (typeof p.isList !== 'boolean') errors.push(`${path}.patch.isList 须为布尔值。`);
+          else patch.isList = p.isList;
+        }
+        if (p.nonCompletable !== undefined) {
+          if (typeof p.nonCompletable !== 'boolean') errors.push(`${path}.patch.nonCompletable 须为布尔值。`);
+          else patch.nonCompletable = p.nonCompletable;
         }
         const scheduledAt = readOptionalDate(p, 'scheduledAt', `${path}.patch`, errors);
         const scheduledEndAt = readOptionalDate(p, 'scheduledEndAt', `${path}.patch`, errors);
@@ -708,6 +1002,181 @@ export function validateRawProposalOperations(
         break;
       }
 
+      case 'create_custom_page': {
+        const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+        if (!title) {
+          errors.push(`${path}.title 不能为空。`);
+          continue;
+        }
+        if (title.length > 40) {
+          errors.push(`${path}.title 长度不能超过 40 个字符。`);
+          continue;
+        }
+        let icon = 'dashboard';
+        if (raw.icon !== undefined) {
+          if (typeof raw.icon !== 'string') {
+            errors.push(`${path}.icon 须为字符串。`);
+            continue;
+          }
+          icon = raw.icon.trim() || 'dashboard';
+        }
+        if (raw.layout !== undefined && raw.layout !== 'stack' && raw.layout !== 'grid-2') {
+          errors.push(`${path}.layout 仅允许 stack 或 grid-2。`);
+          continue;
+        }
+        if (raw.pinToNav !== undefined && typeof raw.pinToNav !== 'boolean') {
+          errors.push(`${path}.pinToNav 须为布尔值。`);
+        }
+        if (raw.addToMenu !== undefined && typeof raw.addToMenu !== 'boolean') {
+          errors.push(`${path}.addToMenu 须为布尔值。`);
+        }
+        if (!Array.isArray(raw.sections) || raw.sections.length < 1 || raw.sections.length > 8) {
+          errors.push(`${path}.sections 须为 1–8 项数组。`);
+          continue;
+        }
+        const sections: CreateCustomPageSectionInput[] = [];
+        for (let sIdx = 0; sIdx < raw.sections.length; sIdx++) {
+          const sec = raw.sections[sIdx];
+          const secPath = `${path}.sections[${sIdx}]`;
+          if (!isRecord(sec)) {
+            errors.push(`${secPath} 必须为对象。`);
+            continue;
+          }
+          const secTitle = typeof sec.title === 'string' ? sec.title.trim() : '';
+          if (!secTitle) {
+            errors.push(`${secPath}.title 不能为空。`);
+            continue;
+          }
+          if (secTitle.length > 40) {
+            errors.push(`${secPath}.title 长度不能超过 40 个字符。`);
+            continue;
+          }
+          if (!isRecord(sec.source) || typeof sec.source.kind !== 'string') {
+            errors.push(`${secPath}.source 缺少有效的 kind 字段。`);
+            continue;
+          }
+          let source: CreateCustomPageSectionInput['source'] | null = null;
+          switch (sec.source.kind) {
+            case 'all-active':
+            case 'focus':
+            case 'inbox':
+              source = { kind: sec.source.kind };
+              break;
+            case 'tag': {
+              if (sec.source.tagId !== undefined && typeof sec.source.tagId !== 'string') {
+                errors.push(`${secPath}.source.tagId 须为字符串。`);
+                break;
+              }
+              if (sec.source.tagName !== undefined && typeof sec.source.tagName !== 'string') {
+                errors.push(`${secPath}.source.tagName 须为字符串。`);
+                break;
+              }
+              const tagId =
+                typeof sec.source.tagId === 'string' && sec.source.tagId.trim() ? sec.source.tagId.trim() : undefined;
+              const tagName =
+                typeof sec.source.tagName === 'string' && normalizeTagName(sec.source.tagName)
+                  ? normalizeTagName(sec.source.tagName)
+                  : undefined;
+              if (!tagId && !tagName) {
+                errors.push(`${secPath}.source(tag) 须提供 tagId 或 tagName。`);
+                break;
+              }
+              source = { kind: 'tag', ...(tagId ? { tagId } : {}), ...(tagName ? { tagName } : {}) };
+              break;
+            }
+            case 'parent': {
+              if (sec.source.parentId !== undefined && typeof sec.source.parentId !== 'string') {
+                errors.push(`${secPath}.source.parentId 须为字符串。`);
+                break;
+              }
+              if (sec.source.parentTempId !== undefined && typeof sec.source.parentTempId !== 'string') {
+                errors.push(`${secPath}.source.parentTempId 须为字符串。`);
+                break;
+              }
+              const parentId =
+                typeof sec.source.parentId === 'string' && sec.source.parentId.trim()
+                  ? sec.source.parentId.trim()
+                  : undefined;
+              const parentTempId =
+                typeof sec.source.parentTempId === 'string' && sec.source.parentTempId.trim()
+                  ? sec.source.parentTempId.trim()
+                  : undefined;
+              if (!parentId && !parentTempId) {
+                errors.push(`${secPath}.source(parent) 须提供 parentId 或 parentTempId。`);
+                break;
+              }
+              source = { kind: 'parent', ...(parentId ? { parentId } : {}), ...(parentTempId ? { parentTempId } : {}) };
+              break;
+            }
+            default:
+              errors.push(`${secPath}.source.kind 无效。`);
+          }
+          if (!source) continue;
+
+          if (typeof sec.presentation !== 'string' || !VALID_PRESENTATION[sec.presentation as SectionPresentation]) {
+            errors.push(`${secPath}.presentation 仅允许 list、board 或 agenda。`);
+            continue;
+          }
+          if (
+            sec.boardDimension !== undefined &&
+            (typeof sec.boardDimension !== 'string' || !VALID_BOARD_DIM[sec.boardDimension as BoardDimension])
+          ) {
+            errors.push(`${secPath}.boardDimension 无效。`);
+            continue;
+          }
+          if (sec.boardParentId !== undefined && sec.boardParentId !== null && typeof sec.boardParentId !== 'string') {
+            errors.push(`${secPath}.boardParentId 须为字符串或 null。`);
+            continue;
+          }
+          if (sec.boardParentTempId !== undefined && typeof sec.boardParentTempId !== 'string') {
+            errors.push(`${secPath}.boardParentTempId 须为字符串。`);
+            continue;
+          }
+          const sort: SortField =
+            sec.sort === undefined
+              ? 'manual'
+              : typeof sec.sort === 'string' && VALID_SORT[sec.sort as SortField]
+                ? (sec.sort as SortField)
+                : ((): SortField => {
+                    errors.push(`${secPath}.sort 无效。`);
+                    return 'manual';
+                  })();
+          const filter = validateSectionFilter(sec.filter, `${secPath}.filter`, errors);
+          const boardParentTempId =
+            typeof sec.boardParentTempId === 'string' && sec.boardParentTempId.trim()
+              ? sec.boardParentTempId.trim()
+              : undefined;
+          const boardParentId =
+            sec.boardParentId === undefined
+              ? undefined
+              : sec.boardParentId === null
+                ? null
+                : sec.boardParentId.trim() || null;
+
+          sections.push({
+            title: secTitle,
+            source,
+            ...(filter ? { filter } : {}),
+            presentation: sec.presentation as SectionPresentation,
+            ...(sec.boardDimension !== undefined ? { boardDimension: sec.boardDimension as BoardDimension } : {}),
+            ...(boardParentId !== undefined ? { boardParentId } : {}),
+            ...(boardParentTempId ? { boardParentTempId } : {}),
+            sort,
+          });
+        }
+
+        operations.push({
+          op: 'create_custom_page',
+          title,
+          icon,
+          ...(raw.layout !== undefined ? { layout: raw.layout as CustomPageLayout } : {}),
+          sections,
+          ...(typeof raw.pinToNav === 'boolean' ? { pinToNav: raw.pinToNav } : {}),
+          ...(typeof raw.addToMenu === 'boolean' ? { addToMenu: raw.addToMenu } : {}),
+        });
+        break;
+      }
+
       default:
         errors.push(`${path}.op 不支持的操作类型「${raw.op}」（不允许不可逆彻底删除）。`);
     }
@@ -794,6 +1263,20 @@ function diffTaskFields(beforeState: AppState, afterState: AppState, before: Tas
   if (before.priority !== after.priority) {
     changes.push({ field: '优先级', before: PRIO_LABELS[before.priority], after: PRIO_LABELS[after.priority] });
   }
+  if (Boolean(before.isList) !== Boolean(after.isList)) {
+    changes.push({
+      field: '清单模式',
+      before: before.isList ? '清单' : '普通待办',
+      after: after.isList ? '清单' : '普通待办',
+    });
+  }
+  if (Boolean(before.nonCompletable) !== Boolean(after.nonCompletable)) {
+    changes.push({
+      field: '条目类型',
+      before: before.nonCompletable ? '持久清单' : '普通待办',
+      after: after.nonCompletable ? '持久清单' : '普通待办',
+    });
+  }
   if (before.isFocused !== after.isFocused) {
     changes.push({ field: '今日焦点', before: before.isFocused ? '是' : '否', after: after.isFocused ? '是' : '否' });
   }
@@ -819,8 +1302,8 @@ function diffTaskFields(beforeState: AppState, afterState: AppState, before: Tas
   if ((before.recurrence ? JSON.stringify(before.recurrence) : '') !== (after.recurrence ? JSON.stringify(after.recurrence) : '')) {
     changes.push({
       field: '重复规则',
-      before: before.recurrence ? `${before.recurrence.freq}/${before.recurrence.interval}` : '无',
-      after: after.recurrence ? `${after.recurrence.freq}/${after.recurrence.interval}` : '无',
+      before: before.recurrence ? formatRecurrenceLabel(before.recurrence) : '无',
+      after: after.recurrence ? formatRecurrenceLabel(after.recurrence) : '无',
     });
   }
   return changes;
@@ -848,6 +1331,7 @@ export function buildProposal(
   const diffs: ProposalDiffItem[] = [];
   const warnings: string[] = [];
   const errors: string[] = [];
+  const createdPageIds: string[] = [];
 
   for (let i = 0; i < input.operations.length; i++) {
     const op = input.operations[i]!;
@@ -939,6 +1423,8 @@ export function buildProposal(
             priority: op.priority,
             isPinned: op.isPinned,
             isFocused: op.isFocused,
+            isList: op.isList,
+            nonCompletable: op.nonCompletable,
             scheduledAt: op.scheduledAt,
             scheduledEndAt: op.scheduledEndAt,
             scheduledHasTime: op.scheduledHasTime,
@@ -972,6 +1458,12 @@ export function buildProposal(
         }
         if (created.task.isFocused) {
           changes.push({ field: '今日焦点', before: '—', after: '是' });
+        }
+        if (created.task.isList && !created.task.nonCompletable) {
+          changes.push({ field: '清单模式', before: '—', after: '清单' });
+        }
+        if (created.task.nonCompletable) {
+          changes.push({ field: '条目类型', before: '—', after: '持久清单' });
         }
         if (created.task.tagIds.length > 0) {
           changes.push({ field: '标签', before: '—', after: formatTagList(working, created.task.tagIds) });
@@ -1182,6 +1674,10 @@ export function buildProposal(
           errors.push(`${labelPrefix}：待办 ${op.taskId} 不存在或已删除。`);
           break;
         }
+        if (before.nonCompletable === true) {
+          errors.push(`${labelPrefix}：持久清单「${before.title}」不可标记完成。`);
+          break;
+        }
         if (state.tasks[op.taskId]) recordTaskBaseRev(state, base, op.taskId);
         const beforeState = working;
         const toggled = toggleTaskDone(working, op.taskId, ctx.nowIso, ctx.todayYmd, {
@@ -1222,12 +1718,217 @@ export function buildProposal(
         });
         break;
       }
+
+      case 'create_custom_page': {
+        const pageTitle = op.title.trim();
+        if (!pageTitle || pageTitle.length > 40) {
+          errors.push(`${labelPrefix}：页面标题须为 1–40 字。`);
+          break;
+        }
+        if (!op.sections || op.sections.length < 1 || op.sections.length > 8) {
+          errors.push(`${labelPrefix}：页面须包含 1–8 个分区。`);
+          break;
+        }
+        const resolvedSections: PageSectionConfig[] = [];
+        let failed = false;
+        for (const sec of op.sections) {
+          const secTitle = sec.title.trim();
+          if (!secTitle || secTitle.length > 40) {
+            errors.push(`${labelPrefix}：分区标题须为 1–40 字。`);
+            failed = true;
+            break;
+          }
+
+          let resolvedSource: SectionSource;
+          if (sec.source.kind === 'all-active' || sec.source.kind === 'focus' || sec.source.kind === 'inbox') {
+            resolvedSource = sec.source;
+          } else if (sec.source.kind === 'tag') {
+            if (sec.source.tagId) {
+              const tag = working.tags[sec.source.tagId];
+              if (!tag || tag.deletedAt !== null) {
+                errors.push(`${labelPrefix}：分区「${secTitle}」引用的标签 ${sec.source.tagId} 不存在或已删除。`);
+                failed = true;
+                break;
+              }
+              if (state.tags[tag.id]) recordTagBaseRev(state, base, tag.id);
+              resolvedSource = { kind: 'tag', tagId: tag.id };
+            } else if (sec.source.tagName) {
+              const tagRes = resolveOrCreateTagNames(state, working, base, [sec.source.tagName], ctx, warnings);
+              working = tagRes.state;
+              if (tagRes.ids.length === 0) {
+                errors.push(`${labelPrefix}：分区「${secTitle}」标签名称无效。`);
+                failed = true;
+                break;
+              }
+              resolvedSource = { kind: 'tag', tagId: tagRes.ids[0]! };
+            } else {
+              errors.push(`${labelPrefix}：分区「${secTitle}」缺少标签引用。`);
+              failed = true;
+              break;
+            }
+          } else {
+            let parentId: string;
+            if (sec.source.parentTempId) {
+              const resolved = tempIds.get(sec.source.parentTempId);
+              if (!resolved) {
+                errors.push(`${labelPrefix}：分区「${secTitle}」未找到前置 parentTempId「${sec.source.parentTempId}」。`);
+                failed = true;
+                break;
+              }
+              parentId = resolved;
+            } else if (sec.source.parentId) {
+              const parent = working.tasks[sec.source.parentId];
+              if (!parent || parent.deletedAt !== null) {
+                errors.push(`${labelPrefix}：分区「${secTitle}」引用的容器 ${sec.source.parentId} 不存在或已删除。`);
+                failed = true;
+                break;
+              }
+              if (state.tasks[parent.id]) recordAncestorChain(state, base, parent.id);
+              parentId = parent.id;
+            } else {
+              errors.push(`${labelPrefix}：分区「${secTitle}」缺少容器引用。`);
+              failed = true;
+              break;
+            }
+            resolvedSource = { kind: 'parent', parentId };
+          }
+
+          let resolvedBoardParentId: string | null | undefined;
+          if (sec.boardParentTempId) {
+            const resolved = tempIds.get(sec.boardParentTempId);
+            if (!resolved) {
+              errors.push(`${labelPrefix}：分区「${secTitle}」未找到前置 boardParentTempId「${sec.boardParentTempId}」。`);
+              failed = true;
+              break;
+            }
+            resolvedBoardParentId = resolved;
+          } else if (sec.boardParentId !== undefined) {
+            if (sec.boardParentId === null) {
+              resolvedBoardParentId = null;
+            } else {
+              const bp = working.tasks[sec.boardParentId];
+              if (!bp || bp.deletedAt !== null) {
+                errors.push(`${labelPrefix}：分区「${secTitle}」引用的看板父项 ${sec.boardParentId} 不存在或已删除。`);
+                failed = true;
+                break;
+              }
+              if (state.tasks[bp.id]) recordAncestorChain(state, base, bp.id);
+              resolvedBoardParentId = bp.id;
+            }
+          }
+
+          const resolvedFilter: TaskFilterSpec = {};
+          if (sec.filter) {
+            if (sec.filter.query !== undefined) resolvedFilter.query = sec.filter.query;
+            if (sec.filter.statuses !== undefined) resolvedFilter.statuses = [...sec.filter.statuses];
+            if (sec.filter.priorities !== undefined) resolvedFilter.priorities = [...sec.filter.priorities];
+            if (sec.filter.dueState !== undefined) resolvedFilter.dueState = sec.filter.dueState;
+            if (sec.filter.dateState !== undefined) resolvedFilter.dateState = sec.filter.dateState;
+            if (sec.filter.focusedOnly !== undefined) resolvedFilter.focusedOnly = sec.filter.focusedOnly;
+            if (sec.filter.pinnedOnly !== undefined) resolvedFilter.pinnedOnly = sec.filter.pinnedOnly;
+            if (sec.filter.leavesOnly !== undefined) resolvedFilter.leavesOnly = sec.filter.leavesOnly;
+            if (sec.filter.tagMatch !== undefined) resolvedFilter.tagMatch = sec.filter.tagMatch;
+
+            const filterTagIds: string[] = [];
+            if (sec.filter.tagIds) {
+              for (const tid of sec.filter.tagIds) {
+                const t = working.tags[tid];
+                if (!t || t.deletedAt !== null) {
+                  errors.push(`${labelPrefix}：分区「${secTitle}」筛选标签 ${tid} 不存在或已删除。`);
+                  failed = true;
+                  break;
+                }
+                if (state.tags[tid]) recordTagBaseRev(state, base, tid);
+                filterTagIds.push(tid);
+              }
+              if (failed) break;
+            }
+            if (sec.filter.tagNames && sec.filter.tagNames.length > 0) {
+              const tagRes = resolveOrCreateTagNames(state, working, base, sec.filter.tagNames, ctx, warnings);
+              working = tagRes.state;
+              filterTagIds.push(...tagRes.ids);
+            }
+            if (filterTagIds.length > 0) {
+              resolvedFilter.tagIds = [...new Set(filterTagIds)];
+            }
+          }
+
+          resolvedSections.push({
+            id: ctx.nextId(),
+            title: secTitle,
+            source: resolvedSource,
+            filter: resolvedFilter,
+            presentation: sec.presentation,
+            ...(sec.boardDimension ? { boardDimension: sec.boardDimension } : {}),
+            ...(resolvedBoardParentId !== undefined ? { boardParentId: resolvedBoardParentId } : {}),
+            sort: sec.sort ?? 'manual',
+          });
+        }
+        if (failed) break;
+
+        const pageId = ctx.nextId();
+        const page: CustomPageConfig = {
+          id: pageId,
+          title: pageTitle,
+          icon: op.icon?.trim() || 'dashboard',
+          ...(op.layout ? { layout: op.layout } : {}),
+          sections: resolvedSections,
+        };
+        let nextViewConfig: ViewConfig = {
+          ...working.viewConfig,
+          customPages: [...working.viewConfig.customPages, page],
+        };
+        if (op.addToMenu !== false && working.viewConfig.menu[0]?.id) {
+          nextViewConfig = addMenuItem(nextViewConfig, working.viewConfig.menu[0].id, {
+            id: ctx.nextId(),
+            kind: 'custom-page',
+            pageId: page.id,
+            label: page.title,
+          });
+        }
+        if (op.pinToNav === true) {
+          nextViewConfig = addNavEntry(nextViewConfig, 'desktop', {
+            id: ctx.nextId(),
+            kind: 'custom-page',
+            pageId: page.id,
+            label: page.title,
+          });
+          nextViewConfig = addNavEntry(nextViewConfig, 'mobile', {
+            id: ctx.nextId(),
+            kind: 'custom-page',
+            pageId: page.id,
+            label: page.title,
+          });
+        }
+        working = { ...working, viewConfig: nextViewConfig };
+        createdPageIds.push(page.id);
+        const changes: ProposalFieldDelta[] = [
+          { field: '布局', before: '—', after: LAYOUT_LABELS[page.layout ?? 'stack'] },
+          ...page.sections.map((s, sIdx) => ({
+            field: `分区 ${sIdx + 1}`,
+            before: '—',
+            after: `${s.title}（${PRESENTATION_LABELS[s.presentation]}）`,
+          })),
+        ];
+        if (op.pinToNav === true) {
+          changes.push({ field: '导航栏', before: '—', after: '固定到底栏' });
+        }
+        diffs.push({
+          index: i,
+          op: op.op,
+          targetId: page.id,
+          targetTitle: page.title,
+          label: '新建看板页',
+          changes,
+        });
+        break;
+      }
     }
   }
 
   if (errors.length > 0) return { ok: false, errors };
 
-  const summary = input.summary?.trim() || `AI 变更提案（${diffs.length} 项）`;
+  const summary = input.summary?.trim() || `AI 修改建议（${diffs.length} 项）`;
   return {
     ok: true,
     proposal: {
@@ -1239,6 +1940,7 @@ export function buildProposal(
       base,
       previewState: working,
       warnings,
+      ...(createdPageIds.length > 0 ? { createdPageIds } : {}),
     },
   };
 }
@@ -1326,16 +2028,23 @@ function summarizeTask(
     isPinned: task.isPinned,
     isFocused: task.isFocused,
     focusedDate: task.focusedDate,
-    isCarriedFocus: task.isFocused && task.status !== 'done' && task.focusedDate !== null && task.focusedDate < todayYmd,
+    isCarriedFocus:
+      task.isFocused &&
+      task.status !== 'done' &&
+      task.status !== 'abandoned' &&
+      task.focusedDate !== null &&
+      task.focusedDate < todayYmd,
     scheduledAt: task.scheduledAt,
     scheduledEndAt: task.scheduledEndAt,
     scheduledHasTime: task.scheduledHasTime,
     dueAt: task.dueAt,
     effectiveDue: due?.value ?? null,
-    overdue: task.status !== 'done' && isDueOverdue(due, todayYmd, nowLocalIso),
+    overdue: task.status !== 'done' && task.status !== 'abandoned' && isDueOverdue(due, todayYmd, nowLocalIso),
     tagIds: task.tagIds,
     childCount: childCounts.get(task.id) ?? 0,
     noteSnippet: task.note ? `${task.note.slice(0, 120)}${task.note.length > 120 ? '…' : ''}` : '',
+    ...(task.isList ? { isList: true } : {}),
+    ...(task.nonCompletable ? { nonCompletable: true } : {}),
     deletedAt: task.deletedAt,
     rev: task.rev,
   };
@@ -1380,6 +2089,7 @@ function serializeProposalSummary(proposal: Proposal, extra?: Record<string, unk
     diffs: proposal.diffs,
     warnings: proposal.warnings,
     base: proposal.base,
+    ...(proposal.createdPageIds ? { createdPageIds: proposal.createdPageIds } : {}),
     ...extra,
   };
 }
@@ -1504,7 +2214,7 @@ export function executeAiTool(
       const childCounts = buildChildCountMap(state.tasks);
       const live = Object.values(state.tasks).filter((t) => t.deletedAt === null);
       const focus = live
-        .filter((t) => t.status !== 'done' && t.isFocused)
+        .filter((t) => t.status !== 'done' && t.status !== 'abandoned' && t.isFocused)
         .sort((a, b) => (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) || a.order - b.order)
         .map((t) => ({
           ...summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts),
@@ -1514,8 +2224,8 @@ export function executeAiTool(
         .filter((t) => t.status === 'inbox')
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
         .map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts));
-      const candidateParents = live
-        .filter((t) => t.status === 'active' && t.parentId === null)
+      const activeLists = live.filter((t) => t.status === 'active' && t.isList === true);
+      const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
         .slice(0, 40)
         .map((t) => ({ id: t.id, title: t.title, childCount: childCounts.get(t.id) ?? 0 }));
@@ -1542,7 +2252,7 @@ export function executeAiTool(
       const upcoming = [];
       const highPriorityDateless = [];
       for (const task of Object.values(state.tasks)) {
-        if (task.deletedAt !== null || task.status === 'done') continue;
+        if (task.deletedAt !== null || task.status === 'done' || task.status === 'abandoned') continue;
         const due = resolveDue(task);
         if (due) {
           if (isDueOverdue(due, ctx.todayYmd, ctx.nowLocalIso)) {

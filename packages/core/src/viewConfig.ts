@@ -1,23 +1,36 @@
+import { normalizeIcsSubscriptionUrl } from './interop';
+import { normalizeRecurrenceExclusions } from './recurrence';
 import type {
   AppState,
+  BoardTemplateMeta,
   BoardDimension,
   BuiltinViewId,
   CreateDefaults,
   CustomPageConfig,
+  CustomPageTemplateId,
+  CustomPageTemplateMeta,
+  ExplicitPriority,
+  IcsSubscription,
   ListDensity,
   MenuGroup,
   NavActionId,
   NavEntryRef,
   NavSurface,
   PageSectionConfig,
+  RecurrenceFreq,
+  RecurrenceRule,
   ResolvedTarget,
   RowDisplayConfig,
+  RowQuickAction,
   RowFieldKey,
   SectionPresentation,
   SectionSource,
   SortField,
   TaskFilterSpec,
+  TaskTemplate,
+  TaskTemplateNode,
   ThemePreference,
+  TrashRetentionDays,
   ViewConfig,
 } from './types';
 
@@ -56,6 +69,16 @@ const VALID_FIELD: Record<RowFieldKey, true> = {
   recurrence: true,
   tags: true,
   note: true,
+};
+
+const VALID_ROW_QUICK_ACTION: Record<RowQuickAction, true> = {
+  none: true,
+  'add-child': true,
+  zoom: true,
+  focus: true,
+  pin: true,
+  due: true,
+  priority: true,
 };
 
 const VALID_DENSITY: Record<ListDensity, true> = {
@@ -127,6 +150,8 @@ export function createDefaultRowDisplay(): RowDisplayConfig {
     },
     showBreadcrumb: true,
     showQuickActions: true,
+    rowActions: ['add-child', 'none'],
+    addChildInSwipe: false,
     density: 'standard',
     priorityTint: false,
   };
@@ -145,7 +170,7 @@ export function createDefaultNav(): NavEntryRef[] {
   return [
     { id: 'nav-tasks', kind: 'builtin-view', view: 'tasks' },
     { id: 'nav-inbox', kind: 'builtin-view', view: 'inbox' },
-    { id: 'nav-tags', kind: 'builtin-view', view: 'tags' },
+    { id: 'nav-quick-add', kind: 'action', action: 'quick-add', label: '新建' },
     { ...PERSISTENT_MENU_ENTRY },
   ];
 }
@@ -158,6 +183,7 @@ export function createDefaultMenu(): MenuGroup[] {
       items: [
         { id: 'menu-board', kind: 'builtin-view', view: 'board' },
         { id: 'menu-calendar', kind: 'builtin-view', view: 'calendar' },
+        { id: 'menu-tags', kind: 'builtin-view', view: 'tags' },
         { id: 'menu-search', kind: 'builtin-view', view: 'search' },
       ],
     },
@@ -187,6 +213,10 @@ export function createDefaultViewConfig(): ViewConfig {
     },
     menu: createDefaultMenu(),
     customPages: [],
+    icsSubscriptions: [],
+    boardHideEmpty: false,
+    trashRetentionDays: 30,
+    taskTemplates: [],
   };
 }
 
@@ -296,6 +326,114 @@ function sanitizeSection(raw: unknown): PageSectionConfig | null {
   };
 }
 
+const VALID_PRIORITY: Record<ExplicitPriority, true> = {
+  inherit: true,
+  none: true,
+  low: true,
+  medium: true,
+  high: true,
+  urgent: true,
+};
+
+const VALID_FREQ: Record<RecurrenceFreq, true> = {
+  daily: true,
+  weekly: true,
+  monthly: true,
+  yearly: true,
+  interval_days: true,
+};
+
+function sanitizeTemplateReminderOffsets(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const unique = [
+    ...new Set(
+      raw.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 43200),
+    ),
+  ]
+    .sort((a, b) => a - b)
+    .slice(0, 6);
+  return unique.length > 0 ? unique : undefined;
+}
+
+function sanitizeTemplateRecurrence(raw: unknown): RecurrenceRule | null | undefined {
+  if (raw === null) return null;
+  if (!isPlainObject(raw) || typeof raw.freq !== 'string' || !VALID_FREQ[raw.freq as RecurrenceFreq]) {
+    return undefined;
+  }
+  const interval =
+    typeof raw.interval === 'number' && Number.isFinite(raw.interval) && raw.interval >= 1
+      ? Math.floor(raw.interval)
+      : 1;
+  const weekdays = Array.isArray(raw.weekdays)
+    ? [...new Set(raw.weekdays.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6))]
+    : undefined;
+  const anchorDay =
+    typeof raw.anchorDay === 'number' && Number.isInteger(raw.anchorDay) && raw.anchorDay >= 1 && raw.anchorDay <= 31
+      ? raw.anchorDay
+      : undefined;
+  const candidate: RecurrenceRule = {
+    freq: raw.freq as RecurrenceFreq,
+    interval,
+    ...(weekdays && weekdays.length > 0 ? { weekdays } : {}),
+    ...(Array.isArray(raw.skipWeekdays) ? { skipWeekdays: raw.skipWeekdays as number[] } : {}),
+    ...(Array.isArray(raw.skipDates) ? { skipDates: raw.skipDates as string[] } : {}),
+    ...(anchorDay !== undefined ? { anchorDay } : {}),
+    ...(isPlainObject(raw.monthDayNth) ? { monthDayNth: raw.monthDayNth as unknown as RecurrenceRule['monthDayNth'] } : {}),
+    ...(typeof raw.endDate === 'string' ? { endDate: raw.endDate } : {}),
+    ...(typeof raw.maxCount === 'number' ? { maxCount: raw.maxCount } : {}),
+    ...(typeof raw.completedCount === 'number' ? { completedCount: raw.completedCount } : {}),
+    ...(raw.calendar === 'lunar' || raw.calendar === 'gregorian' ? { calendar: raw.calendar } : {}),
+    ...(typeof raw.lunarMonth === 'number' ? { lunarMonth: raw.lunarMonth } : {}),
+    ...(typeof raw.lunarDay === 'number' ? { lunarDay: raw.lunarDay } : {}),
+    ...(typeof raw.lunarLeap === 'boolean' ? { lunarLeap: raw.lunarLeap } : {}),
+    ...(raw.holidayMode === 'none' || raw.holidayMode === 'cn-workday' || raw.holidayMode === 'cn-holiday'
+      ? { holidayMode: raw.holidayMode }
+      : {}),
+    basis: raw.basis === 'completion' ? 'completion' : 'scheduled',
+    resetChildrenOnRepeat: Boolean(raw.resetChildrenOnRepeat),
+  };
+  return normalizeRecurrenceExclusions(candidate);
+}
+
+function sanitizeTaskTemplateNode(raw: unknown, depth: number): TaskTemplateNode | null {
+  if (depth > 20 || !isPlainObject(raw)) return null;
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  if (!title) return null;
+  const note = typeof raw.note === 'string' ? raw.note : '';
+  const priority: ExplicitPriority =
+    typeof raw.priority === 'string' && VALID_PRIORITY[raw.priority as ExplicitPriority]
+      ? (raw.priority as ExplicitPriority)
+      : 'inherit';
+  const tagIds = Array.isArray(raw.tagIds)
+    ? [...new Set(raw.tagIds.filter((s): s is string => typeof s === 'string' && s.length > 0))]
+    : [];
+  const recurrence = sanitizeTemplateRecurrence(raw.recurrence);
+  const reminderTime =
+    raw.reminderTime === null
+      ? null
+      : typeof raw.reminderTime === 'string' && HHMM_RE.test(raw.reminderTime.trim())
+        ? raw.reminderTime.trim()
+        : undefined;
+  const reminderOffsets = sanitizeTemplateReminderOffsets(raw.reminderOffsets);
+  const children = Array.isArray(raw.children)
+    ? raw.children
+        .map((c) => sanitizeTaskTemplateNode(c, depth + 1))
+        .filter((c): c is TaskTemplateNode => c !== null)
+    : [];
+  return {
+    title,
+    note,
+    priority,
+    ...(typeof raw.isList === 'boolean' ? { isList: raw.isList } : {}),
+    ...(typeof raw.nonCompletable === 'boolean' ? { nonCompletable: raw.nonCompletable } : {}),
+    tagIds,
+    ...(recurrence !== undefined ? { recurrence } : {}),
+    ...(reminderTime !== undefined ? { reminderTime } : {}),
+    ...(reminderOffsets !== undefined ? { reminderOffsets } : {}),
+    children,
+  };
+}
+
 /** Normalizes both v1 M1ViewPrefs and v2 ViewConfig records safely. */
 export function normalizeViewConfig(raw: unknown): ViewConfig {
   const defaults = createDefaultViewConfig();
@@ -326,6 +464,15 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
     }
     if (typeof raw.rowDisplay.showBreadcrumb === 'boolean') rd.showBreadcrumb = raw.rowDisplay.showBreadcrumb;
     if (typeof raw.rowDisplay.showQuickActions === 'boolean') rd.showQuickActions = raw.rowDisplay.showQuickActions;
+    if (Array.isArray(raw.rowDisplay.rowActions)) {
+      const a0 = raw.rowDisplay.rowActions[0];
+      const a1 = raw.rowDisplay.rowActions[1];
+      rd.rowActions = [
+        VALID_ROW_QUICK_ACTION[a0 as RowQuickAction] ? (a0 as RowQuickAction) : rd.rowActions[0],
+        VALID_ROW_QUICK_ACTION[a1 as RowQuickAction] ? (a1 as RowQuickAction) : rd.rowActions[1],
+      ];
+    }
+    if (typeof raw.rowDisplay.addChildInSwipe === 'boolean') rd.addChildInSwipe = raw.rowDisplay.addChildInSwipe;
     if (VALID_DENSITY[raw.rowDisplay.density as ListDensity]) rd.density = raw.rowDisplay.density as ListDensity;
     if (typeof raw.rowDisplay.priorityTint === 'boolean') rd.priorityTint = raw.rowDisplay.priorityTint;
   } else if (typeof raw.priorityTint === 'boolean') {
@@ -397,6 +544,7 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
           id: p.id as string,
           title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : '自定义页面',
           icon: typeof p.icon === 'string' && p.icon.trim() ? p.icon.trim() : 'dashboard',
+          ...(p.layout === 'grid-2' ? { layout: 'grid-2' as const } : {}),
           sections: Array.isArray(p.sections)
             ? p.sections.map(sanitizeSection).filter((x): x is PageSectionConfig => x !== null)
             : [],
@@ -418,6 +566,95 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
         .slice(0, 5)
     : [];
 
+  const icsSubscriptions: IcsSubscription[] = [];
+  if (Array.isArray(raw.icsSubscriptions)) {
+    const seenSubIds = new Set<string>();
+    const g: unknown = globalThis;
+    const urlCtor =
+      typeof g === 'object' && g !== null && 'URL' in g && typeof g.URL === 'function' ? g.URL : null;
+    for (const entry of raw.icsSubscriptions) {
+      if (!isPlainObject(entry)) continue;
+      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+      if (!id || seenSubIds.has(id)) continue;
+      const url = typeof entry.url === 'string' ? normalizeIcsSubscriptionUrl(entry.url) : null;
+      if (!url) continue;
+      seenSubIds.add(id);
+      const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+      let fallbackName = url;
+      if (!rawName && urlCtor) {
+        try {
+          const parsed: unknown = Reflect.construct(urlCtor, [url]);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            'hostname' in parsed &&
+            typeof parsed.hostname === 'string' &&
+            parsed.hostname
+          ) {
+            fallbackName = parsed.hostname;
+          }
+        } catch {
+          fallbackName = url;
+        }
+      }
+      const name = rawName || fallbackName;
+      const targetStatus: 'active' | 'inbox' = entry.targetStatus === 'inbox' ? 'inbox' : 'active';
+      const parentId = typeof entry.parentId === 'string' && entry.parentId.trim() ? entry.parentId.trim() : null;
+      const enabled = typeof entry.enabled === 'boolean' ? entry.enabled : true;
+      const lastSyncedAt =
+        typeof entry.lastSyncedAt === 'string' && entry.lastSyncedAt.trim() ? entry.lastSyncedAt.trim() : null;
+      const lastError =
+        typeof entry.lastError === 'string' && entry.lastError.trim() ? entry.lastError.trim() : null;
+      const lastCount =
+        typeof entry.lastCount === 'number' && Number.isInteger(entry.lastCount) && entry.lastCount >= 0
+          ? entry.lastCount
+          : 0;
+      const mode: 'import' | 'overlay' = entry.mode === 'overlay' ? 'overlay' : 'import';
+      const rawColor = typeof entry.color === 'string' ? entry.color.trim() : '';
+      const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#2b5f8a';
+      icsSubscriptions.push({
+        id,
+        name,
+        url,
+        targetStatus,
+        parentId,
+        enabled,
+        lastSyncedAt,
+        lastError,
+        lastCount,
+        mode,
+        color,
+      });
+      if (icsSubscriptions.length >= 30) break;
+    }
+  }
+
+  const boardHideEmpty = Boolean(raw.boardHideEmpty);
+  const trashRetentionDays: TrashRetentionDays =
+    raw.trashRetentionDays === 0 ||
+    raw.trashRetentionDays === 7 ||
+    raw.trashRetentionDays === 30 ||
+    raw.trashRetentionDays === 90
+      ? raw.trashRetentionDays
+      : 30;
+
+  const taskTemplates: TaskTemplate[] = [];
+  if (Array.isArray(raw.taskTemplates)) {
+    const seenTemplateIds = new Set<string>();
+    for (const entry of raw.taskTemplates) {
+      if (!isPlainObject(entry)) continue;
+      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+      if (!id || seenTemplateIds.has(id)) continue;
+      const root = sanitizeTaskTemplateNode(entry.root, 0);
+      if (!root) continue;
+      seenTemplateIds.add(id);
+      const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : root.title;
+      const createdAt = typeof entry.createdAt === 'string' && entry.createdAt.trim() ? entry.createdAt.trim() : '';
+      taskTemplates.push({ id, name, createdAt, root });
+      if (taskTemplates.length >= 40) break;
+    }
+  }
+
   return {
     rowDisplay: rd,
     theme: VALID_THEME[raw.theme as ThemePreference] ? (raw.theme as ThemePreference) : defaults.theme,
@@ -432,6 +669,10 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
     },
     menu,
     customPages,
+    icsSubscriptions,
+    boardHideEmpty,
+    trashRetentionDays,
+    taskTemplates,
   };
 }
 
@@ -565,6 +806,36 @@ export function moveNavEntry(
   };
 }
 
+export function reorderNavEntry(
+  config: ViewConfig,
+  surface: NavSurface,
+  fromIndex: number,
+  toIndex: number,
+): ViewConfig {
+  const list = config.nav[surface];
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= list.length ||
+    toIndex < 0 ||
+    toIndex >= list.length ||
+    fromIndex === toIndex
+  ) {
+    return config;
+  }
+  const next = [...list];
+  const [item] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, item!);
+  return {
+    ...config,
+    nav: {
+      ...config.nav,
+      [surface]: ensurePersistentMenu(next),
+    },
+  };
+}
+
 export function addMenuItem(config: ViewConfig, groupId: string, entry: NavEntryRef): ViewConfig {
   if (entry.kind === 'persistent-menu') return config;
   const exists = config.menu.some((g) => g.items.some((x) => sameEntryTarget(x, entry)));
@@ -638,3 +909,332 @@ export function resolveEffectiveRowDisplay(
       : base.visibleFields,
   };
 }
+
+/** Builds four non-overlapping Eisenhower matrix sections (importance x urgency within 7 days). */
+export function createEisenhowerSections(
+  source: SectionSource,
+  nextId: () => string,
+): PageSectionConfig[] {
+  const cloneSource = (): SectionSource => ({ ...source });
+  return [
+    {
+      id: nextId(),
+      title: '重要且紧急 · 马上做',
+      source: cloneSource(),
+      filter: { priorities: ['urgent', 'high'], dueState: 'due-soon', leavesOnly: true },
+      presentation: 'list',
+      sort: 'due',
+    },
+    {
+      id: nextId(),
+      title: '重要不紧急 · 排期做',
+      source: cloneSource(),
+      filter: { priorities: ['urgent', 'high'], dueState: 'later-or-none', leavesOnly: true },
+      presentation: 'list',
+      sort: 'due',
+    },
+    {
+      id: nextId(),
+      title: '紧急不重要 · 尽快处理',
+      source: cloneSource(),
+      filter: { priorities: ['medium', 'low', 'none'], dueState: 'due-soon', leavesOnly: true },
+      presentation: 'list',
+      sort: 'due',
+    },
+    {
+      id: nextId(),
+      title: '不重要不紧急 · 有空再看',
+      source: cloneSource(),
+      filter: { priorities: ['medium', 'low', 'none'], dueState: 'later-or-none', leavesOnly: true },
+      presentation: 'list',
+      sort: 'priority',
+    },
+  ];
+}
+
+export const CUSTOM_PAGE_TEMPLATES: readonly CustomPageTemplateMeta[] = [
+  {
+    id: 'today-cockpit',
+    title: '今日行动台',
+    description: '每天打开先看这里：焦点、逾期、今天到期和收件箱一次看完',
+    icon: 'wbSunny',
+    layout: 'stack',
+    supportsSource: false,
+    previewSections: ['今日焦点', '已逾期', '今天到期', '收集箱待整理'],
+  },
+  {
+    id: 'eisenhower',
+    title: '重要紧急四象限',
+    description: '按优先级和 7 天内截止日期，把待办自动分成四个象限',
+    icon: 'dashboard',
+    layout: 'grid-2',
+    supportsSource: true,
+    previewSections: ['重要且紧急 · 马上做', '重要不紧急 · 排期做', '紧急不重要 · 尽快处理', '不重要不紧急 · 有空再看'],
+  },
+  {
+    id: 'weekly-sprint',
+    title: '本周推进',
+    description: '聚焦高优先级和接下来 7 天的安排，其余放在备忘区',
+    icon: 'calendarMonth',
+    layout: 'grid-2',
+    supportsSource: true,
+    previewSections: ['本周高优', '未来 7 天日程', '无日期备忘'],
+  },
+  {
+    id: 'gtd-flow',
+    title: '收集与执行总览',
+    description: '从随手记到按标签推进，适合定期清空收集箱和复盘',
+    icon: 'inbox',
+    layout: 'stack',
+    supportsSource: false,
+    previewSections: ['收集箱待整理', '高优下一步', '按标签分列看板', '以后再看'],
+  },
+  {
+    id: 'overdue-rescue',
+    title: '逾期与紧急清理',
+    description: '专门用来快速清掉过期项和火烧眉毛的紧急事项',
+    icon: 'flag',
+    layout: 'stack',
+    supportsSource: true,
+    previewSections: ['已逾期', '紧急待办', '高优先级'],
+  },
+  {
+    id: 'priority-board',
+    title: '优先级看板页',
+    description: '把指定范围的待办直接铺成按优先级分列的横排看板',
+    icon: 'viewKanban',
+    layout: 'stack',
+    supportsSource: true,
+    previewSections: ['按优先级看板', '无日期高优提醒'],
+  },
+  {
+    id: 'blank',
+    title: '空白页面',
+    description: '不放预设区块，进去后自己一个个搭配来源和筛选条件',
+    icon: 'add',
+    layout: 'stack',
+    supportsSource: false,
+    previewSections: [],
+  },
+];
+
+export function buildCustomPageFromTemplate(
+  templateId: CustomPageTemplateId,
+  source: SectionSource,
+  nextId: () => string,
+): { title: string; icon: string; layout: 'stack' | 'grid-2'; sections: PageSectionConfig[] } {
+  const cloneSource = (): SectionSource => ({ ...source });
+  switch (templateId) {
+    case 'eisenhower':
+      return {
+        title: '重要紧急四象限',
+        icon: 'dashboard',
+        layout: 'grid-2',
+        sections: createEisenhowerSections(source, nextId),
+      };
+    case 'today-cockpit':
+      return {
+        title: '今日行动台',
+        icon: 'wbSunny',
+        layout: 'stack',
+        sections: [
+          {
+            id: nextId(),
+            title: '今日焦点',
+            source: { kind: 'focus' },
+            filter: { leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+          {
+            id: nextId(),
+            title: '已逾期',
+            source: { kind: 'all-active' },
+            filter: { dueState: 'overdue', leavesOnly: true },
+            presentation: 'list',
+            sort: 'due',
+          },
+          {
+            id: nextId(),
+            title: '今天到期',
+            source: { kind: 'all-active' },
+            filter: { dueState: 'today', leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+          {
+            id: nextId(),
+            title: '收集箱待整理',
+            source: { kind: 'inbox' },
+            filter: {},
+            presentation: 'list',
+            sort: 'manual',
+          },
+        ],
+      };
+    case 'weekly-sprint':
+      return {
+        title: '本周推进',
+        icon: 'calendarMonth',
+        layout: 'grid-2',
+        sections: [
+          {
+            id: nextId(),
+            title: '本周高优',
+            source: cloneSource(),
+            filter: { priorities: ['urgent', 'high'], dueState: 'due-soon', leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+          {
+            id: nextId(),
+            title: '未来 7 天日程',
+            source: cloneSource(),
+            filter: { dueState: 'week', leavesOnly: true },
+            presentation: 'agenda',
+            sort: 'due',
+          },
+          {
+            id: nextId(),
+            title: '无日期备忘',
+            source: cloneSource(),
+            filter: { dateState: 'no-date', leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+        ],
+      };
+    case 'gtd-flow':
+      return {
+        title: '收集与执行总览',
+        icon: 'inbox',
+        layout: 'stack',
+        sections: [
+          {
+            id: nextId(),
+            title: '收集箱待整理',
+            source: { kind: 'inbox' },
+            filter: {},
+            presentation: 'list',
+            sort: 'manual',
+          },
+          {
+            id: nextId(),
+            title: '高优下一步',
+            source: { kind: 'all-active' },
+            filter: { priorities: ['urgent', 'high'], leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+          {
+            id: nextId(),
+            title: '按标签分列看板',
+            source: { kind: 'all-active' },
+            filter: { leavesOnly: true },
+            presentation: 'board',
+            boardDimension: 'tag',
+            sort: 'manual',
+          },
+          {
+            id: nextId(),
+            title: '以后再看',
+            source: { kind: 'all-active' },
+            filter: { priorities: ['medium', 'low', 'none'], dueState: 'later-or-none', leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+        ],
+      };
+    case 'overdue-rescue':
+      return {
+        title: '逾期与紧急清理',
+        icon: 'flag',
+        layout: 'stack',
+        sections: [
+          {
+            id: nextId(),
+            title: '已逾期',
+            source: cloneSource(),
+            filter: { dueState: 'overdue', leavesOnly: true },
+            presentation: 'list',
+            sort: 'due',
+          },
+          {
+            id: nextId(),
+            title: '紧急待办',
+            source: cloneSource(),
+            filter: { priorities: ['urgent'], leavesOnly: true },
+            presentation: 'list',
+            sort: 'due',
+          },
+          {
+            id: nextId(),
+            title: '高优先级',
+            source: cloneSource(),
+            filter: { priorities: ['high'], leavesOnly: true },
+            presentation: 'list',
+            sort: 'due',
+          },
+        ],
+      };
+    case 'priority-board':
+      return {
+        title: '优先级看板页',
+        icon: 'viewKanban',
+        layout: 'stack',
+        sections: [
+          {
+            id: nextId(),
+            title: '按优先级看板',
+            source: cloneSource(),
+            filter: { leavesOnly: true },
+            presentation: 'board',
+            boardDimension: 'priority',
+            sort: 'due',
+          },
+          {
+            id: nextId(),
+            title: '无日期高优提醒',
+            source: cloneSource(),
+            filter: { priorities: ['urgent', 'high'], dateState: 'no-date', leavesOnly: true },
+            presentation: 'list',
+            sort: 'priority',
+          },
+        ],
+      };
+    case 'blank':
+      return {
+        title: '空白页面',
+        icon: 'add',
+        layout: 'stack',
+        sections: [],
+      };
+  }
+}
+
+export const BOARD_TEMPLATES: readonly BoardTemplateMeta[] = [
+  {
+    id: 'workflow',
+    title: '流程进度看板',
+    description: '经典三步加归档列，适合跟进事情从开始到完成',
+    rootTitle: '流程看板',
+    icon: 'viewKanban',
+    columns: ['待处理', '进行中', '待确认', '已完成'],
+  },
+  {
+    id: 'sprint',
+    title: '项目推进看板',
+    description: '拆出需求池、本周推进和待验收，适合版本或阶段任务',
+    rootTitle: '项目推进',
+    icon: 'checklist',
+    columns: ['需求池', '本周推进', '待验收'],
+  },
+  {
+    id: 'study',
+    title: '学习阅读看板',
+    description: '把想学的内容按进度排开，学完归入待复习巩固',
+    rootTitle: '学习计划',
+    icon: 'notes',
+    columns: ['待学清单', '学习中', '待复习'],
+  },
+];

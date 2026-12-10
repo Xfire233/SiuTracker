@@ -1,9 +1,13 @@
 <script lang="ts">
   import autoAwesome from '@ktibow/iconset-material-symbols/auto-awesome-rounded';
+  import gridView from '@ktibow/iconset-material-symbols/grid-view-rounded';
+  import helpOutline from '@ktibow/iconset-material-symbols/help-outline-rounded';
   import { getIconPaths, type IconName } from '../lib/icons';
 
   const EXTRA_GLYPHS = {
     autoAwesome: [...autoAwesome.body.matchAll(/\bd="([^"]+)"/g)].map((m) => m[1]!),
+    gridView: [...gridView.body.matchAll(/\bd="([^"]+)"/g)].map((m) => m[1]!),
+    helpOutline: [...helpOutline.body.matchAll(/\bd="([^"]+)"/g)].map((m) => m[1]!),
   } as const;
 
   type ExtraIconName = keyof typeof EXTRA_GLYPHS;

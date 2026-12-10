@@ -15,7 +15,7 @@ import {
   startOfWeekYmd,
   weekdayOfYmd,
 } from './time';
-import { updateTask } from './tree';
+import { isTaskClosed, updateTask } from './tree';
 import type {
   AppState,
   CalendarDay,
@@ -106,17 +106,17 @@ export function projectCalendar(state: AppState, options: ProjectCalendarOptions
   const unscheduledTasks = [];
   for (const task of Object.values(state.tasks)) {
     if (task.deletedAt !== null || task.status === 'inbox') continue;
-    if (!options.showCompleted && task.status === 'done') continue;
+    if (!options.showCompleted && isTaskClosed(task.status)) continue;
 
     const prio = resolveEffectivePriority(task.id, state.tasks);
     const effectiveDue = resolveDue(task);
-    const overdue = task.status !== 'done' && isDueOverdue(effectiveDue, options.todayYmd, options.nowLocalIso);
+    const overdue = !isTaskClosed(task.status) && isDueOverdue(effectiveDue, options.todayYmd, options.nowLocalIso);
 
     const schedYmd = task.scheduledAt ? task.scheduledAt.slice(0, 10) : null;
     const explicitDueYmd = task.dueAt ? task.dueAt.slice(0, 10) : null;
 
     if (schedYmd === null && explicitDueYmd === null) {
-      if (task.status !== 'done') unscheduledTasks.push(task);
+      if (!isTaskClosed(task.status)) unscheduledTasks.push(task);
       continue;
     }
 
@@ -164,8 +164,8 @@ export function projectCalendar(state: AppState, options: ProjectCalendarOptions
   }
 
   const compareEntry = (a: CalendarEntry, b: CalendarEntry): number => {
-    if ((a.task.status === 'done') !== (b.task.status === 'done')) {
-      return a.task.status === 'done' ? 1 : -1;
+    if (isTaskClosed(a.task.status) !== isTaskClosed(b.task.status)) {
+      return isTaskClosed(a.task.status) ? 1 : -1;
     }
     if (a.hasTime !== b.hasTime) return a.hasTime ? 1 : -1;
     if (a.timeLabel && b.timeLabel && a.timeLabel !== b.timeLabel) {

@@ -1,5 +1,7 @@
 <script lang="ts">
   import {
+    CUSTOM_PAGE_TEMPLATES,
+    buildCustomPageFromTemplate,
     collectSourceTasks,
     deriveContextFromFilter,
     matchesTaskFilter,
@@ -7,6 +9,8 @@
     resolveDue,
     type BoardDimension,
     type CustomPageConfig,
+    type CustomPageLayout,
+    type CustomPageTemplateId,
     type DueFilterState,
     type EffectivePriority,
     type ListDensity,
@@ -15,7 +19,10 @@
     type SectionSource,
     type SortField,
   } from '@siutracker/core';
+  import { M3eSnackbar } from '@m3e/web/snackbar';
+  import { aiController } from '../lib/aiController.svelte';
   import { formatDueLabel } from '../lib/dateFormat';
+  import { asIconName } from '../lib/icons';
   import { BOARD_DIMENSION_LABELS, DENSITY_LABELS, SORT_LABELS } from '../lib/priorityMeta';
   import { generateId, store } from '../lib/store.svelte';
   import BoardView from './BoardView.svelte';
@@ -32,16 +39,44 @@
   let addingSectionId = $state<string | null>(null);
   let titleDraft = $state('');
   let isEditing = $derived(store.editingCustomPageId === page.id);
+  let templateSourceParentId = $state('');
+  let confirmTemplateId = $state<CustomPageTemplateId | null>(null);
+
+  const EDITOR_TEMPLATES = CUSTOM_PAGE_TEMPLATES.filter((t) => t.id !== 'blank');
+  let confirmTemplate = $derived(
+    confirmTemplateId
+      ? (CUSTOM_PAGE_TEMPLATES.find((t) => t.id === confirmTemplateId) ?? null)
+      : null,
+  );
 
   $effect(() => {
-    if (isEditing) titleDraft = page.title;
+    if (isEditing) {
+      titleDraft = page.title;
+    } else {
+      confirmTemplateId = null;
+    }
   });
 
-  let activeParents = $derived(
-    Object.values(store.state.tasks)
-      .filter((t) => t.deletedAt === null && t.status !== 'inbox')
-      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)),
-  );
+  let activeParents = $derived.by(() => {
+    const referencedIds: Record<string, true> = {};
+    for (const sec of page.sections) {
+      if (sec.source.kind === 'parent' && sec.source.parentId) {
+        referencedIds[sec.source.parentId] = true;
+      }
+      if (sec.boardParentId) {
+        referencedIds[sec.boardParentId] = true;
+      }
+    }
+    if (templateSourceParentId) referencedIds[templateSourceParentId] = true;
+    return Object.values(store.state.tasks)
+      .filter(
+        (t) =>
+          t.deletedAt === null &&
+          t.status !== 'inbox' &&
+          (Boolean(t.isList || t.nonCompletable) || Boolean(referencedIds[t.id])),
+      )
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
+  });
 
   function addSection(): void {
     const section: PageSectionConfig = {
@@ -86,18 +121,149 @@
     if (kind === 'parent') return { kind: 'parent', parentId: activeParents[0]?.id ?? '' };
     return { kind };
   }
+
+  function resolveTemplateSource(): SectionSource {
+    if (templateSourceParentId && store.state.tasks[templateSourceParentId]?.deletedAt === null) {
+      return { kind: 'parent', parentId: templateSourceParentId };
+    }
+    return { kind: 'all-active' };
+  }
+
+  function isGenericPageTitle(title: string): boolean {
+    const trimmed = title.trim();
+    return trimmed === '' || trimmed === '新页面' || trimmed === '自定义页面' || trimmed === '未命名页面';
+  }
+
+  function applyTemplate(templateId: CustomPageTemplateId): void {
+    const tpl = CUSTOM_PAGE_TEMPLATES.find((t) => t.id === templateId);
+    const source = tpl?.supportsSource ? resolveTemplateSource() : ({ kind: 'all-active' } as const);
+    const built = buildCustomPageFromTemplate(templateId, source, generateId);
+
+    store.updateCustomPage(page.id, (p) => {
+      const shouldRename = templateId !== 'blank' && isGenericPageTitle(p.title);
+      return {
+        ...p,
+        title: shouldRename ? built.title : p.title,
+        icon: templateId !== 'blank' ? built.icon : p.icon,
+        layout: built.layout,
+        sections: built.sections,
+      };
+    });
+
+    if (templateId !== 'blank' && isGenericPageTitle(page.title)) {
+      titleDraft = built.title;
+    }
+
+    if (templateId === 'blank') {
+      confirmTemplateId = null;
+      store.editingCustomPageId = page.id;
+    } else {
+      confirmTemplateId = null;
+    }
+  }
+
+  function handleEditorTemplateClick(templateId: CustomPageTemplateId): void {
+    if (page.sections.length >= 2) {
+      confirmTemplateId = templateId;
+    } else {
+      applyTemplate(templateId);
+    }
+  }
+
+  function openAiBoardDesign(): void {
+    if (aiController.enabled) {
+      store.editingCustomPageId = null;
+      aiController.openDialog('board-design');
+      return;
+    }
+    M3eSnackbar.open('请先在设置中启用并配置 AI 助手', '去设置', {
+      duration: 4000,
+      actionCallback: () => {
+        store.editingCustomPageId = null;
+        store.navigate('settings');
+      },
+    });
+  }
+
+  const KNOWN_PRIO_KEYS: Record<string, true> = {
+    '': true,
+    'urgent,high': true,
+    'medium,low,none': true,
+    urgent: true,
+    high: true,
+    medium: true,
+    low: true,
+    none: true,
+  };
+
+  function encodePriorities(priorities?: readonly EffectivePriority[]): string {
+    if (!priorities || priorities.length === 0) return '';
+    if (priorities.length === 1) return priorities[0]!;
+    const seen: Record<string, true> = {};
+    let uniqueCount = 0;
+    for (const p of priorities) {
+      if (!seen[p]) {
+        seen[p] = true;
+        uniqueCount += 1;
+      }
+    }
+    if (uniqueCount === 2 && seen.urgent && seen.high) return 'urgent,high';
+    if (uniqueCount === 3 && seen.medium && seen.low && seen.none) {
+      return 'medium,low,none';
+    }
+    return priorities.join(',');
+  }
+
+  function decodePriorities(val: string): EffectivePriority[] | undefined {
+    if (!val) return undefined;
+    return val.split(',').filter(Boolean) as EffectivePriority[];
+  }
 </script>
 
 {#if page.sections.length === 0}
-  <div class="empty-state">
-    <Icon name="dashboard" size={32} />
-    <p class="empty-title">此页面还没有区块</p>
-    <m3e-button variant="tonal" size="small" onclick={() => (store.editingCustomPageId = page.id)}>
-      配置区块
-    </m3e-button>
+  <div class="tpl-onboarding">
+    <div class="tpl-gallery-head">
+      <h2>选一套模板开始</h2>
+      <p>点一下就能直接生成页面；进去后点右上角「编辑页面」，随时可以增删区块或改条件。</p>
+    </div>
+
+    <div class="tpl-source-row">
+      <label class="setting-label" for="tpl-gallery-source">套用范围</label>
+      <select
+        id="tpl-gallery-source"
+        class="native-input compact-select"
+        aria-label="选择模板套用范围"
+        bind:value={templateSourceParentId}
+      >
+        <option value="">全部待办</option>
+        {#each activeParents as opt (opt.id)}
+          <option value={opt.id}>仅「{opt.title}」下的待办</option>
+        {/each}
+      </select>
+      <span class="setting-desc">部分总览模板固定汇总全局待办</span>
+    </div>
+
+    <div class="tpl-gallery-grid">
+      {#each CUSTOM_PAGE_TEMPLATES as tpl (tpl.id)}
+        <button type="button" class="tpl-card" onclick={() => applyTemplate(tpl.id)}>
+          <span class="tpl-card-head">
+            <span class="tpl-card-icon"><Icon name={asIconName(tpl.icon)} size={20} /></span>
+            <span class="tpl-card-title">{tpl.title}</span>
+          </span>
+          <span class="tpl-card-desc">{tpl.description}</span>
+          {#if tpl.previewSections.length > 0}
+            <span class="tpl-card-chips">
+              {#each tpl.previewSections as secTitle (secTitle)}
+                <span class="tpl-card-chip">{secTitle}</span>
+              {/each}
+            </span>
+          {/if}
+        </button>
+      {/each}
+    </div>
   </div>
 {:else}
-  <div class="custom-page-stack">
+  <div class="custom-page-stack" class:grid-2={page.layout === 'grid-2'}>
     {#each page.sections as sec (sec.id)}
       {@const ctx = deriveContextFromFilter(sec.source, sec.filter, store.todayYmd)}
       {@const collected = collectSourceTasks(store.state, sec.source, store.viewConfig.showCompleted)}
@@ -163,17 +329,23 @@
               .filter((t) => t.scheduledAt !== null || resolveDue(t) !== null)
               .sort((a, b) => (a.scheduledAt ?? resolveDue(a)!.value).localeCompare(b.scheduledAt ?? resolveDue(b)!.value))}
             {#if dated.length === 0}
-              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">暂无带日期条目</p>
+              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">暂无带日期的待办</p>
             {:else}
               <div class="tree-list">
                 {#each dated as item (item.id)}
                   {@const due = resolveDue(item)}
                   <div class="cal-agenda-row">
-                    <m3e-checkbox
-                      checked={item.status === 'done'}
-                      aria-label={`完成 ${item.title}`}
-                      onchange={() => store.toggleDone(item.id)}
-                    ></m3e-checkbox>
+                    {#if item.nonCompletable}
+                      <span class="list-kind-icon" aria-label="持久清单">
+                        <Icon name="folder" size={16} />
+                      </span>
+                    {:else}
+                      <m3e-checkbox
+                        checked={item.status === 'done'}
+                        aria-label={`完成 ${item.title}`}
+                        onchange={() => store.toggleDone(item.id)}
+                      ></m3e-checkbox>
+                    {/if}
                     <span class="cal-agenda-time">
                       {due
                         ? formatDueLabel(due, store.todayYmd)
@@ -218,7 +390,10 @@
 <m3e-dialog
   class="detail-dialog"
   open={isEditing}
-  onclosed={() => (store.editingCustomPageId = null)}
+  onclosed={() => {
+    confirmTemplateId = null;
+    store.editingCustomPageId = null;
+  }}
 >
   <span slot="header">编辑自定义页面</span>
   <div class="detail-body">
@@ -250,7 +425,82 @@
       </m3e-button>
     </div>
 
+    <div class="setting-row">
+      <label class="field-group" style="flex: 1;">
+        <span>页面排版</span>
+        <select
+          class="native-input"
+          value={page.layout ?? 'stack'}
+          onchange={(e) => {
+            const layout = (e.currentTarget as HTMLSelectElement).value as CustomPageLayout;
+            store.updateCustomPage(page.id, (p) => ({ ...p, layout }));
+          }}
+        >
+          <option value="stack">单列排列</option>
+          <option value="grid-2">双列宫格（适合四象限）</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="editor-group-box">
+      <div class="setting-row">
+        <span class="setting-label">快速套用模板</span>
+        <m3e-button variant="tonal" size="extra-small" onclick={openAiBoardDesign}>
+          <Icon slot="icon" name="autoAwesome" size={16} />
+          AI 设计看板
+        </m3e-button>
+      </div>
+      <div class="setting-row">
+        <label class="field-group" style="flex: 1;">
+          <span>套用范围</span>
+          <select
+            class="native-input"
+            aria-label="选择模板套用范围"
+            bind:value={templateSourceParentId}
+          >
+            <option value="">全部待办</option>
+            {#each activeParents as opt (opt.id)}
+              <option value={opt.id}>仅「{opt.title}」下的待办</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+      <div class="tpl-editor-grid">
+        {#each EDITOR_TEMPLATES as tpl (tpl.id)}
+          <button
+            type="button"
+            class="tpl-editor-pill"
+            onclick={() => handleEditorTemplateClick(tpl.id)}
+          >
+            <Icon name={asIconName(tpl.icon)} size={16} />
+            <span>{tpl.title}</span>
+          </button>
+        {/each}
+      </div>
+      {#if confirmTemplate}
+        {@const targetTpl = confirmTemplate}
+        <div class="tpl-editor-confirm">
+          <span>将把当前 {page.sections.length} 个区块替换为「{targetTpl.title}」，原有筛选会覆盖。</span>
+          <m3e-button
+            variant="filled"
+            size="extra-small"
+            onclick={() => applyTemplate(targetTpl.id)}
+          >
+            确认替换
+          </m3e-button>
+          <m3e-button
+            variant="text"
+            size="extra-small"
+            onclick={() => (confirmTemplateId = null)}
+          >
+            取消
+          </m3e-button>
+        </div>
+      {/if}
+    </div>
+
     {#each page.sections as sec, idx (sec.id)}
+      {@const prioKey = encodePriorities(sec.filter.priorities)}
       <div class="editor-group-box">
         <div class="setting-row">
           <input
@@ -283,7 +533,7 @@
 
         <div class="time-grid-3">
           <label class="field-group">
-            <span>数据源</span>
+            <span>内容来源</span>
             <select
               class="native-input"
               value={sec.source.kind}
@@ -292,16 +542,16 @@
                 updateSection(sec.id, (s) => ({ ...s, source: changeSourceKind(s, kind) }));
               }}
             >
-              <option value="all-active">全部活跃待办</option>
+              <option value="all-active">全部待办</option>
               <option value="focus">今日焦点</option>
               <option value="inbox">收集箱</option>
               <option value="tag">指定标签</option>
-              <option value="parent">指定父待办</option>
+              <option value="parent">指定清单下的待办</option>
             </select>
           </label>
 
           <label class="field-group">
-            <span>展示形态</span>
+            <span>展示样式</span>
             <select
               class="native-input"
               value={sec.presentation}
@@ -312,7 +562,7 @@
             >
               <option value="list">列表</option>
               <option value="board">看板</option>
-              <option value="agenda">议程</option>
+              <option value="agenda">日程</option>
             </select>
           </label>
 
@@ -336,7 +586,7 @@
         {#if sec.source.kind === 'tag'}
           <select
             class="native-input"
-            aria-label="绑定标签"
+            aria-label="选择标签"
             value={sec.source.tagId}
             onchange={(e) =>
               updateSection(sec.id, (s) => ({
@@ -351,7 +601,7 @@
         {:else if sec.source.kind === 'parent'}
           <select
             class="native-input"
-            aria-label="绑定父待办"
+            aria-label="选择清单"
             value={sec.source.parentId}
             onchange={(e) =>
               updateSection(sec.id, (s) => ({
@@ -370,21 +620,26 @@
             <span>优先级筛选</span>
             <select
               class="native-input"
-              value={sec.filter.priorities?.[0] ?? ''}
+              value={prioKey}
               onchange={(e) => {
-                const v = (e.currentTarget as HTMLSelectElement).value as EffectivePriority | '';
+                const v = (e.currentTarget as HTMLSelectElement).value;
                 updateSection(sec.id, (s) => ({
                   ...s,
-                  filter: { ...s.filter, priorities: v ? [v] : undefined },
+                  filter: { ...s.filter, priorities: decodePriorities(v) },
                 }));
               }}
             >
               <option value="">不限</option>
+              <option value="urgent,high">紧急或高（重要）</option>
+              <option value="medium,low,none">中 / 低 / 无（常规）</option>
               <option value="urgent">紧急</option>
               <option value="high">高</option>
               <option value="medium">中</option>
               <option value="low">低</option>
               <option value="none">无优先级</option>
+              {#if !Object.hasOwn(KNOWN_PRIO_KEYS, prioKey)}
+                <option value={prioKey}>自定义（{prioKey}）</option>
+              {/if}
             </select>
           </label>
 
@@ -402,16 +657,18 @@
               }}
             >
               <option value="any">不限</option>
+              <option value="due-soon">已逾期或 7 天内</option>
+              <option value="later-or-none">7 天以后或无日期</option>
               <option value="overdue">已逾期</option>
               <option value="today">今天</option>
               <option value="week">未来 7 天</option>
-              <option value="no-due">无截止</option>
+              <option value="no-due">无截止日期</option>
             </select>
           </label>
 
           {#if sec.presentation === 'board'}
             <label class="field-group">
-              <span>看板维度</span>
+              <span>看板分列</span>
               <select
                 class="native-input"
                 value={sec.boardDimension ?? 'priority'}
@@ -428,7 +685,7 @@
             </label>
           {:else}
             <label class="field-group">
-              <span>密度覆写</span>
+              <span>列表松紧</span>
               <select
                 class="native-input"
                 value={sec.rowDisplayOverride?.density ?? ''}
@@ -448,6 +705,21 @@
             </label>
           {/if}
         </div>
+
+        <label class="ai-checkbox-row">
+          <input
+            type="checkbox"
+            checked={Boolean(sec.filter.leavesOnly)}
+            onchange={(e) => {
+              const checked = (e.currentTarget as HTMLInputElement).checked;
+              updateSection(sec.id, (s) => ({
+                ...s,
+                filter: { ...s.filter, leavesOnly: checked || undefined },
+              }));
+            }}
+          />
+          <span>只看最底层的具体待办（隐藏父清单标题）</span>
+        </label>
       </div>
     {/each}
 
@@ -459,6 +731,14 @@
     </div>
   </div>
   <div slot="actions">
-    <m3e-button variant="filled" onclick={() => (store.editingCustomPageId = null)}>完成</m3e-button>
+    <m3e-button
+      variant="filled"
+      onclick={() => {
+        confirmTemplateId = null;
+        store.editingCustomPageId = null;
+      }}
+    >
+      完成
+    </m3e-button>
   </div>
 </m3e-dialog>

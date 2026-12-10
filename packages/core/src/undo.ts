@@ -30,7 +30,8 @@ export function createUndoEntry(
 ): UndoEntry | null {
   const tasksDiff = diffRecord<Task>(prev.tasks, next.tasks);
   const tagsDiff = diffRecord<Tag>(prev.tags, next.tags);
-  if (!tasksDiff.changed && !tagsDiff.changed) return null;
+  const viewConfigChanged = prev.viewConfig !== next.viewConfig;
+  if (!tasksDiff.changed && !tagsDiff.changed && !viewConfigChanged) return null;
   return {
     id: nextId(),
     label,
@@ -38,6 +39,12 @@ export function createUndoEntry(
     tasksAfter: tasksDiff.after,
     tagsBefore: tagsDiff.before,
     tagsAfter: tagsDiff.after,
+    ...(viewConfigChanged
+      ? {
+          beforeViewConfig: prev.viewConfig,
+          afterViewConfig: next.viewConfig,
+        }
+      : {}),
   };
 }
 
@@ -56,6 +63,9 @@ export function applyUndo(current: AppState, entry: UndoEntry, now: string): Und
     if (!matchesExpected(current.tags[id], expected)) {
       return { ok: false, reason: 'CONFLICT' };
     }
+  }
+  if (entry.afterViewConfig !== undefined && current.viewConfig !== entry.afterViewConfig) {
+    return { ok: false, reason: 'CONFLICT' };
   }
 
   const nextTasks = { ...current.tasks };
@@ -92,6 +102,7 @@ export function applyUndo(current: AppState, entry: UndoEntry, now: string): Und
       ...current,
       tasks: nextTasks,
       tags: nextTags,
+      ...(entry.beforeViewConfig !== undefined ? { viewConfig: entry.beforeViewConfig } : {}),
     },
   };
 }

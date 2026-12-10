@@ -5,7 +5,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/dev-dist/**', '**/node_modules/**', '**/coverage/**', 'apps/web/android/**'],
+    ignores: ['**/dist/**', '**/dev-dist/**', '**/node_modules/**', '**/coverage/**', 'apps/web/android/**', 'apps/server/webassets/static/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

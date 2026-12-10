@@ -1,17 +1,23 @@
 import type { IdGenerator } from './ports';
-import { computeNextOccurrence } from './recurrence';
-import { formatLocalYmd } from './time';
+import { computeNextOccurrence, normalizeRecurrenceExclusions } from './recurrence';
+import { normalizeReminderOffsets } from './reminders';
+import { addDaysYmd, diffDaysYmd, formatLocalYmd, weekdayOfYmd } from './time';
 import type {
   AppState,
   BreadcrumbItem,
   CreateTaskInput,
+  DeferDelta,
   MoveTaskOptions,
   MoveTaskResult,
   OutlineNode,
   RecentTarget,
+  RecurrenceRule,
   SortField,
   Task,
   TaskPatch,
+  TaskStatus,
+  TaskTemplate,
+  TaskTemplateNode,
   ToggleDoneResult,
   ViewConfig,
 } from './types';
@@ -26,6 +32,10 @@ export function createEmptyState(): AppState {
     tags: {},
     viewConfig: createDefaultViewConfig(),
   };
+}
+
+export function isTaskClosed(status: TaskStatus): boolean {
+  return status === 'done' || status === 'abandoned';
 }
 
 export function getEffectiveSort(
@@ -160,6 +170,26 @@ function uniqueValidTagIds(state: AppState, tagIds: readonly string[] | undefine
   return out;
 }
 
+function hasLiveChild(tasks: Readonly<Record<string, Task>>, parentId: string): boolean {
+  for (const t of Object.values(tasks)) {
+    if (t.deletedAt === null && t.parentId === parentId) return true;
+  }
+  return false;
+}
+
+function ensureParentIsList(tasks: Record<string, Task>, parentId: string | null, now: string): void {
+  if (parentId === null) return;
+  const parent = tasks[parentId];
+  if (parent && parent.deletedAt === null && parent.isList !== true) {
+    tasks[parentId] = {
+      ...parent,
+      isList: true,
+      updatedAt: now,
+      rev: parent.rev + 1,
+    };
+  }
+}
+
 export function createTask(
   state: AppState,
   input: CreateTaskInput,
@@ -178,6 +208,8 @@ export function createTask(
       ? input.parentId
       : null;
 
+  const nonCompletable = input.nonCompletable === true;
+  const isList = nonCompletable || input.isList === true;
   const inferredStatus =
     input.status ??
     (parentId !== null
@@ -185,17 +217,20 @@ export function createTask(
         ? 'inbox'
         : 'active'
       : state.viewConfig.createDefaults.defaultDestination);
+  const status = nonCompletable && isTaskClosed(inferredStatus) ? 'active' : inferredStatus;
 
   const isPinned = input.isPinned ?? false;
-  const isFocused = input.isFocused ?? false;
+  const isFocused = nonCompletable || status === 'abandoned' ? false : (input.isFocused ?? false);
+  const normalizedOffsets = nonCompletable ? [] : normalizeReminderOffsets(input.reminderOffsets);
   const task: Task = {
     id: nextId(),
     parentId,
     order: nextSiblingOrder(state.tasks, parentId),
     title,
     note: input.note ?? '',
-    status: inferredStatus,
-    completedAt: inferredStatus === 'done' ? now : null,
+    status,
+    completedAt: status === 'done' ? now : null,
+    abandonedAt: status === 'abandoned' ? now : null,
     priority: input.priority ?? 'inherit',
     isPinned,
     pinnedOrder: isPinned ? nextPinnedOrder(state.tasks, parentId) : null,
@@ -208,20 +243,25 @@ export function createTask(
     dueAt: input.dueAt ?? null,
     dueHasTime: input.dueHasTime ?? false,
     ...(input.clearDue ? { clearDue: true } : {}),
-    recurrence: input.recurrence ? { ...input.recurrence } : null,
+    recurrence: nonCompletable ? null : (input.recurrence ? normalizeRecurrenceExclusions(input.recurrence) : null),
     ...(input.reminderTime ? { reminderTime: input.reminderTime } : {}),
+    ...(normalizedOffsets.length > 0 ? { reminderOffsets: normalizedOffsets } : {}),
+    snoozedUntil: nonCompletable || isTaskClosed(status) ? null : (input.snoozedUntil ?? null),
     tagIds: uniqueValidTagIds(state, input.tagIds),
     childSortOverride: null,
+    ...(isList ? { isList: true } : {}),
+    ...(nonCompletable ? { nonCompletable: true } : {}),
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
     rev: 1,
   };
-
+  const nextTasks: Record<string, Task> = { ...state.tasks, [task.id]: task };
+  ensureParentIsList(nextTasks, parentId, now);
   return {
     state: {
       ...state,
-      tasks: { ...state.tasks, [task.id]: task },
+      tasks: nextTasks,
     },
     task,
   };
@@ -284,12 +324,36 @@ export function updateTask(
     ? (existing.pinnedOrder ?? nextPinnedOrder(state.tasks, existing.parentId))
     : null;
 
-  const nextFocused = patch.isFocused ?? existing.isFocused;
+  let nextNonCompletable: boolean;
+  let nextIsList: boolean;
+  if (patch.nonCompletable === true) {
+    nextNonCompletable = true;
+    nextIsList = true;
+  } else if (patch.isList === false) {
+    if (hasLiveChild(state.tasks, id)) {
+      nextIsList = true;
+      nextNonCompletable = patch.nonCompletable === false ? false : existing.nonCompletable === true;
+    } else {
+      nextIsList = false;
+      nextNonCompletable = false;
+    }
+  } else {
+    nextNonCompletable = patch.nonCompletable === false ? false : existing.nonCompletable === true;
+    nextIsList = nextNonCompletable || patch.isList === true || existing.isList === true;
+  }
+  const nextStatus = nextNonCompletable && isTaskClosed(existing.status) ? 'active' : existing.status;
+  const nextCompletedAt = nextNonCompletable ? null : existing.completedAt;
+  const nextAbandonedAt = nextNonCompletable
+    ? null
+    : patch.abandonedAt !== undefined
+      ? patch.abandonedAt
+      : (existing.abandonedAt ?? null);
+
+  const nextFocused = nextNonCompletable ? false : (patch.isFocused ?? existing.isFocused);
   const nextFocusedDate = nextFocused
     ? (patch.focusedDate !== undefined ? patch.focusedDate : (existing.focusedDate ?? todayYmd))
     : null;
   const resolvedFocusOrder = nextFocused ? (existing.focusOrder ?? nextFocusOrder(state.tasks)) : null;
-
   let nextDueAt = patch.dueAt !== undefined ? patch.dueAt : existing.dueAt;
   let nextDueHasTime = patch.dueHasTime !== undefined ? patch.dueHasTime : existing.dueHasTime;
   let nextClearDue = existing.clearDue;
@@ -317,11 +381,22 @@ export function updateTask(
       : patch.scheduledHasTime !== undefined
         ? patch.scheduledHasTime
         : existing.scheduledHasTime;
+  const nextSnoozedUntil =
+    nextNonCompletable || isTaskClosed(nextStatus)
+      ? null
+      : patch.snoozedUntil !== undefined
+        ? patch.snoozedUntil
+        : nextDueAt !== existing.dueAt || nextScheduledAt !== existing.scheduledAt
+          ? null
+          : (existing.snoozedUntil ?? null);
 
   const updated: Task = {
     ...existing,
     title: nextTitle,
     note: patch.note ?? existing.note,
+    status: nextStatus,
+    completedAt: nextCompletedAt,
+    abandonedAt: nextAbandonedAt,
     priority: patch.priority ?? existing.priority,
     isPinned: nextPinned,
     pinnedOrder: resolvedPinnedOrder,
@@ -333,12 +408,14 @@ export function updateTask(
     scheduledHasTime: nextScheduledHasTime,
     dueAt: nextDueAt,
     dueHasTime: nextDueHasTime,
-    recurrence:
-      patch.recurrence !== undefined
+    recurrence: nextNonCompletable
+      ? null
+      : patch.recurrence !== undefined
         ? patch.recurrence
-          ? { ...patch.recurrence }
+          ? normalizeRecurrenceExclusions(patch.recurrence)
           : null
         : existing.recurrence,
+    snoozedUntil: nextSnoozedUntil,
     tagIds: patch.tagIds !== undefined ? uniqueValidTagIds(state, patch.tagIds) : existing.tagIds,
     childSortOverride:
       patch.childSortOverride !== undefined ? patch.childSortOverride : existing.childSortOverride,
@@ -356,10 +433,32 @@ export function updateTask(
     if (patch.reminderTime) updated.reminderTime = patch.reminderTime;
     else delete updated.reminderTime;
   }
+  if (nextNonCompletable) {
+    delete updated.reminderOffsets;
+  } else if (patch.reminderOffsets !== undefined) {
+    const normalizedOffsets = normalizeReminderOffsets(patch.reminderOffsets);
+    if (normalizedOffsets.length > 0) {
+      updated.reminderOffsets = normalizedOffsets;
+    } else {
+      delete updated.reminderOffsets;
+    }
+  }
 
   if (patch.syncToDeviceCalendar !== undefined) {
     if (patch.syncToDeviceCalendar) updated.syncToDeviceCalendar = true;
     else delete updated.syncToDeviceCalendar;
+  }
+
+  if (nextIsList) {
+    updated.isList = true;
+  } else {
+    delete updated.isList;
+  }
+
+  if (nextNonCompletable) {
+    updated.nonCompletable = true;
+  } else {
+    delete updated.nonCompletable;
   }
 
   return {
@@ -373,30 +472,73 @@ export function toggleTaskDone(
   id: string,
   now: string,
   todayYmd = formatLocalYmd(new Date(now)),
-  options?: { stopRecurrence?: boolean },
+  options?: { stopRecurrence?: boolean; completeSeries?: boolean },
 ): ToggleDoneResult {
   const existing = state.tasks[id];
-  if (!existing || existing.deletedAt !== null) {
+  if (!existing || existing.deletedAt !== null || existing.nonCompletable === true) {
     return { state, allSiblingsDoneParentId: null, repeatedNextDate: null };
   }
 
+  const stopRec = options?.stopRecurrence === true || options?.completeSeries === true;
   const markingDone = existing.status !== 'done';
   const reopenedStatus =
     existing.parentId !== null && isInInboxScope(state.tasks, existing.parentId) ? 'inbox' : 'active';
 
-  if (markingDone && existing.recurrence !== null && !options?.stopRecurrence) {
-    const nextOcc = computeNextOccurrence(existing, existing.recurrence, todayYmd);
-    const updatedRule =
-      nextOcc.anchorDay !== undefined
-        ? { ...existing.recurrence, anchorDay: nextOcc.anchorDay }
-        : existing.recurrence;
+  const findAllSiblingsDoneParentId = (tasksMap: Readonly<Record<string, Task>>): string | null => {
+    if (existing.parentId === null) return null;
+    const parent = tasksMap[existing.parentId];
+    if (!parent || parent.deletedAt !== null || isTaskClosed(parent.status) || parent.nonCompletable === true) {
+      return null;
+    }
+    const siblings = Object.values(tasksMap).filter(
+      (t) => t.deletedAt === null && t.parentId === parent.id && t.nonCompletable !== true,
+    );
+    return siblings.length > 0 && siblings.every((s) => isTaskClosed(s.status)) ? parent.id : null;
+  };
+
+  if (markingDone && !isTaskClosed(existing.status) && existing.recurrence !== null && !stopRec) {
+    const occ = computeNextOccurrence(existing, existing.recurrence, todayYmd);
+    if (occ.ended) {
+      const endedRule: RecurrenceRule = {
+        ...existing.recurrence,
+        ...(occ.nextCompletedCount !== undefined ? { completedCount: occ.nextCompletedCount } : {}),
+      };
+      const completed: Task = {
+        ...existing,
+        status: 'done',
+        completedAt: now,
+        abandonedAt: null,
+        isFocused: false,
+        focusedDate: null,
+        focusOrder: null,
+        snoozedUntil: null,
+        recurrence: endedRule,
+        updatedAt: now,
+        rev: existing.rev + 1,
+      };
+      const nextTasks: Record<string, Task> = { ...state.tasks, [id]: completed };
+      return {
+        state: { ...state, tasks: nextTasks },
+        allSiblingsDoneParentId: findAllSiblingsDoneParentId(nextTasks),
+        repeatedNextDate: null,
+        recurrenceEnded: true,
+      };
+    }
+
+    const updatedRule: RecurrenceRule = {
+      ...existing.recurrence,
+      ...(occ.anchorDay !== undefined ? { anchorDay: occ.anchorDay } : {}),
+      ...(occ.nextCompletedCount !== undefined ? { completedCount: occ.nextCompletedCount } : {}),
+    };
     const advanced: Task = {
       ...existing,
-      scheduledAt: nextOcc.scheduledAt,
-      scheduledEndAt: nextOcc.scheduledEndAt,
-      dueAt: nextOcc.dueAt,
+      scheduledAt: occ.scheduledAt,
+      scheduledEndAt: occ.scheduledEndAt,
+      dueAt: occ.dueAt,
       recurrence: updatedRule,
       completedAt: null,
+      abandonedAt: null,
+      snoozedUntil: null,
       updatedAt: now,
       rev: existing.rev + 1,
     };
@@ -411,6 +553,8 @@ export function toggleTaskDone(
             ...child,
             status: existing.status,
             completedAt: null,
+            abandonedAt: null,
+            snoozedUntil: null,
             updatedAt: now,
             rev: child.rev + 1,
           };
@@ -420,7 +564,7 @@ export function toggleTaskDone(
     return {
       state: { ...state, tasks: nextTasks },
       allSiblingsDoneParentId: null,
-      repeatedNextDate: nextOcc.primaryNextYmd,
+      repeatedNextDate: occ.primaryNextYmd,
     };
   }
 
@@ -428,26 +572,16 @@ export function toggleTaskDone(
     ...existing,
     status: markingDone ? 'done' : reopenedStatus,
     completedAt: markingDone ? now : null,
-    recurrence: options?.stopRecurrence ? null : existing.recurrence,
+    abandonedAt: null,
+    snoozedUntil: null,
+    recurrence: stopRec ? null : existing.recurrence,
     // Keep isPinned & pinnedOrder intact when completed so reopening restores top placement.
     updatedAt: now,
     rev: existing.rev + 1,
   };
 
   const nextTasks = { ...state.tasks, [id]: updated };
-  let allSiblingsDoneParentId: string | null = null;
-
-  if (markingDone && existing.parentId !== null) {
-    const parent = nextTasks[existing.parentId];
-    if (parent && parent.deletedAt === null && parent.status !== 'done') {
-      const siblings = Object.values(nextTasks).filter(
-        (t) => t.deletedAt === null && t.parentId === parent.id,
-      );
-      if (siblings.length > 0 && siblings.every((s) => s.status === 'done')) {
-        allSiblingsDoneParentId = parent.id;
-      }
-    }
-  }
+  const allSiblingsDoneParentId = markingDone ? findAllSiblingsDoneParentId(nextTasks) : null;
 
   return {
     state: { ...state, tasks: nextTasks },
@@ -467,12 +601,14 @@ export function completeAllChildren(state: AppState, parentId: string, now: stri
   for (const id of ids) {
     if (id === parentId) continue;
     const item = nextTasks[id];
-    if (item && item.status !== 'done') {
+    if (item && !isTaskClosed(item.status) && item.nonCompletable !== true) {
       changed = true;
       nextTasks[id] = {
         ...item,
         status: 'done',
         completedAt: now,
+        abandonedAt: null,
+        snoozedUntil: null,
         updatedAt: now,
         rev: item.rev + 1,
       };
@@ -540,9 +676,9 @@ export function moveTask(
         : currentInInbox;
 
   const sameParentAndScope = task.parentId === newParentId && currentInInbox === destinationInInbox;
-  const reorderingPinned = sameParentAndScope && task.isPinned && task.status !== 'done';
+  const reorderingPinned = sameParentAndScope && task.isPinned && !isTaskClosed(task.status);
 
-  if (sameParentAndScope && !task.isPinned && task.status !== 'done') {
+  if (sameParentAndScope && !task.isPinned && !isTaskClosed(task.status)) {
     const effectiveSort = getEffectiveSort(newParentId, state.tasks, state.viewConfig.defaultSort);
     if (effectiveSort !== 'manual') {
       return { ok: false, reason: 'AUTO_SORT_ACTIVE' };
@@ -561,7 +697,7 @@ export function moveTask(
 
   if (reorderingPinned) {
     const pinnedSorted = siblings
-      .filter((s) => s.status !== 'done' && s.isPinned)
+      .filter((s) => !isTaskClosed(s.status) && s.isPinned)
       .sort((a, b) => (a.pinnedOrder ?? Infinity) - (b.pinnedOrder ?? Infinity) || a.order - b.order || a.id.localeCompare(b.id))
       .map((s) => s.id);
     const ordered = insertIntoOrderedIds(pinnedSorted, id, options);
@@ -577,6 +713,7 @@ export function moveTask(
         };
       }
     });
+    ensureParentIsList(nextTasks, newParentId, now);
     return { ok: true, state: { ...state, tasks: nextTasks } };
   }
 
@@ -638,6 +775,7 @@ export function moveTask(
       }
     }
   }
+  ensureParentIsList(nextTasks, newParentId, now);
 
   return { ok: true, state: { ...state, tasks: nextTasks } };
 }
@@ -684,10 +822,10 @@ export function triageInboxTask(
 
 export function reorderFocusTask(state: AppState, id: string, beforeId: string | null, now: string): AppState {
   const item = state.tasks[id];
-  if (!item || item.deletedAt !== null || !item.isFocused || item.status === 'done') return state;
+  if (!item || item.deletedAt !== null || !item.isFocused || isTaskClosed(item.status)) return state;
 
   const focusedIds = Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null && t.status !== 'done' && t.isFocused && t.id !== id)
+    .filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && t.isFocused && t.id !== id)
     .sort((a, b) => (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
     .map((t) => t.id);
 
@@ -712,7 +850,7 @@ export function clearFocus(
   let changed = false;
   const nextTasks = { ...state.tasks };
   for (const task of Object.values(state.tasks)) {
-    if (task.deletedAt !== null || task.status === 'done' || !task.isFocused) continue;
+    if (task.deletedAt !== null || isTaskClosed(task.status) || !task.isFocused) continue;
     const isCarried = task.focusedDate !== null && task.focusedDate < todayYmd;
     if (mode === 'all' || isCarried) {
       changed = true;
@@ -748,7 +886,9 @@ export function softDeleteTask(state: AppState, id: string, now: string): AppSta
   return {
     ...state,
     tasks: nextTasks,
-    viewConfig: { ...state.viewConfig, recentTargets: nextRecent },
+    ...(nextRecent.length !== state.viewConfig.recentTargets.length
+      ? { viewConfig: { ...state.viewConfig, recentTargets: nextRecent } }
+      : {}),
   };
 }
 
@@ -774,6 +914,9 @@ export function restoreTask(state: AppState, id: string, now: string): AppState 
       updatedAt: now,
       rev: item.rev + 1,
     };
+  }
+  if (parentAlive) {
+    ensureParentIsList(nextTasks, root.parentId, now);
   }
   return { ...state, tasks: nextTasks };
 }
@@ -804,6 +947,292 @@ export function emptyTrash(state: AppState): AppState {
     else changed = true;
   }
   return changed ? { ...state, tasks: nextTasks } : state;
+}
+
+export function setTaskAbandoned(
+  state: AppState,
+  id: string,
+  abandoned: boolean,
+  now: string,
+): { state: AppState; changed: boolean } {
+  const existing = state.tasks[id];
+  if (!existing || existing.deletedAt !== null || existing.nonCompletable === true) {
+    return { state, changed: false };
+  }
+  if (abandoned) {
+    if (existing.status === 'abandoned') return { state, changed: false };
+    const updated: Task = {
+      ...existing,
+      status: 'abandoned',
+      abandonedAt: now,
+      completedAt: null,
+      isFocused: false,
+      focusedDate: null,
+      focusOrder: null,
+      snoozedUntil: null,
+      updatedAt: now,
+      rev: existing.rev + 1,
+    };
+    return {
+      state: { ...state, tasks: { ...state.tasks, [id]: updated } },
+      changed: true,
+    };
+  }
+  if (existing.status !== 'abandoned') return { state, changed: false };
+  const restoredStatus: TaskStatus =
+    existing.parentId !== null && isInInboxScope(state.tasks, existing.parentId) ? 'inbox' : 'active';
+  const updated: Task = {
+    ...existing,
+    status: restoredStatus,
+    abandonedAt: null,
+    updatedAt: now,
+    rev: existing.rev + 1,
+  };
+  return {
+    state: { ...state, tasks: { ...state.tasks, [id]: updated } },
+    changed: true,
+  };
+}
+
+export function deferTasks(
+  state: AppState,
+  taskIds: readonly string[],
+  delta: DeferDelta,
+  now: string,
+  todayYmd: string,
+): { state: AppState; count: number } {
+  const uniqueIds = [...new Set(taskIds)];
+  if (uniqueIds.length === 0) return { state, count: 0 };
+
+  const shiftYmd = (ymd: string): string => {
+    if (delta.kind === 'days') return addDaysYmd(ymd, delta.days);
+    const dow = weekdayOfYmd(todayYmd);
+    const offset = dow === 0 ? 1 : 8 - dow;
+    return addDaysYmd(todayYmd, offset);
+  };
+
+  const replaceDatePrefix = (value: string, nextYmd: string): string =>
+    value.length > 10 ? `${nextYmd}${value.slice(10)}` : nextYmd;
+
+  let count = 0;
+  const nextTasks = { ...state.tasks };
+
+  for (const id of uniqueIds) {
+    const task = nextTasks[id];
+    if (!task || task.deletedAt !== null || task.nonCompletable === true || isTaskClosed(task.status)) {
+      continue;
+    }
+
+    let nextScheduledAt = task.scheduledAt;
+    let nextScheduledEndAt = task.scheduledEndAt;
+    let nextDueAt = task.dueAt;
+    let nextDueHasTime = task.dueHasTime;
+    let clearDueFlag = task.clearDue;
+
+    if (task.scheduledAt !== null) {
+      const oldYmd = task.scheduledAt.slice(0, 10);
+      const newYmd = shiftYmd(oldYmd);
+      nextScheduledAt = replaceDatePrefix(task.scheduledAt, newYmd);
+      if (task.scheduledEndAt !== null) {
+        const diffDays = diffDaysYmd(oldYmd, newYmd);
+        const newEndYmd = addDaysYmd(task.scheduledEndAt.slice(0, 10), diffDays);
+        nextScheduledEndAt = replaceDatePrefix(task.scheduledEndAt, newEndYmd);
+      }
+    }
+
+    if (task.dueAt !== null) {
+      const newDueYmd = shiftYmd(task.dueAt.slice(0, 10));
+      nextDueAt = replaceDatePrefix(task.dueAt, newDueYmd);
+    }
+
+    if (task.scheduledAt === null && task.dueAt === null) {
+      nextDueAt = shiftYmd(todayYmd);
+      nextDueHasTime = false;
+      clearDueFlag = undefined;
+    }
+
+    const updated: Task = {
+      ...task,
+      scheduledAt: nextScheduledAt,
+      scheduledEndAt: nextScheduledEndAt,
+      dueAt: nextDueAt,
+      dueHasTime: nextDueHasTime,
+      snoozedUntil: null,
+      updatedAt: now,
+      rev: task.rev + 1,
+    };
+    if (clearDueFlag) {
+      updated.clearDue = true;
+    } else {
+      delete updated.clearDue;
+    }
+
+    nextTasks[id] = updated;
+    count += 1;
+  }
+
+  if (count === 0) return { state, count: 0 };
+  return { state: { ...state, tasks: nextTasks }, count };
+}
+
+export function purgeExpiredTrash(
+  state: AppState,
+  nowIso: string,
+  retentionDays: number,
+): { state: AppState; purgedCount: number } {
+  if (retentionDays <= 0) return { state, purgedCount: 0 };
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) return { state, purgedCount: 0 };
+  const cutoffMs = nowMs - retentionDays * 86_400_000;
+
+  const expiredRoots: string[] = [];
+  for (const task of Object.values(state.tasks)) {
+    if (task.deletedAt !== null) {
+      const deletedMs = Date.parse(task.deletedAt);
+      if (Number.isFinite(deletedMs) && deletedMs <= cutoffMs) {
+        expiredRoots.push(task.id);
+      }
+    }
+  }
+  if (expiredRoots.length === 0) return { state, purgedCount: 0 };
+
+  const purgeSet = new Set<string>();
+  for (const rootId of expiredRoots) {
+    for (const did of getSubtreeIds(state.tasks, rootId, true)) {
+      if (state.tasks[did]?.deletedAt !== null) {
+        purgeSet.add(did);
+      }
+    }
+  }
+  if (purgeSet.size === 0) return { state, purgedCount: 0 };
+
+  const nextTasks: Record<string, Task> = {};
+  for (const [tid, task] of Object.entries(state.tasks)) {
+    if (!purgeSet.has(tid)) nextTasks[tid] = task;
+  }
+  return { state: { ...state, tasks: nextTasks }, purgedCount: purgeSet.size };
+}
+
+function cloneTemplateRecurrence(rule: RecurrenceRule | null): RecurrenceRule | null {
+  if (!rule) return null;
+  const { completedCount: _omit, weekdays, skipWeekdays, skipDates, monthDayNth, ...rest } = rule;
+  return {
+    ...rest,
+    ...(weekdays ? { weekdays: [...weekdays] } : {}),
+    ...(skipWeekdays ? { skipWeekdays: [...skipWeekdays] } : {}),
+    ...(skipDates ? { skipDates: [...skipDates] } : {}),
+    ...(monthDayNth ? { monthDayNth: { ...monthDayNth } } : {}),
+  };
+}
+
+export function extractTaskTemplate(
+  state: AppState,
+  taskId: string,
+  rawName: string,
+  nowIso: string,
+  templateId: string,
+): TaskTemplate | null {
+  const root = state.tasks[taskId];
+  if (!root || root.deletedAt !== null) return null;
+
+  const childrenByParent = new Map<string, Task[]>();
+  for (const t of Object.values(state.tasks)) {
+    if (t.deletedAt !== null || t.parentId === null) continue;
+    const list = childrenByParent.get(t.parentId);
+    if (list) list.push(t);
+    else childrenByParent.set(t.parentId, [t]);
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  }
+
+  const visited = new Set<string>();
+  const buildNode = (t: Task, depth: number): TaskTemplateNode => {
+    visited.add(t.id);
+    const children: TaskTemplateNode[] = [];
+    if (depth < 20) {
+      for (const child of childrenByParent.get(t.id) ?? []) {
+        if (!visited.has(child.id)) {
+          children.push(buildNode(child, depth + 1));
+        }
+      }
+    }
+    const offsets = normalizeReminderOffsets(t.reminderOffsets);
+    return {
+      title: t.title,
+      note: t.note,
+      priority: t.priority,
+      ...(t.isList ? { isList: true } : {}),
+      ...(t.nonCompletable ? { nonCompletable: true } : {}),
+      tagIds: [...t.tagIds],
+      recurrence: cloneTemplateRecurrence(t.recurrence),
+      ...(t.reminderTime !== undefined ? { reminderTime: t.reminderTime } : {}),
+      ...(offsets.length > 0 ? { reminderOffsets: offsets } : {}),
+      children,
+    };
+  };
+
+  return {
+    id: templateId,
+    name: rawName.trim() || root.title,
+    createdAt: nowIso,
+    root: buildNode(root, 0),
+  };
+}
+
+export function instantiateTaskTemplate(
+  state: AppState,
+  template: TaskTemplate,
+  target: { parentId: string | null; status: 'inbox' | 'active' },
+  nowIso: string,
+  todayYmd: string,
+  nextId: IdGenerator,
+): { state: AppState; rootId: string | null; count: number } {
+  const validParentId =
+    target.parentId !== null && state.tasks[target.parentId]?.deletedAt === null ? target.parentId : null;
+  let current = state;
+  let count = 0;
+
+  const insertNode = (
+    node: TaskTemplateNode,
+    parentId: string | null,
+    depth: number,
+    isRoot: boolean,
+  ): string | null => {
+    if (depth > 20) return null;
+    const validTagIds = node.tagIds.filter((tid) => current.tags[tid] && current.tags[tid]!.deletedAt === null);
+    const res = createTask(
+      current,
+      {
+        title: node.title,
+        note: node.note,
+        parentId,
+        status: isRoot ? (parentId !== null ? undefined : target.status) : undefined,
+        priority: node.priority,
+        isList: node.isList || node.children.length > 0,
+        nonCompletable: node.nonCompletable,
+        tagIds: validTagIds,
+        recurrence: cloneTemplateRecurrence(node.recurrence ?? null),
+        reminderTime: node.reminderTime ?? null,
+        reminderOffsets: node.reminderOffsets,
+      },
+      nowIso,
+      todayYmd,
+      nextId,
+    );
+    if (!res.task) return null;
+    current = res.state;
+    count += 1;
+    if (depth < 20) {
+      for (const child of node.children) {
+        insertNode(child, res.task.id, depth + 1, false);
+      }
+    }
+    return res.task.id;
+  };
+
+  const rootId = insertNode(template.root, validParentId, 0, true);
+  return { state: current, rootId, count };
 }
 
 export function updateViewConfig(

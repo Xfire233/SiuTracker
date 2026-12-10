@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -30,6 +31,9 @@ internal object ReminderScheduler {
     const val EXTRA_TITLE = "siutracker_title"
     const val EXTRA_DUE_LABEL = "siutracker_due_label"
     const val EXTRA_REQ_CODE = "siutracker_req_code"
+    const val ACTION_SNOOZE_15M = "app.siutracker.android.REMINDER_ACTION_SNOOZE_15M"
+    const val ACTION_SNOOZE_TOMORROW = "app.siutracker.android.REMINDER_ACTION_SNOOZE_TOMORROW"
+    const val ACTION_COMPLETE = "app.siutracker.android.REMINDER_ACTION_COMPLETE"
 
     private const val PREFS_NAME = "siutracker_reminders"
     private const val KEY_ENABLED = "enabled"
@@ -37,6 +41,9 @@ internal object ReminderScheduler {
     private const val MAX_ALARMS = 64
     private const val STALE_GRACE_MS = 60_000L
     private const val REQ_CODE_BASE = 20_000
+    private const val KEY_NEXT_SNOOZE_REQ_CODE = "next_snooze_req_code"
+    private const val SNOOZE_REQ_CODE_BASE = 30_000
+    private const val SNOOZE_REQ_CODE_MAX = 39_999
 
     fun ensureChannel(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -86,7 +93,7 @@ internal object ReminderScheduler {
         val future = rawItems
             .asSequence()
             .filter { it.taskId.isNotEmpty() && it.title.isNotEmpty() && it.fireAtMs > nowMs - STALE_GRACE_MS }
-            .sortedWith(compareBy<NativeReminderSpec> { it.fireAtMs }.thenBy { it.taskId })
+            .sortedWith(compareBy<NativeReminderSpec> { it.fireAtMs }.thenBy { it.taskId }.thenBy { it.dueLabel })
             .take(MAX_ALARMS)
             .mapIndexed { idx, spec -> spec.copy(reqCode = REQ_CODE_BASE + idx) }
             .toList()
@@ -115,6 +122,91 @@ internal object ReminderScheduler {
         val enabled = prefs.getBoolean(KEY_ENABLED, false)
         val remaining = readStoredLocked(appCtx).filterNot { it.taskId == taskId && it.reqCode == fireReqCode }
         writeStoredLocked(appCtx, enabled, remaining)
+    }
+
+    @Synchronized
+    fun scheduleSnooze(
+        context: Context,
+        taskId: String,
+        title: String,
+        fireAtMs: Long,
+        dueLabel: String,
+    ) {
+        if (taskId.isBlank()) return
+        val appCtx = context.applicationContext
+        ensureChannel(appCtx)
+        val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val enabled = prefs.getBoolean(KEY_ENABLED, false)
+
+        val existing = readStoredLocked(appCtx)
+        val kept = ArrayList<NativeReminderSpec>(existing.size + 1)
+        for (old in existing) {
+            if (old.taskId == taskId && old.reqCode >= SNOOZE_REQ_CODE_BASE) {
+                alarmManager.cancel(buildPendingIntent(appCtx, old))
+            } else {
+                kept.add(old)
+            }
+        }
+
+        val reqCode = pickSnoozeReqCodeLocked(prefs, kept)
+        val spec = NativeReminderSpec(
+            reqCode = reqCode,
+            taskId = taskId,
+            title = title.ifBlank { "待办提醒" },
+            fireAtMs = fireAtMs,
+            dueLabel = dueLabel,
+        )
+        kept.add(spec)
+        writeStoredLocked(appCtx, enabled, kept)
+        scheduleSingle(alarmManager, appCtx, spec, canScheduleExactAlarms(appCtx))
+    }
+
+    @Synchronized
+    fun cancelForTask(context: Context, taskId: String) {
+        if (taskId.isBlank()) return
+        val appCtx = context.applicationContext
+        val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val enabled = prefs.getBoolean(KEY_ENABLED, false)
+        val existing = readStoredLocked(appCtx)
+        val remaining = ArrayList<NativeReminderSpec>(existing.size)
+        var changed = false
+        for (spec in existing) {
+            if (spec.taskId == taskId) {
+                alarmManager.cancel(buildPendingIntent(appCtx, spec))
+                changed = true
+            } else {
+                remaining.add(spec)
+            }
+        }
+        if (changed) {
+            writeStoredLocked(appCtx, enabled, remaining)
+        }
+    }
+
+    private fun pickSnoozeReqCodeLocked(
+        prefs: SharedPreferences,
+        existing: List<NativeReminderSpec>,
+    ): Int {
+        val used = HashSet<Int>(existing.size)
+        for (spec in existing) {
+            used.add(spec.reqCode)
+        }
+        var candidate = prefs.getInt(KEY_NEXT_SNOOZE_REQ_CODE, SNOOZE_REQ_CODE_BASE)
+        if (candidate !in SNOOZE_REQ_CODE_BASE..SNOOZE_REQ_CODE_MAX) {
+            candidate = SNOOZE_REQ_CODE_BASE
+        }
+        val span = SNOOZE_REQ_CODE_MAX - SNOOZE_REQ_CODE_BASE + 1
+        for (offset in 0 until span) {
+            val probe = SNOOZE_REQ_CODE_BASE + ((candidate - SNOOZE_REQ_CODE_BASE + offset) % span)
+            if (probe !in used) {
+                val next = SNOOZE_REQ_CODE_BASE + ((probe - SNOOZE_REQ_CODE_BASE + 1) % span)
+                prefs.edit().putInt(KEY_NEXT_SNOOZE_REQ_CODE, next).apply()
+                return probe
+            }
+        }
+        return SNOOZE_REQ_CODE_BASE
     }
 
     private fun scheduleSingle(

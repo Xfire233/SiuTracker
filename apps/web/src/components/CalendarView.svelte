@@ -36,12 +36,47 @@
     void store.android.loadExternalEventsForRange(days[0]!.ymd, days[days.length - 1]!.ymd);
   });
 
+  let icsOverlayEvents = $derived.by<ExternalCalendarEvent[]>(() => {
+    const days = projection.days;
+    if (days.length === 0) return [];
+    const startYmd = days[0]!.ymd;
+    const endYmd = days[days.length - 1]!.ymd;
+    return store.getIcsOverlayEvents(startYmd, endYmd).map((ev) => ({
+      instanceId: ev.instanceId,
+      eventId: ev.eventId,
+      calendarId: `ics:${ev.subscriptionId}`,
+      calendarName: ev.calendarName,
+      colorHex: ev.color,
+      title: ev.title,
+      description: ev.description,
+      allDay: ev.allDay,
+      startYmd: ev.startYmd,
+      endYmd: ev.endYmd,
+      startTimeHm: ev.startTime,
+      endTimeHm: ev.endTime,
+    }));
+  });
+
+  let allExternalEvents = $derived<ExternalCalendarEvent[]>([
+    ...store.android.externalEvents,
+    ...icsOverlayEvents,
+  ]);
+
   let externalByDay = $derived.by(() => {
     const map: Record<string, ExternalCalendarEvent[]> = {};
-    const events = store.android.externalEvents;
+    const events = allExternalEvents;
     if (events.length === 0) return map;
     for (const day of projection.days) {
       const hits = events.filter((ev) => ev.startYmd <= day.ymd && ev.endYmd >= day.ymd);
+      if (hits.length > 1) {
+        hits.sort((a, b) =>
+          a.allDay === b.allDay
+            ? (a.startTimeHm ?? '').localeCompare(b.startTimeHm ?? '')
+            : a.allDay
+              ? -1
+              : 1,
+        );
+      }
       if (hits.length > 0) map[day.ymd] = hits;
     }
     return map;
@@ -129,6 +164,16 @@
       onclick={() => (store.calendarSidebarOpen = !store.calendarSidebarOpen)}
     >
       无日期 ({projection.unscheduled.length})
+    </m3e-button>
+
+    <m3e-button
+      variant="outlined"
+      size="extra-small"
+      aria-label="管理日历链接订阅"
+      onclick={() => store.openSettingsSection('ics-subscriptions')}
+    >
+      <Icon slot="icon" name="sync" size={16} />
+      {store.icsSubscriptions.length > 0 ? `订阅 (${store.icsSubscriptions.length})` : '订阅'}
     </m3e-button>
   </div>
 </div>

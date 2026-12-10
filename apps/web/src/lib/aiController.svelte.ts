@@ -318,22 +318,31 @@ export class AiController {
     } else {
       this.proposal = null;
       this.proposalErrors = rebuilt.errors;
-      this.error = '当前待办状态变动后原提案已失效，请重新生成建议。';
+      this.error = '刚才有待办变动，原建议已过期，请重新生成。';
     }
   }
 
   confirmProposal(): ProposalCommitResult | null {
     if (!this.proposal) return null;
-    const res = store.applyAiProposal(this.proposal);
+    const currentProposal = this.proposal;
+    const res = store.applyAiProposal(currentProposal);
     if (!res.ok) {
       this.error = res.message;
       return res;
     }
+    const createdPageId = currentProposal.createdPageIds?.[0];
     this.proposal = null;
     this.proposalErrors = [];
     this.answer = '';
     this.error = null;
     this.closeDialog();
+    if (createdPageId) {
+      store.openNavEntry({
+        id: `ai-page-${createdPageId}`,
+        kind: 'custom-page',
+        pageId: createdPageId,
+      });
+    }
     return res;
   }
 

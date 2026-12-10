@@ -119,7 +119,7 @@ function buildSampleBackup(): { state: AppState; json: string; todayYmd: string 
 
   let state = createEmptyState();
   state = createTag(state, '工作', '#2a6558', nowIso, () => 'tag-work').state;
-  state = createTask(state, { title: '发布准备', status: 'active', tagIds: ['tag-work'] }, nowIso, todayYmd, () => 't-root').state;
+  state = createTask(state, { title: '发布准备', status: 'active', isList: true, tagIds: ['tag-work'] }, nowIso, todayYmd, () => 't-root').state;
   state = createTask(
     state,
     { title: '写更新说明', parentId: 't-root', status: 'active' },

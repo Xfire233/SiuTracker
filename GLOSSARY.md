@@ -5,8 +5,12 @@ SiuTracker 是一个本地优先、高自由度的极简个人待办（GTD）应
 ## 核心待办与层级
 
 **Task（待办）**:
-系统内唯一的内容单元，既可作为单条待办，也可挂载子级 `Task` 充当可原地折叠展开的混排列表。
+系统内唯一的内容单元；默认是单条可执行待办，在详情中显式开启「清单」（`isList`）后可容纳子级 `Task` 并作为移动与看板分组目标。
 _Avoid_: 日程、事件、Event、项目、Project、文件夹、Folder、子任务、Subtask、清单项、Checklist item
+
+**Persistent List（持久清单）**:
+在已声明清单（`isList`）之上进一步开启「不可完成」（`nonCompletable`）标记的 `Task`，用于承载长期存在的分组（如「工作」「生活」「购物清单」），不提供完成勾选、每日焦点与重复规则，但仍可自由嵌套、排序与附加备注。
+_Avoid_: 独立文件夹实体、Notebook、Project 类型
 
 **Root Task（根待办）**:
 位于主树顶层、没有父级 `Task` 的 `Task`。
@@ -23,7 +27,7 @@ _Avoid_: 项目详情页、子列表页
 ## 状态与时间
 
 **Status（状态）**:
-每条 `Task` 所处的生命周期位置，仅含收集箱（`inbox`）、活跃（`active`）和已完成（`done`）。
+每条 `Task` 所处的生命周期位置，仅含收集箱（`inbox`）、活跃（`active`）、已完成（`done`）和已放弃/不再做（`abandoned`）。
 _Avoid_: 阶段、Stage、泳道状态、Column
 
 **Inbox（收集箱）**:

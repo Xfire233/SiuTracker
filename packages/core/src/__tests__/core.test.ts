@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addDaysYmd,
+  applyIcsImport,
   applyUndo,
   clearFocus,
+  buildCustomPageFromTemplate,
   compareDue,
   completeAllChildren,
   countTasksByStatus,
   createEmptyState,
+  createDefaultViewConfig,
   createTag,
   createTask,
+  CUSTOM_PAGE_TEMPLATES,
   createTasksFromOutline,
   createUndoEntry,
   deleteTag,
@@ -16,9 +21,12 @@ import {
   isDueOverdue,
   moveTask,
   parseOutlineText,
+  normalizeIcsSubscriptionUrl,
+  normalizeViewConfig,
   parseSnapshotToState,
   previewSnapshot,
   projectFocusRows,
+  projectBoardColumns,
   projectTagGroups,
   projectTrashItems,
   projectTreeRows,
@@ -448,7 +456,7 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
       ok: true,
       schemaVersion: 2,
       exportedAt: NOW,
-      counts: { active: 1, inbox: 1, done: 0, trash: 0, tags: 1, customPages: 0 },
+      counts: { active: 1, inbox: 1, done: 0, abandoned: 0, trash: 0, tags: 1, customPages: 0 },
     });
 
     const restored = parseSnapshotToState(raw);
@@ -463,5 +471,175 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
       ok: false,
       reason: 'UNSUPPORTED_VERSION',
     });
+  });
+});
+
+describe('ICS subscription URL, parented ICS import, ViewConfig normalization, templates, and overdue board defaults', () => {
+  it('normalizes webcal/http/https subscription URLs and rejects invalid schemes', () => {
+    expect(normalizeIcsSubscriptionUrl('  webcal://Example.COM/Path/Feed.ics  ')).toBe(
+      'https://example.com/Path/Feed.ics',
+    );
+    expect(normalizeIcsSubscriptionUrl('WEBCALS://Cal.Example.org/a?k=V')).toBe('https://cal.example.org/a?k=V');
+    expect(normalizeIcsSubscriptionUrl('http://localhost:8080/cal.ics')).toBe('http://localhost:8080/cal.ics');
+    expect(normalizeIcsSubscriptionUrl('   ')).toBeNull();
+    expect(normalizeIcsSubscriptionUrl('ftp://example.com/cal.ics')).toBeNull();
+    expect(normalizeIcsSubscriptionUrl('javascript:alert(1)')).toBeNull();
+    expect(normalizeIcsSubscriptionUrl('https://')).toBeNull();
+  });
+
+  it('attaches newly imported root ICS items under defaultParentId, marks parent isList, and keeps reorganized items in place on re-sync', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const calRoot = addTask(s, id, { title: '课程日历', status: 'active' });
+    s = calRoot.state;
+    const userFolder = addTask(s, id, { title: '个人整理', status: 'active' });
+    s = userFolder.state;
+    expect(s.tasks[calRoot.id]!.isList).toBeUndefined();
+
+    const ics1 = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-root',
+      'SUMMARY:周会',
+      'DTSTART;VALUE=DATE:20261211',
+      'END:VEVENT',
+      'BEGIN:VTODO',
+      'UID:todo-parent',
+      'SUMMARY:期末复习',
+      'END:VTODO',
+      'BEGIN:VTODO',
+      'UID:todo-child',
+      'RELATED-TO:todo-parent',
+      'SUMMARY:整理笔记',
+      'END:VTODO',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const first = applyIcsImport(s, ics1, NOW, id, 'active', calRoot.id);
+    expect(first.created).toBe(3);
+    s = first.state;
+
+    const ev = Object.values(s.tasks).find((t) => t.externalIcsUid === 'ev-root')!;
+    const pTodo = Object.values(s.tasks).find((t) => t.externalIcsUid === 'todo-parent')!;
+    const cTodo = Object.values(s.tasks).find((t) => t.externalIcsUid === 'todo-child')!;
+    expect(ev.parentId).toBe(calRoot.id);
+    expect(pTodo.parentId).toBe(calRoot.id);
+    expect(cTodo.parentId).toBe(pTodo.id);
+    expect(s.tasks[calRoot.id]!.isList).toBe(true);
+    expect(s.tasks[calRoot.id]!.rev).toBe(2);
+
+    // Reorganize ev under userFolder, then re-sync with updated summary -> updates in place without moving ev back
+    const moved = moveTask(s, ev.id, userFolder.id, {}, '2026-12-10T09:05:00.000Z');
+    expect(moved.ok).toBe(true);
+    if (!moved.ok) return;
+    s = moved.state;
+
+    const ics2 = ics1.replace('SUMMARY:周会', 'SUMMARY:周会（改期）');
+    const second = applyIcsImport(s, ics2, '2026-12-10T10:00:00.000Z', id, 'active', calRoot.id);
+    expect(second.created).toBe(0);
+    expect(second.updated).toBe(3);
+    expect(second.state.tasks[ev.id]!.title).toBe('周会（改期）');
+    expect(second.state.tasks[ev.id]!.parentId).toBe(userFolder.id);
+  });
+
+  it('defaults and sanitizes ViewConfig.icsSubscriptions cleanly', () => {
+    expect(createDefaultViewConfig().icsSubscriptions).toEqual([]);
+    expect(normalizeViewConfig({}).icsSubscriptions).toEqual([]);
+
+    const many = Array.from({ length: 35 }, (_, i) => ({
+      id: `sub-${i}`,
+      name: '',
+      url: `webcal://Calendar.Example.org/feed/${i}.ics`,
+    }));
+
+    const normalized = normalizeViewConfig({
+      icsSubscriptions: [
+        { id: '', name: 'blank id', url: 'https://a.com/1.ics' },
+        { id: 'bad-url', name: 'bad url', url: 'ftp://a.com/1.ics' },
+        {
+          id: 'sub-0',
+          name: '  团队日历  ',
+          url: 'webcal://Team.Example.COM/Feed.ics',
+          targetStatus: 'inbox',
+          parentId: '  ',
+          enabled: false,
+          lastSyncedAt: '2026-12-10T08:00:00.000Z',
+          lastError: 'timeout',
+          lastCount: -3,
+        },
+        ...many,
+      ],
+    });
+
+    expect(normalized.icsSubscriptions).toHaveLength(30);
+    expect(normalized.icsSubscriptions[0]).toEqual({
+      id: 'sub-0',
+      name: '团队日历',
+      url: 'https://team.example.com/Feed.ics',
+      targetStatus: 'inbox',
+      parentId: null,
+      enabled: false,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      lastError: 'timeout',
+      lastCount: 0,
+      mode: 'import',
+      color: '#2b5f8a',
+    });
+    expect(normalized.icsSubscriptions[1]!.name).toBe('calendar.example.org');
+    expect(normalized.icsSubscriptions[1]!.targetStatus).toBe('active');
+    expect(normalized.icsSubscriptions[1]!.enabled).toBe(true);
+  });
+
+  it('builds valid custom page configs for all 7 template IDs', () => {
+    expect(CUSTOM_PAGE_TEMPLATES).toHaveLength(7);
+    const id = makeIdGen();
+    const source = { kind: 'parent', parentId: 'list-1' } as const;
+    for (const meta of CUSTOM_PAGE_TEMPLATES) {
+      const built = buildCustomPageFromTemplate(meta.id, source, id);
+      expect(built.title).toBe(meta.title);
+      expect(built.icon).toBe(meta.icon);
+      expect(built.layout).toBe(meta.layout);
+      expect(built.sections).toHaveLength(meta.previewSections.length);
+      if (meta.supportsSource) {
+        for (const sec of built.sections) {
+          expect(sec.source).toEqual(source);
+        }
+      }
+    }
+    expect(buildCustomPageFromTemplate('blank', { kind: 'all-active' }, id).sections).toEqual([]);
+  });
+
+  it('sets overdue column createDefaults.dueAt to yesterday so new tasks stay visible in overdue', () => {
+    const id = makeIdGen();
+    const s0 = createEmptyState();
+    const board0 = projectBoardColumns(s0, {
+      dimension: 'due-bucket',
+      sortField: 'manual',
+      expandedIds: new Set(),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: false,
+      todayYmd: TODAY,
+      nowLocalIso: NOW_LOCAL,
+    });
+    const overdueCol0 = board0.columns.find((c) => c.id === 'overdue')!;
+    expect(overdueCol0.createDefaults).toEqual({
+      status: 'active',
+      dueAt: addDaysYmd(TODAY, -1),
+      dueHasTime: false,
+    });
+
+    const created = addTask(s0, id, { title: '补交材料', ...overdueCol0.createDefaults });
+    const board1 = projectBoardColumns(created.state, {
+      dimension: 'due-bucket',
+      sortField: 'manual',
+      expandedIds: new Set(),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: false,
+      todayYmd: TODAY,
+      nowLocalIso: NOW_LOCAL,
+    });
+    const overdueCol1 = board1.columns.find((c) => c.id === 'overdue')!;
+    expect(overdueCol1.rows.some((r) => r.kind === 'task' && r.task.id === created.id)).toBe(true);
   });
 });

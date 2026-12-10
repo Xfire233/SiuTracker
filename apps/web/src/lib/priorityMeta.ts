@@ -4,6 +4,7 @@ import type {
   EffectivePriority,
   ExplicitPriority,
   ListDensity,
+  RowQuickAction,
   RowFieldKey,
   SortField,
 } from '@siutracker/core';
@@ -24,12 +25,12 @@ export const EFFECTIVE_PRIORITY_META: Record<EffectivePriority, PriorityMeta> = 
 };
 
 export const EXPLICIT_PRIORITY_OPTIONS: readonly { value: ExplicitPriority; label: string; icon: IconName }[] = [
-  { value: 'inherit', label: '继承父级（默认）', icon: 'subdirectory' },
+  { value: 'inherit', label: '跟随上级（默认）', icon: 'subdirectory' },
   { value: 'urgent', label: '紧急 (P1)', icon: 'error' },
   { value: 'high', label: '高 (P2)', icon: 'stat3' },
   { value: 'medium', label: '中 (P3)', icon: 'stat2' },
   { value: 'low', label: '低 (P4)', icon: 'stat1' },
-  { value: 'none', label: '显式无优先级', icon: 'remove' },
+  { value: 'none', label: '无（不随上级）', icon: 'remove' },
 ];
 
 export const SORT_LABELS: Record<SortField, string> = {
@@ -59,7 +60,7 @@ export const BOARD_DIMENSION_LABELS: Record<BoardDimension, string> = {
   priority: '优先级',
   tag: '标签',
   'due-bucket': '截止日期',
-  parent: '父项子列',
+  parent: '按子清单',
 };
 
 export const CALENDAR_MODE_LABELS: Record<CalendarMode, string> = {
@@ -68,3 +69,27 @@ export const CALENDAR_MODE_LABELS: Record<CalendarMode, string> = {
   day: '日',
   agenda: '议程',
 };
+
+export const ROW_QUICK_ACTION_LABELS: Readonly<Record<RowQuickAction, string>> = {
+  none: '空（不显示）',
+  'add-child': '添加子项（仅清单）',
+  zoom: '进入清单（仅清单）',
+  focus: '今日焦点',
+  pin: '置顶',
+  due: '截止日期',
+  priority: '优先级',
+};
+
+export const ROW_QUICK_ACTION_OPTIONS: ReadonlyArray<{
+  value: RowQuickAction;
+  label: string;
+  listOnly?: boolean;
+}> = [
+  { value: 'none', label: ROW_QUICK_ACTION_LABELS.none },
+  { value: 'add-child', label: ROW_QUICK_ACTION_LABELS['add-child'], listOnly: true },
+  { value: 'zoom', label: ROW_QUICK_ACTION_LABELS.zoom, listOnly: true },
+  { value: 'due', label: ROW_QUICK_ACTION_LABELS.due },
+  { value: 'priority', label: ROW_QUICK_ACTION_LABELS.priority },
+  { value: 'pin', label: ROW_QUICK_ACTION_LABELS.pin },
+  { value: 'focus', label: ROW_QUICK_ACTION_LABELS.focus },
+];

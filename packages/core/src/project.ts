@@ -1,7 +1,7 @@
 import { PRIORITY_RANK, resolveEffectivePriority } from './priority';
 import { listActiveTags } from './tags';
 import { compareDue, isDueOverdue, resolveDue } from './time';
-import { getBreadcrumb, getEffectiveSort } from './tree';
+import { getBreadcrumb, getEffectiveSort, isTaskClosed } from './tree';
 import type {
   AppState,
   ProjectedRow,
@@ -37,7 +37,7 @@ function hasUndoneDescendant(index: TreeIndex, id: string, visiting = new Set<st
   const children = index.childrenByParent.get(id) ?? [];
   let found = false;
   for (const child of children) {
-    if (child.status !== 'done' || hasUndoneDescendant(index, child.id, visiting)) {
+    if (!isTaskClosed(child.status) || hasUndoneDescendant(index, child.id, visiting)) {
       found = true;
       break;
     }
@@ -83,8 +83,8 @@ export function sortUndoneSiblings(
 
 function sortDoneSiblings(items: readonly Task[]): Task[] {
   return [...items].sort((a, b) => {
-    const ca = a.completedAt ?? '';
-    const cb = b.completedAt ?? '';
+    const ca = a.completedAt ?? a.abandonedAt ?? '';
+    const cb = b.completedAt ?? b.abandonedAt ?? '';
     if (ca !== cb) return cb.localeCompare(ca);
     return a.order - b.order || a.id.localeCompare(b.id);
   });
@@ -105,7 +105,10 @@ export function makeTaskRow(
 ): ProjectedTaskRow {
   const children = index.childrenByParent.get(task.id) ?? [];
   let childDone = 0;
+  let childTotal = 0;
   for (const c of children) {
+    if (c.nonCompletable === true || c.status === 'abandoned') continue;
+    childTotal += 1;
     if (c.status === 'done') childDone += 1;
   }
   const prio = resolveEffectivePriority(task.id, tasks);
@@ -118,13 +121,13 @@ export function makeTaskRow(
     effectivePriority: prio.value,
     priorityInherited: prio.inherited,
     effectiveDue: due,
-    overdue: task.status !== 'done' && isDueOverdue(due, todayYmd, nowLocalIso),
+    overdue: !isTaskClosed(task.status) && isDueOverdue(due, todayYmd, nowLocalIso),
     hasChildren: children.length > 0,
     childDone,
-    childTotal: children.length,
+    childTotal,
     isExpanded,
     isContextOnlyDone,
-    isCarriedFocus: task.isFocused && task.status !== 'done' && task.focusedDate !== null && task.focusedDate < todayYmd,
+    isCarriedFocus: task.isFocused && !isTaskClosed(task.status) && task.focusedDate !== null && task.focusedDate < todayYmd,
     breadcrumb: includeBreadcrumb ? getBreadcrumb(tasks, task.id) : [],
     parentEffectiveSort,
   };
@@ -160,7 +163,7 @@ export function appendChildren(
   const pureDone: Task[] = [];
 
   for (const item of siblings) {
-    if (item.status !== 'done') {
+    if (!isTaskClosed(item.status)) {
       activeOrContext.push(item);
     } else if (hasUndoneDescendant(index, item.id)) {
       // Keep done parents with live descendants reachable in place (never duplicated in Done toggle).
@@ -172,7 +175,7 @@ export function appendChildren(
 
   const orderedActive = sortUndoneSiblings(activeOrContext, effectiveSort, state.tasks);
   for (const item of orderedActive) {
-    const isContextOnlyDone = item.status === 'done';
+    const isContextOnlyDone = isTaskClosed(item.status);
     const expandKey = keyPrefix ? `${keyPrefix}${item.id}` : item.id;
     const isExpanded = expandedIds.has(expandKey);
     const children = index.childrenByParent.get(item.id) ?? [];
@@ -302,7 +305,7 @@ export function projectFocusRows(
 ): ProjectedRow[] {
   const index = buildTreeIndex(state.tasks);
   const focused = Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null && t.status !== 'done' && t.isFocused)
+    .filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && t.isFocused)
     .sort(
       (a, b) =>
         (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) ||
@@ -468,6 +471,7 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
   inbox: number;
   inboxRoots: number;
   done: number;
+  abandoned: number;
   trashRoots: number;
   focused: number;
   carriedFocus: (todayYmd: string) => number;
@@ -476,6 +480,7 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
   let inbox = 0;
   let inboxRoots = 0;
   let done = 0;
+  let abandoned = 0;
   let trashRoots = 0;
   let focused = 0;
   for (const t of Object.values(tasks)) {
@@ -488,22 +493,31 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
     else if (t.status === 'inbox') {
       inbox += 1;
       if (t.parentId === null) inboxRoots += 1;
+    } else if (t.status === 'abandoned') {
+      abandoned += 1;
     } else {
       done += 1;
     }
-    if (t.status !== 'done' && t.isFocused) focused += 1;
+    if (!isTaskClosed(t.status) && t.isFocused) focused += 1;
   }
   return {
     active,
     inbox,
     inboxRoots,
     done,
+    abandoned,
     trashRoots,
     focused,
     carriedFocus: (todayYmd: string) => {
       let c = 0;
       for (const t of Object.values(tasks)) {
-        if (t.deletedAt === null && t.status !== 'done' && t.isFocused && t.focusedDate !== null && t.focusedDate < todayYmd) {
+        if (
+          t.deletedAt === null &&
+          !isTaskClosed(t.status) &&
+          t.isFocused &&
+          t.focusedDate !== null &&
+          t.focusedDate < todayYmd
+        ) {
           c += 1;
         }
       }

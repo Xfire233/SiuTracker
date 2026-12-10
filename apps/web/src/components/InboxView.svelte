@@ -32,7 +32,7 @@
     for (const target of store.state.viewConfig.recentTargets) {
       if (target.kind === 'parent') {
         const p = store.state.tasks[target.id];
-        if (p && p.deletedAt === null && p.status !== 'inbox' && p.id !== currentItem?.id) {
+        if (p && p.deletedAt === null && p.status !== 'inbox' && Boolean(p.isList || p.nonCompletable) && p.id !== currentItem?.id) {
           chips.push({ key: `p:${p.id}`, kind: 'parent', id: p.id, label: p.title });
         }
       } else {
@@ -58,18 +58,34 @@
 </script>
 
 {#if store.inboxMode === 'list'}
-  <QuickAdd
-    status="inbox"
-    placeholder="快速记下想法，回车继续，行操作可原地展开为列表…"
-  />
+  <div class="inline-quick-add-desktop">
+    <QuickAdd
+      status="inbox"
+      placeholder="快速记下想法，回车继续，点开详情可设为清单…"
+    />
+  </div>
 
   {#if store.inboxRows.length > 0}
-    <TreeList rows={store.inboxRows} context="inbox" keyPrefix="inbox:" />
+    <TreeList
+      rows={store.inboxRows}
+      context="inbox"
+      keyPrefix="inbox:"
+      footerAddLabel="记一条到收集箱"
+      onFooterAdd={() => store.openQuickAdd({ parentId: null, status: 'inbox' })}
+    />
   {:else}
     <div class="empty-state">
       <Icon name="inbox" size={32} />
       <p class="empty-title">收集箱已清空</p>
-      <p class="empty-hint">随手记下待办或粘贴多行大纲，稍后逐条归类到主树。</p>
+      <p class="empty-hint">先随手记在这里，有空再点右下角「开始整理」一条条放好。</p>
+      <m3e-button
+        variant="tonal"
+        size="small"
+        onclick={() => store.openQuickAdd({ parentId: null, status: 'inbox' })}
+      >
+        <Icon slot="icon" name="add" size={18} />
+        记一条到收集箱
+      </m3e-button>
     </div>
   {/if}
 {:else if currentItem}
@@ -150,7 +166,7 @@
                     if (chip.kind === 'parent') {
                       store.triage(currentItem.id, { parentId: chip.id }, `已归入「${chip.label}」`);
                     } else {
-                      store.triage(currentItem.id, { parentId: null, addTagId: chip.id }, `已归入主树并标记 ${chip.label}`);
+                      store.triage(currentItem.id, { parentId: null, addTagId: chip.id }, `已放到待办并加上 ${chip.label}`);
                     }
                   }}
                 >
@@ -168,15 +184,15 @@
           <m3e-button
             variant="filled"
             size="small"
-            onclick={() => store.triage(currentItem.id, { parentId: null }, `已移入待办主树「${currentItem.title}」`)}
+            onclick={() => store.triage(currentItem.id, { parentId: null }, `已放到待办「${currentItem.title}」`)}
           >
             <Icon slot="icon" name="checklist" size={18} />
-            移入主树
+            放到待办
           </m3e-button>
 
           <m3e-button variant="tonal" size="small" onclick={() => (store.moveDialogTaskId = currentItem.id)}>
             <Icon slot="icon" name="driveFileMove" size={18} />
-            选父级
+            放进清单
           </m3e-button>
 
           <m3e-button variant="outlined" size="small" onclick={() => store.toggleDone(currentItem.id)}>

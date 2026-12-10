@@ -59,6 +59,14 @@ export interface PendingCaptureItem {
   createdAtIso: string;
 }
 
+export interface PendingReminderAction {
+  id: string;
+  taskId: string;
+  action: 'snooze_15m' | 'snooze_tomorrow' | 'complete';
+  snoozedUntilIso: string | null;
+  createdAtIso: string;
+}
+
 export interface AndroidCalendarPrefs {
   readCalendarIds: string[];
   pushEnabled: boolean;
@@ -106,6 +114,8 @@ interface SiuTrackerNativePluginContract {
   clearPushedCalendarEvents(): Promise<{ deleted: number }>;
   peekCaptureQueue(): Promise<{ items: PendingCaptureItem[] }>;
   ackCaptureQueue(options: { ids: string[] }): Promise<void>;
+  peekReminderActions(): Promise<{ items: PendingReminderAction[] }>;
+  ackReminderActions(options: { ids: string[] }): Promise<void>;
   updateWidgetSummary(summary: WidgetSummary): Promise<void>;
   consumeLaunchTaskId(): Promise<{ taskId: string | null }>;
   exitApp(): Promise<void>;
@@ -221,6 +231,8 @@ export const androidNative = {
   clearPushedCalendarEvents: () => nativePlugin.clearPushedCalendarEvents(),
   peekCaptureQueue: async () => (await nativePlugin.peekCaptureQueue()).items,
   ackCaptureQueue: (ids: string[]) => nativePlugin.ackCaptureQueue({ ids }),
+  peekReminderActions: async () => (await nativePlugin.peekReminderActions()).items,
+  ackReminderActions: (ids: string[]) => nativePlugin.ackReminderActions({ ids }),
   updateWidgetSummary: (summary: WidgetSummary) => nativePlugin.updateWidgetSummary(summary),
   consumeLaunchTaskId: async () => (await nativePlugin.consumeLaunchTaskId()).taskId,
   exitApp: () => nativePlugin.exitApp(),

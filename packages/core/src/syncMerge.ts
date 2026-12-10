@@ -10,6 +10,7 @@ import {
   tickHlc,
 } from './hlc';
 import type { IdGenerator } from './ports';
+import { normalizeRecurrenceExclusions } from './recurrence';
 import { normalizeTagName } from './tags';
 import type {
   AppState,
@@ -63,6 +64,18 @@ export const VIEW_CONFIG_SLOTS: readonly ViewConfigSlot[] = [
 
 const MS_PER_DAY = 86_400_000;
 
+function normalizeReminderOffsets(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const unique = [
+    ...new Set(
+      raw.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 43200),
+    ),
+  ]
+    .sort((a, b) => a - b)
+    .slice(0, 6);
+  return unique.length > 0 ? unique : undefined;
+}
+
 function cloneValue<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as unknown as T;
@@ -103,7 +116,13 @@ export function readTaskGroup(task: Task, group: TaskFieldGroup): unknown {
     case 'note':
       return task.note;
     case 'status':
-      return { status: task.status, completedAt: task.completedAt };
+      return {
+        status: task.status,
+        completedAt: task.completedAt,
+        abandonedAt: task.abandonedAt ?? null,
+        isList: task.isList === true || task.nonCompletable === true,
+        nonCompletable: task.nonCompletable === true,
+      };
     case 'parent':
       return { parentId: task.parentId, order: task.order };
     case 'priority':
@@ -122,8 +141,14 @@ export function readTaskGroup(task: Task, group: TaskFieldGroup): unknown {
       return { dueAt: task.dueAt, dueHasTime: task.dueHasTime, clearDue: task.clearDue === true };
     case 'recurrence':
       return task.recurrence ? cloneValue(task.recurrence) : null;
-    case 'reminder':
-      return task.reminderTime ?? null;
+    case 'reminder': {
+      const offsets = normalizeReminderOffsets(task.reminderOffsets);
+      return {
+        reminderTime: task.reminderTime ?? null,
+        ...(offsets ? { reminderOffsets: offsets } : {}),
+        snoozedUntil: task.snoozedUntil ?? null,
+      };
+    }
     case 'tags':
       return [...task.tagIds];
     case 'childSort':
@@ -149,9 +174,24 @@ export function writeTaskGroup(task: Task, group: TaskFieldGroup, value: unknown
       next.note = value as string;
       break;
     case 'status': {
-      const v = value as { status: Task['status']; completedAt: string | null };
+      const v = value as {
+        status: Task['status'];
+        completedAt: string | null;
+        abandonedAt?: string | null;
+        isList?: boolean;
+        nonCompletable?: boolean;
+      };
       next.status = v.status;
       next.completedAt = v.completedAt;
+      next.abandonedAt = v.abandonedAt ?? null;
+      if (v.nonCompletable) {
+        next.nonCompletable = true;
+        next.isList = true;
+      } else {
+        delete next.nonCompletable;
+        if (v.isList) next.isList = true;
+        else delete next.isList;
+      }
       break;
     }
     case 'parent': {
@@ -196,12 +236,27 @@ export function writeTaskGroup(task: Task, group: TaskFieldGroup, value: unknown
       break;
     }
     case 'recurrence':
-      next.recurrence = value ? cloneValue(value as Task['recurrence']) : null;
+      next.recurrence = value
+        ? normalizeRecurrenceExclusions(cloneValue(value as NonNullable<Task['recurrence']>))
+        : null;
       break;
     case 'reminder': {
-      const r = value as string | null;
-      if (r) next.reminderTime = r;
+      if (value === null || typeof value === 'string') {
+        if (value) next.reminderTime = value;
+        else delete next.reminderTime;
+        break;
+      }
+      const v = value as {
+        reminderTime?: string | null;
+        reminderOffsets?: number[];
+        snoozedUntil?: string | null;
+      };
+      if (v.reminderTime) next.reminderTime = v.reminderTime;
       else delete next.reminderTime;
+      const offsets = normalizeReminderOffsets(v.reminderOffsets);
+      if (offsets) next.reminderOffsets = offsets;
+      else delete next.reminderOffsets;
+      next.snoozedUntil = v.snoozedUntil ?? null;
       break;
     }
     case 'tags':
@@ -792,7 +847,27 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       const fallbackRemoteClock = createBaselineHlc(isoToMs(remoteTask.updatedAt, 0), peer.deviceId);
       const localTask = accTasks[remoteTask.id];
       if (!localTask) {
-        accTasks[remoteTask.id] = cloneValue(remoteTask);
+        const cloned = cloneValue(remoteTask);
+        if (cloned.nonCompletable === true) {
+          cloned.isList = true;
+          if (cloned.status === 'done' || cloned.status === 'abandoned') {
+            cloned.status = 'active';
+            cloned.completedAt = null;
+            cloned.abandonedAt = null;
+          }
+          cloned.recurrence = null;
+          cloned.isFocused = false;
+          cloned.focusedDate = null;
+          cloned.focusOrder = null;
+          delete cloned.reminderOffsets;
+          cloned.snoozedUntil = null;
+        } else if (!cloned.isList) {
+          delete cloned.isList;
+        }
+        if (cloned.recurrence) {
+          cloned.recurrence = normalizeRecurrenceExclusions(cloned.recurrence);
+        }
+        accTasks[remoteTask.id] = cloned;
         const clocks: Partial<Record<TaskFieldGroup, HlcString>> = {};
         for (const g of TASK_FIELD_GROUPS) {
           clocks[g] = remoteClocks[g] ?? fallbackRemoteClock;
@@ -833,6 +908,27 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
         } else {
           localClocks[g] = cA;
         }
+      }
+      if (merged.nonCompletable === true) {
+        merged.isList = true;
+        if (merged.status === 'done' || merged.status === 'abandoned') {
+          merged.status = 'active';
+          merged.completedAt = null;
+          merged.abandonedAt = null;
+        }
+        merged.recurrence = null;
+        merged.isFocused = false;
+        merged.focusedDate = null;
+        merged.focusOrder = null;
+        delete merged.reminderOffsets;
+        merged.snoozedUntil = null;
+      } else {
+        delete merged.nonCompletable;
+        if (merged.isList === true) merged.isList = true;
+        else delete merged.isList;
+      }
+      if (merged.recurrence) {
+        merged.recurrence = normalizeRecurrenceExclusions(merged.recurrence);
       }
       merged.createdAt = localTask.createdAt <= remoteTask.createdAt ? localTask.createdAt : remoteTask.createdAt;
       merged.updatedAt = localTask.updatedAt >= remoteTask.updatedAt ? localTask.updatedAt : remoteTask.updatedAt;

@@ -15,11 +15,14 @@ import devices from '@ktibow/iconset-material-symbols/devices-rounded';
 import doneAll from '@ktibow/iconset-material-symbols/done-all-rounded';
 import download from '@ktibow/iconset-material-symbols/download-rounded';
 import driveFileMove from '@ktibow/iconset-material-symbols/drive-file-move-rounded';
+import dragIndicator from '@ktibow/iconset-material-symbols/drag-indicator';
 import edit from '@ktibow/iconset-material-symbols/edit-rounded';
 import errorIcon from '@ktibow/iconset-material-symbols/error-rounded';
 import event from '@ktibow/iconset-material-symbols/event-rounded';
 import expandMore from '@ktibow/iconset-material-symbols/expand-more-rounded';
 import filterList from '@ktibow/iconset-material-symbols/filter-list-rounded';
+import folder from '@ktibow/iconset-material-symbols/folder-rounded';
+import folderOpen from '@ktibow/iconset-material-symbols/folder-open-rounded';
 import flag from '@ktibow/iconset-material-symbols/flag-rounded';
 import indentDecrease from '@ktibow/iconset-material-symbols/format-indent-decrease-rounded';
 import indentIncrease from '@ktibow/iconset-material-symbols/format-indent-increase-rounded';
@@ -47,6 +50,7 @@ import restartAlt from '@ktibow/iconset-material-symbols/restart-alt-rounded';
 import restoreFromTrash from '@ktibow/iconset-material-symbols/restore-from-trash-rounded';
 import schedule from '@ktibow/iconset-material-symbols/schedule-rounded';
 import search from '@ktibow/iconset-material-symbols/search-rounded';
+import selectAll from '@ktibow/iconset-material-symbols/select-all-rounded';
 import settings from '@ktibow/iconset-material-symbols/settings-rounded';
 import skipNext from '@ktibow/iconset-material-symbols/skip-next-rounded';
 import sort from '@ktibow/iconset-material-symbols/sort-rounded';
@@ -89,6 +93,7 @@ export const ICONS = {
   deleteForever,
   doneAll,
   download,
+  dragIndicator,
   driveFileMove,
   devices,
   edit,
@@ -97,6 +102,8 @@ export const ICONS = {
   expandMore,
   filterList,
   flag,
+  folder,
+  folderOpen,
   inbox,
   indentDecrease,
   indentIncrease,
@@ -123,6 +130,7 @@ export const ICONS = {
   restoreFromTrash,
   schedule,
   search,
+  selectAll,
   settings,
   skipNext,
   sort,

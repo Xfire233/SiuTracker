@@ -13,3 +13,4 @@ import '@m3e/web/chips';
 import '@m3e/web/snackbar';
 import '@m3e/web/switch';
 import '@m3e/web/segmented-button';
+import '@m3e/web/fab';

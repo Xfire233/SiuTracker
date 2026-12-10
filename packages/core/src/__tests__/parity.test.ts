@@ -1,0 +1,324 @@
+import { describe, expect, it } from 'vitest';
+import {
+  advanceDateByRule,
+  countTasksByStatus,
+  createEmptyState,
+  createTag,
+  createTask,
+  parseSnapshotToState,
+  deferTasks,
+  exportSnapshot,
+  extractTaskTemplate,
+  findNextLunarDate,
+  getLunarDateParts,
+  getTaskReminders,
+  instantiateTaskTemplate,
+  isCnHoliday,
+  isCnWorkday,
+  nthWeekdayOfMonth,
+  projectTreeRows,
+  parseIcsOverlayEvents,
+  parseQuickCapture,
+  purgeExpiredTrash,
+  resolveIcsTimeZone,
+  setTaskAbandoned,
+  softDeleteTask,
+  toggleTaskDone,
+} from '../index';
+
+const NOW = '2026-12-11T09:00:00.000Z';
+const TODAY = '2026-12-11';
+
+function idGen(): () => string {
+  let n = 0;
+  return () => `id-${++n}`;
+}
+
+describe('multi-offset reminders and snooze', () => {
+  it('emits sorted multi-offset reminders and lets snoozedUntil supersede passed offsets', () => {
+    const nextId = idGen();
+    const { task } = createTask(
+      createEmptyState(),
+      {
+        title: '评审会议',
+        status: 'active',
+        dueAt: '2026-12-12T10:00',
+        dueHasTime: true,
+        reminderOffsets: [60, 0, 15, 15],
+      },
+      NOW,
+      TODAY,
+      nextId,
+    );
+    expect(task!.reminderOffsets).toEqual([0, 15, 60]);
+    const list = getTaskReminders(task!, null);
+    expect(list.map((r) => r.offsetMinutes)).toEqual([60, 15, 0]);
+    expect(list[0]!.dueLabel).toBe('1 小时后到期');
+    expect(list[1]!.dueLabel).toBe('15 分钟后到期');
+    expect(list[2]!.dueLabel).toBe('已到时间');
+
+    const snoozed = { ...task!, snoozedUntil: '2026-12-12T09:50' };
+    const afterSnooze = getTaskReminders(snoozed, null);
+    expect(afterSnooze.map((r) => [r.isSnooze ?? false, r.offsetMinutes])).toEqual([
+      [true, 0],
+      [false, 0],
+    ]);
+  });
+});
+
+describe('advanced recurrence (yearly, nth weekday, end limits, lunar, CN 2026-2027 holidays)', () => {
+  it('handles 2026 and 2027 statutory holidays and makeup workdays', () => {
+    expect(isCnHoliday('2026-02-15')).toBe(true);
+    expect(isCnWorkday('2026-02-14')).toBe(true); // Saturday makeup workday
+    expect(isCnHoliday('2026-10-01')).toBe(true);
+    expect(isCnWorkday('2026-10-10')).toBe(true); // Saturday makeup workday
+    expect(isCnHoliday('2027-02-05')).toBe(true);
+    expect(isCnWorkday('2027-01-31')).toBe(true); // Sunday makeup workday
+    expect(isCnWorkday('2027-05-08')).toBe(true);
+    // Uncovered year falls back to Mon-Fri
+    expect(isCnWorkday('2030-01-07')).toBe(true);
+    expect(isCnHoliday('2030-01-05')).toBe(true);
+  });
+
+  it('computes nth weekday of month and yearly Feb 29 clamping', () => {
+    expect(nthWeekdayOfMonth(2026, 12, -1, 5)).toBe('2026-12-25');
+    expect(nthWeekdayOfMonth(2026, 12, 2, 2)).toBe('2026-12-08');
+    expect(
+      advanceDateByRule('2024-02-29', {
+        freq: 'yearly',
+        interval: 1,
+        anchorDay: 29,
+        basis: 'scheduled',
+        resetChildrenOnRepeat: false,
+      }),
+    ).toBe('2025-02-28');
+    expect(
+      advanceDateByRule('2026-12-08', {
+        freq: 'monthly',
+        interval: 1,
+        monthDayNth: { week: -1, weekday: 5 },
+        basis: 'scheduled',
+        resetChildrenOnRepeat: false,
+      }),
+    ).toBe('2027-01-29');
+  });
+
+  it('resolves Chinese lunar dates via Intl without third-party data', () => {
+    const cny2026 = getLunarDateParts('2026-02-17');
+    expect(cny2026).toMatchObject({ month: 1, day: 1, isLeap: false });
+    const nextDragonBoat = findNextLunarDate('2026-01-01', 5, 5, false, 'yearly', 1, true);
+    expect(nextDragonBoat).toBe('2026-06-19');
+  });
+
+  it('completes permanently when maxCount or endDate is reached', () => {
+    const nextId = idGen();
+    const { state, task } = createTask(
+      createEmptyState(),
+      {
+        title: '服药',
+        status: 'active',
+        dueAt: '2026-12-11',
+        recurrence: {
+          freq: 'daily',
+          interval: 1,
+          maxCount: 2,
+          basis: 'scheduled',
+          resetChildrenOnRepeat: false,
+        },
+      },
+      NOW,
+      TODAY,
+      nextId,
+    );
+    const r1 = toggleTaskDone(state, task!.id, NOW, TODAY);
+    expect(r1.repeatedNextDate).toBe('2026-12-12');
+    expect(r1.state.tasks[task!.id]!.status).toBe('active');
+    expect(r1.state.tasks[task!.id]!.recurrence!.completedCount).toBe(1);
+
+    const r2 = toggleTaskDone(r1.state, task!.id, NOW, '2026-12-12');
+    expect(r2.repeatedNextDate).toBeNull();
+    expect(r2.recurrenceEnded).toBe(true);
+    expect(r2.state.tasks[task!.id]!.status).toBe('done');
+  });
+});
+
+describe('bare natural-language date, time range, and recurrence parsing', () => {
+  it('parses Chinese sentences without @ and supports range and recurrence', () => {
+    const r1 = parseQuickCapture('明天下午3点开会', TODAY);
+    expect(r1.title).toBe('开会');
+    expect(r1.scheduledAt).toBe('2026-12-12T15:00');
+    expect(r1.scheduledHasTime).toBe(true);
+
+    const r2 = parseQuickCapture('今晚8点半到9点半打球', TODAY);
+    expect(r2.title).toBe('打球');
+    expect(r2.scheduledAt).toBe('2026-12-11T20:30');
+    expect(r2.scheduledEndAt).toBe('2026-12-11T21:30');
+
+    const r3 = parseQuickCapture('每周五下午5点发周报', TODAY);
+    expect(r3.title).toBe('发周报');
+    expect(r3.recurrence?.freq).toBe('weekly');
+    expect(r3.recurrence?.weekdays).toEqual([5]);
+    expect(r3.scheduledAt).toBe('2026-12-11T17:00');
+    expect(r3.defaultedDateFromRecurrence).toBe(true);
+
+    const ignored = parseQuickCapture('明天下午3点开会', TODAY, { ignoreAutoDate: true });
+    expect(ignored.title).toBe('明天下午3点开会');
+    expect(ignored.scheduledAt).toBeNull();
+
+    const ignoredRec = parseQuickCapture('每周五发周报', TODAY, { ignoreAutoRecurrence: true });
+    expect(ignoredRec.title).toBe('每周五发周报');
+    expect(ignoredRec.recurrence).toBeNull();
+    expect(ignoredRec.scheduledAt).toBeNull();
+
+    const ignoredYearly = parseQuickCapture('每年1月1日复盘', TODAY, { ignoreAutoRecurrence: true });
+    expect(ignoredYearly.title).toBe('每年1月1日复盘');
+    expect(ignoredYearly.recurrence).toBeNull();
+    expect(ignoredYearly.scheduledAt).toBeNull();
+  });
+
+  it('avoids false positives on plain numeric titles', () => {
+    expect(parseQuickCapture('买3瓶水', TODAY).scheduledAt).toBeNull();
+    expect(parseQuickCapture('修500错误', TODAY).scheduledAt).toBeNull();
+    expect(parseQuickCapture('10月复盘', TODAY).scheduledAt).toBeNull();
+  });
+});
+
+describe('abandoned status, deferTasks, purgeExpiredTrash, and task subtree templates', () => {
+  it('separates abandoned counts, clears reminders, and excludes abandoned children from progress total', () => {
+    const nextId = idGen();
+    let s = createEmptyState();
+    const p = createTask(s, { title: '发布', status: 'active', isList: true }, NOW, TODAY, nextId);
+    s = p.state;
+    const c1 = createTask(s, { title: '写说明', parentId: p.task!.id, status: 'active' }, NOW, TODAY, nextId);
+    s = c1.state;
+    const c2 = createTask(s, { title: '可选调研', parentId: p.task!.id, status: 'active', dueAt: '2026-12-09' }, NOW, TODAY, nextId);
+    s = c2.state;
+    s = setTaskAbandoned(s, c2.task!.id, true, NOW).state;
+
+    const counts = countTasksByStatus(s.tasks);
+    expect(counts.abandoned).toBe(1);
+    expect(counts.done).toBe(0);
+    expect(getTaskReminders(s.tasks[c2.task!.id]!, '09:00')).toEqual([]);
+
+    const rows = projectTreeRows(s, {
+      scope: 'active',
+      rootId: null,
+      expandedIds: new Set(),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: false,
+      todayYmd: TODAY,
+      nowLocalIso: '2026-12-11T09:00',
+    });
+    const parentRow = rows.find((r) => r.kind === 'task' && r.task.id === p.task!.id)!;
+    expect(parentRow.kind === 'task' ? parentRow.childTotal : -1).toBe(1);
+
+    const restored = parseSnapshotToState(exportSnapshot(s, NOW));
+    if (restored.ok) {
+      expect(restored.state.tasks[c2.task!.id]!.status).toBe('abandoned');
+    }
+  });
+
+  it('defers dated (preserving span/time) and undated tasks and purges only expired trash', () => {
+    const nextId = idGen();
+    let s = createEmptyState();
+    const t1 = createTask(
+      s,
+      { title: '出差', status: 'active', scheduledAt: '2026-12-11T08:00', scheduledEndAt: '2026-12-13T18:00', scheduledHasTime: true, dueAt: '2026-12-13' },
+      NOW,
+      TODAY,
+      nextId,
+    );
+    s = t1.state;
+    const t2 = createTask(s, { title: '无日期', status: 'active' }, NOW, TODAY, nextId);
+    s = t2.state;
+    const deferred = deferTasks(s, [t1.task!.id, t2.task!.id], { kind: 'days', days: 2 }, NOW, TODAY);
+    expect(deferred.count).toBe(2);
+    expect(deferred.state.tasks[t1.task!.id]!.scheduledAt).toBe('2026-12-13T08:00');
+    expect(deferred.state.tasks[t1.task!.id]!.scheduledEndAt).toBe('2026-12-15T18:00');
+    expect(deferred.state.tasks[t1.task!.id]!.dueAt).toBe('2026-12-15');
+    expect(deferred.state.tasks[t2.task!.id]!.dueAt).toBe('2026-12-13');
+
+    const oldDel = softDeleteTask(s, t1.task!.id, '2026-10-01T00:00:00.000Z');
+    const mixedDel = softDeleteTask(oldDel, t2.task!.id, '2026-12-05T00:00:00.000Z');
+    const kept = purgeExpiredTrash(mixedDel, NOW, 0);
+    expect(kept.purgedCount).toBe(0);
+    const purged = purgeExpiredTrash(mixedDel, NOW, 30);
+    expect(purged.purgedCount).toBe(1);
+    expect(purged.state.tasks[t1.task!.id]).toBeUndefined();
+    expect(purged.state.tasks[t2.task!.id]).toBeDefined();
+  });
+
+  it('extracts and instantiates a subtree template stripping deleted tags and completedCount', () => {
+    const nextId = idGen();
+    let s = createEmptyState();
+    const tag = createTag(s, '差旅', '#2a6558', NOW, nextId);
+    s = tag.state;
+    const root = createTask(s, { title: '出差打包', status: 'active', isList: true, tagIds: [tag.tag!.id] }, NOW, TODAY, nextId);
+    s = root.state;
+    const child = createTask(
+      s,
+      {
+        title: '带充电器',
+        parentId: root.task!.id,
+        status: 'active',
+        recurrence: { freq: 'daily', interval: 1, completedCount: 4, basis: 'scheduled', resetChildrenOnRepeat: false },
+      },
+      NOW,
+      TODAY,
+      nextId,
+    );
+    s = child.state;
+    const tpl = extractTaskTemplate(s, root.task!.id, '出差模板', NOW, 'tpl-1')!;
+    expect(tpl.root.children).toHaveLength(1);
+    expect(tpl.root.children[0]!.recurrence?.completedCount).toBeUndefined();
+
+    // Soft-delete tag before instantiation
+    s = { ...s, tags: { ...s.tags, [tag.tag!.id]: { ...s.tags[tag.tag!.id]!, deletedAt: NOW } } };
+    const inst = instantiateTaskTemplate(s, tpl, { parentId: null, status: 'inbox' }, NOW, TODAY, nextId);
+    expect(inst.count).toBe(2);
+    expect(inst.rootId).not.toBe(root.task!.id);
+    expect(inst.state.tasks[inst.rootId!]!.status).toBe('inbox');
+    expect(inst.state.tasks[inst.rootId!]!.tagIds).toEqual([]);
+  });
+});
+
+describe('ICS TZID aliases, EXDATE, BYSETPOS, and read-only overlay expansion', () => {
+  it('maps Outlook Windows timezone IDs to IANA zones and expands recurring overlay honoring EXDATE and CANCELLED override', () => {
+    expect(resolveIcsTimeZone('"China Standard Time"')).toBe('Asia/Shanghai');
+    expect(resolveIcsTimeZone('Eastern Standard Time')).toBe('America/New_York');
+    expect(resolveIcsTimeZone('Not/A_Zone')).toBeNull();
+
+    const raw = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:series-1@outlook.com',
+      'SUMMARY:站会',
+      'DTSTART;VALUE=DATE:20261214',
+      'DTEND;VALUE=DATE:20261215',
+      'RRULE:FREQ=DAILY;COUNT=4',
+      'EXDATE;VALUE=DATE:20261215',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:series-1@outlook.com',
+      'RECURRENCE-ID;VALUE=DATE:20261216',
+      'STATUS:CANCELLED',
+      'SUMMARY:站会',
+      'DTSTART;VALUE=DATE:20261216',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:month-end@outlook.com',
+      'SUMMARY:月末结算',
+      'DTSTART;VALUE=DATE:20261030',
+      'RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=3',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const events = parseIcsOverlayEvents(raw, { id: 'sub-1', name: 'Outlook', color: '#2b5f8a' }, '2026-10-01', '2026-12-31');
+    const standups = events.filter((e) => e.title === '站会').map((e) => e.startYmd);
+    expect(standups).toEqual(['2026-12-14', '2026-12-17']);
+    const monthEnds = events.filter((e) => e.title === '月末结算').map((e) => e.startYmd);
+    expect(monthEnds).toEqual(['2026-10-30', '2026-11-30', '2026-12-31']);
+  });
+});

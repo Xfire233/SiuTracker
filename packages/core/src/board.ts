@@ -2,7 +2,7 @@ import { PRIORITY_ORDER, resolveEffectivePriority } from './priority';
 import { appendChildren, buildTreeIndex, makeTaskRow, sortUndoneSiblings } from './project';
 import { listActiveTags } from './tags';
 import { addDaysYmd, isDueOverdue, resolveDue } from './time';
-import { moveTask, updateTask } from './tree';
+import { isTaskClosed, moveTask, updateTask } from './tree';
 import type {
   AppState,
   BoardColumn,
@@ -68,7 +68,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
   const keyPrefix = options.keyPrefix ?? `board:${options.dimension}:`;
   const candidates =
     options.tasks !== undefined
-      ? options.tasks.filter((t) => t.deletedAt === null && t.status !== 'done')
+      ? options.tasks.filter((t) => t.deletedAt === null && !isTaskClosed(t.status))
       : Object.values(state.tasks).filter((t) => t.deletedAt === null && t.status === 'active');
 
   const toRows = (items: readonly Task[], colId: string, showBreadcrumb: boolean): ProjectedRow[] => {
@@ -163,13 +163,15 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
         (t) => classifyDueBucket(resolveDue(t), options.todayYmd, options.nowLocalIso) === id,
       );
       const createDefaults =
-        id === 'today'
-          ? { status: 'active' as const, dueAt: options.todayYmd, dueHasTime: false }
-          : id === 'week'
-            ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, 1), dueHasTime: false }
-            : id === 'later'
-              ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, 7), dueHasTime: false }
-              : { status: 'active' as const };
+        id === 'overdue'
+          ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, -1), dueHasTime: false }
+          : id === 'today'
+            ? { status: 'active' as const, dueAt: options.todayYmd, dueHasTime: false }
+            : id === 'week'
+              ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, 1), dueHasTime: false }
+              : id === 'later'
+                ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, 7), dueHasTime: false }
+                : { status: 'active' as const };
       return {
         id,
         title,
@@ -192,7 +194,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
   }
   const columnParents = sortUndoneSiblings(
     (index.childrenByParent.get(parentId) ?? []).filter((t) =>
-      parentId === null ? t.status === 'active' : t.status !== 'done',
+      parentId === null ? t.status === 'active' : !isTaskClosed(t.status),
     ),
     'manual',
     state.tasks,
@@ -200,7 +202,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
   const candidateSet = options.tasks !== undefined ? new Set(candidates.map((t) => t.id)) : null;
   const columns: BoardColumn[] = columnParents.map((colParent) => {
     const children = (index.childrenByParent.get(colParent.id) ?? []).filter(
-      (c) => c.status !== 'done' && (candidateSet === null || candidateSet.has(c.id)),
+      (c) => !isTaskClosed(c.status) && (candidateSet === null || candidateSet.has(c.id)),
     );
     return {
       id: colParent.id,

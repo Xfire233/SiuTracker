@@ -29,6 +29,14 @@ internal data class WidgetSummarySnapshot(
     val items: List<WidgetRowSnapshot>,
 )
 
+internal data class PendingReminderAction(
+    val id: String,
+    val taskId: String,
+    val action: String, // "snooze_15m" | "snooze_tomorrow" | "complete"
+    val snoozedUntilIso: String?, // local "YYYY-MM-DDTHH:mm" or null for complete
+    val createdAtIso: String,
+)
+
 /**
  * Atomic file-backed queue for zero-WebView quick capture (ACTION_SEND share sheet and widget + button),
  * paired with a compact widget summary snapshot pushed from the foreground app.
@@ -36,6 +44,9 @@ internal data class WidgetSummarySnapshot(
 internal object CaptureQueueStore {
     private const val QUEUE_FILE = "siutracker_capture_queue.json"
     private const val WIDGET_FILE = "siutracker_widget_summary.json"
+    private const val REMINDER_ACTIONS_FILE = "siutracker_reminder_actions.json"
+    private const val MAX_REMINDER_ACTIONS = 200
+    private val SUPPORTED_REMINDER_ACTIONS = setOf("snooze_15m", "snooze_tomorrow", "complete")
     private val lock = Any()
 
     fun enqueue(context: Context, rawTitle: String, rawNote: String, source: String): PendingCaptureItem? {
@@ -69,6 +80,51 @@ internal object CaptureQueueStore {
         synchronized(lock) {
             val remaining = readQueueLocked(context).filterNot { it.id in ids }
             writeQueueLocked(context, remaining)
+        }
+    }
+
+    fun enqueueReminderAction(
+        context: Context,
+        taskId: String,
+        action: String,
+        snoozedUntilIso: String?,
+    ): PendingReminderAction? {
+        val cleanTaskId = taskId.trim()
+        if (cleanTaskId.isEmpty() || action !in SUPPORTED_REMINDER_ACTIONS) return null
+        val cleanSnooze = if (action == "complete") {
+            null
+        } else {
+            snoozedUntilIso?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val item = PendingReminderAction(
+            id = "ract-${UUID.randomUUID()}",
+            taskId = cleanTaskId,
+            action = action,
+            snoozedUntilIso = cleanSnooze,
+            createdAtIso = Instant.now().toString(),
+        )
+        synchronized(lock) {
+            val current = readReminderActionsLocked(context).toMutableList()
+            current.add(item)
+            val capped = if (current.size > MAX_REMINDER_ACTIONS) {
+                current.subList(current.size - MAX_REMINDER_ACTIONS, current.size).toList()
+            } else {
+                current
+            }
+            writeReminderActionsLocked(context, capped)
+        }
+        return item
+    }
+
+    fun peekReminderActions(context: Context): List<PendingReminderAction> = synchronized(lock) {
+        readReminderActionsLocked(context)
+    }
+
+    fun ackReminderActions(context: Context, ids: Set<String>) {
+        if (ids.isEmpty()) return
+        synchronized(lock) {
+            val remaining = readReminderActionsLocked(context).filterNot { it.id in ids }
+            writeReminderActionsLocked(context, remaining)
         }
     }
 
@@ -168,6 +224,59 @@ internal object CaptureQueueStore {
             )
         }
         writeTextAtomic(File(context.applicationContext.filesDir, QUEUE_FILE), arr.toString())
+    }
+
+    private fun readReminderActionsLocked(context: Context): List<PendingReminderAction> {
+        val file = File(context.applicationContext.filesDir, REMINDER_ACTIONS_FILE)
+        if (!file.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(file.readText(StandardCharsets.UTF_8))
+            val out = ArrayList<PendingReminderAction>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                val taskId = obj.optString("taskId", "")
+                val action = obj.optString("action", "")
+                if (id.isEmpty() || taskId.isEmpty() || action !in SUPPORTED_REMINDER_ACTIONS) continue
+                val snoozedUntilIso = if (obj.isNull("snoozedUntilIso")) {
+                    null
+                } else {
+                    obj.optString("snoozedUntilIso", "").takeIf { it.isNotEmpty() }
+                }
+                out.add(
+                    PendingReminderAction(
+                        id = id,
+                        taskId = taskId,
+                        action = action,
+                        snoozedUntilIso = snoozedUntilIso,
+                        createdAtIso = obj.optString("createdAtIso", "").ifEmpty { Instant.now().toString() },
+                    ),
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeReminderActionsLocked(context: Context, items: List<PendingReminderAction>) {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("taskId", item.taskId)
+                    put("action", item.action)
+                    if (item.snoozedUntilIso != null) {
+                        put("snoozedUntilIso", item.snoozedUntilIso)
+                    } else {
+                        put("snoozedUntilIso", JSONObject.NULL)
+                    }
+                    put("createdAtIso", item.createdAtIso)
+                },
+            )
+        }
+        writeTextAtomic(File(context.applicationContext.filesDir, REMINDER_ACTIONS_FILE), arr.toString())
     }
 
     private fun writeTextAtomic(target: File, text: String) {

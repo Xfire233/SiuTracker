@@ -255,7 +255,8 @@ export async function runAiScenario(input: RunAiScenarioInput): Promise<RunAiSce
     nowLocalIso: input.nowLocalIso,
   });
 
-  const req = buildProviderRequest(input.config, input.apiKey, ctx.systemPrompt, ctx.userMessage);
+  const maxTokens = input.scenario === 'board-design' ? 3072 : 2048;
+  const req = buildProviderRequest(input.config, input.apiKey, ctx.systemPrompt, ctx.userMessage, maxTokens);
   let res;
   try {
     res = await input.http.request({
@@ -322,7 +323,7 @@ export async function runAiScenario(input: RunAiScenarioInput): Promise<RunAiSce
   const built = buildProposal(
     input.state,
     {
-      summary: envelope.summary || 'AI 变更提案',
+      summary: envelope.summary || 'AI 修改建议',
       operations: ops,
     },
     {

@@ -1,6 +1,7 @@
 import { resolveEffectivePriority } from './priority';
 import { appendChildren, buildTreeIndex, makeTaskRow, sortUndoneSiblings } from './project';
 import { addDaysYmd, isDueOverdue, resolveDue } from './time';
+import { isDescendant, isTaskClosed } from './tree';
 import { resolveSectionSource } from './viewConfig';
 import type {
   AppState,
@@ -45,7 +46,7 @@ export function matchesTaskFilter(
   if (filter.dueState && filter.dueState !== 'any') {
     if (filter.dueState === 'has-due' && due === null) return false;
     if (filter.dueState === 'no-due' && due !== null) return false;
-    if (filter.dueState === 'overdue' && (task.status === 'done' || !isDueOverdue(due, todayYmd, nowLocalIso))) {
+    if (filter.dueState === 'overdue' && (isTaskClosed(task.status) || !isDueOverdue(due, todayYmd, nowLocalIso))) {
       return false;
     }
     if (filter.dueState === 'today' && (due === null || due.value.slice(0, 10) !== todayYmd)) {
@@ -55,6 +56,22 @@ export function matchesTaskFilter(
       const endOfRange = addDaysYmd(todayYmd, 6);
       const ymd = due?.value.slice(0, 10);
       if (!ymd || ymd < todayYmd || ymd > endOfRange) return false;
+    }
+    if (filter.dueState === 'due-soon') {
+      if (due === null) return false;
+      const endOfRange = addDaysYmd(todayYmd, 6);
+      if (!isDueOverdue(due, todayYmd, nowLocalIso) && due.value.slice(0, 10) > endOfRange) return false;
+    }
+    if (filter.dueState === 'later-or-none' && due !== null) {
+      const endOfRange = addDaysYmd(todayYmd, 6);
+      if (isDueOverdue(due, todayYmd, nowLocalIso) || due.value.slice(0, 10) <= endOfRange) return false;
+    }
+  }
+
+  if (filter.leavesOnly) {
+    if (task.nonCompletable === true) return false;
+    for (const candidate of Object.values(state.tasks)) {
+      if (candidate.deletedAt === null && candidate.parentId === task.id) return false;
     }
   }
 
@@ -90,7 +107,7 @@ export function collectSourceTasks(
   }
 
   const all = Object.values(state.tasks).filter((t) => t.deletedAt === null);
-  const keepDone = (t: Task) => includeDone || t.status !== 'done';
+  const keepDone = (t: Task) => includeDone || !isTaskClosed(t.status);
 
   switch (source.kind) {
     case 'all-active':
@@ -98,7 +115,7 @@ export function collectSourceTasks(
     case 'focus':
       return {
         missing: false,
-        tasks: all.filter((t) => t.isFocused && t.status !== 'done'),
+        tasks: all.filter((t) => t.isFocused && !isTaskClosed(t.status)),
       };
     case 'inbox':
       return {
@@ -113,7 +130,7 @@ export function collectSourceTasks(
     case 'parent':
       return {
         missing: false,
-        tasks: all.filter((t) => t.parentId === source.parentId && keepDone(t)),
+        tasks: all.filter((t) => isDescendant(state.tasks, source.parentId, t.id) && keepDone(t)),
       };
   }
 }
@@ -144,7 +161,7 @@ export function projectFilteredTasks(
     baseTasks = collected.tasks;
   } else {
     baseTasks = Object.values(state.tasks).filter(
-      (t) => t.deletedAt === null && (options.showCompleted || hasExplicitStatus || t.status !== 'done'),
+      (t) => t.deletedAt === null && (options.showCompleted || hasExplicitStatus || !isTaskClosed(t.status)),
     );
   }
 
@@ -154,13 +171,13 @@ export function projectFilteredTasks(
   const index = buildTreeIndex(state.tasks);
 
   const undone = sortUndoneSiblings(
-    matched.filter((t) => t.status !== 'done'),
+    matched.filter((t) => !isTaskClosed(t.status)),
     options.sortField,
     state.tasks,
   );
   const done = matched
-    .filter((t) => t.status === 'done')
-    .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? '') || a.id.localeCompare(b.id));
+    .filter((t) => isTaskClosed(t.status))
+    .sort((a, b) => (b.completedAt ?? b.abandonedAt ?? '').localeCompare(a.completedAt ?? a.abandonedAt ?? '') || a.id.localeCompare(b.id));
 
   const ordered = [...undone, ...done];
   const rows: ProjectedRow[] = [];
@@ -175,7 +192,7 @@ export function projectFilteredTasks(
         0,
         isExpanded && children.length > 0,
         false,
-        options.source?.kind !== 'parent',
+        options.source?.kind !== 'parent' || item.parentId !== options.source.parentId,
         options.sortField,
         index,
         state.tasks,
@@ -233,7 +250,7 @@ export function deriveContextFromFilter(
   } else if (filter.tagIds && filter.tagIds.length > 1 && filter.tagMatch === 'all') {
     for (const id of filter.tagIds) tags.add(id);
   }
-  if (filter.dueState === 'today') {
+  if (filter.dueState === 'today' || filter.dueState === 'due-soon') {
     out.dueAt = todayYmd;
     out.dueHasTime = false;
   }

@@ -18,12 +18,14 @@ import {
   type AndroidReminderStatus,
   type ExternalCalendarEvent,
   type PendingCaptureItem,
+  type PendingReminderAction,
 } from './androidBridge';
 
 export interface AndroidHostHooks {
   getState: () => AppState;
   getTodayYmd: () => string;
   importCapturedItems: (items: PendingCaptureItem[]) => Promise<void>;
+  applyReminderActions: (items: PendingReminderAction[]) => Promise<void>;
   openTask: (taskId: string) => void;
   onResume: () => void;
   onPause: () => void;
@@ -61,6 +63,8 @@ export class AndroidController {
     this.selectedTargetCalendar !== null && !this.selectedTargetCalendar.isLocal,
   );
 
+  private drainingReminderActions = false;
+
   constructor(hosts: AndroidHostHooks) {
     this.hosts = hosts;
   }
@@ -74,6 +78,7 @@ export class AndroidController {
         this.hosts.onResume();
         void this.refreshReminderStatus();
         void this.drainCaptureQueue();
+        void this.drainReminderActions();
         void this.reloadExternalEvents();
       }),
       androidNative.onAppPaused(() => {
@@ -94,6 +99,7 @@ export class AndroidController {
       this.refreshReminderStatus(),
       this.refreshCalendarState(),
       this.drainCaptureQueue(),
+      this.drainReminderActions(),
     ]);
     this.syncWidget();
     if (this.calendarPrefs.pushEnabled && this.calendarPrefs.targetCalendarId && this.calendarPermissions.write) {
@@ -132,6 +138,21 @@ export class AndroidController {
       // Leave unacknowledged items intact for retry on next resume.
     } finally {
       this.draining = false;
+    }
+  }
+
+  async drainReminderActions(): Promise<void> {
+    if (!this.isNative || this.drainingReminderActions) return;
+    this.drainingReminderActions = true;
+    try {
+      const items = await androidNative.peekReminderActions();
+      if (items.length === 0) return;
+      await this.hosts.applyReminderActions(items);
+      await androidNative.ackReminderActions(items.map((i) => i.id));
+    } catch {
+      // Leave unacknowledged actions intact for retry on next resume.
+    } finally {
+      this.drainingReminderActions = false;
     }
   }
 

@@ -6,16 +6,18 @@
     type BuiltinViewId,
     type IcsExportMode,
     type IcsImportPreview,
+    type IcsSubscription,
     type ListDensity,
+    type RowQuickAction,
     type ThemePreference,
+    type TrashRetentionDays,
   } from '@siutracker/core';
-  import { DENSITY_LABELS, ROW_FIELD_LABELS } from '../lib/priorityMeta';
+  import { DENSITY_LABELS, ROW_FIELD_LABELS, ROW_QUICK_ACTION_OPTIONS } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
   import AndroidNativeSettingsSection from './AndroidNativeSettingsSection.svelte';
   import AiSettingsSection from './AiSettingsSection.svelte';
   import Icon from './Icon.svelte';
   import SyncSettingsSection from './SyncSettingsSection.svelte';
-
   let fileInput = $state<HTMLInputElement | null>(null);
   let pendingRawJson = $state<string | null>(null);
   let pendingFileName = $state('');
@@ -26,9 +28,50 @@
   let pendingIcsName = $state('');
   let icsPreview = $state<IcsImportPreview | null>(null);
   let icsDestination = $state<'active' | 'inbox'>('active');
+  let icsSectionEl = $state<HTMLElement | null>(null);
+  let subUrl = $state('');
+  let subName = $state('');
+  let subDestination = $state('inbox');
+  let subFormError = $state('');
+  const ICS_OVERLAY_COLORS = [
+    { hex: '#2b5f8a', label: '海蓝' },
+    { hex: '#2a6558', label: '青松' },
+    { hex: '#7d5217', label: '琥珀' },
+    { hex: '#563d7c', label: '紫藤' },
+    { hex: '#8b3632', label: '朱红' },
+    { hex: '#2f5f35', label: '森绿' },
+  ] as const;
+  let subMode = $state<'import' | 'overlay'>('import');
+  let subColor = $state<string>(ICS_OVERLAY_COLORS[0].hex);
   let quickDatesInput = $derived(store.createDefaults.quickDateDays.join(', '));
   let quickDurationsInput = $derived(store.createDefaults.quickDurationsMin.join(', '));
 
+  let declaredLists = $derived(
+    Object.values(store.state.tasks)
+      .filter((t) => t.deletedAt === null && Boolean(t.isList || t.nonCompletable))
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)),
+  );
+
+  $effect(() => {
+    if (store.settingsFocusSection === 'ics-subscriptions' && icsSectionEl) {
+      const target = icsSectionEl;
+      store.settingsFocusSection = null;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      });
+    }
+  });
+
+  $effect(() => {
+    if (
+      subDestination.startsWith('list:') &&
+      !declaredLists.some((l) => `list:${l.id}` === subDestination)
+    ) {
+      subDestination = 'inbox';
+    }
+  });
   const DENSITIES: readonly ListDensity[] = ['compact', 'standard', 'comfortable'];
   const HOME_VIEWS: readonly { view: BuiltinViewId; label: string }[] = [
     { view: 'tasks', label: '待办（默认）' },
@@ -38,13 +81,19 @@
     { view: 'tags', label: '标签' },
   ];
 
-  const PERM_TEXT = {
-    granted: '系统通知权限已开启（单次定时调度，空闲零轮询）。',
-    'supported-default': '开启后将向浏览器请求系统通知权限；纯日期仅在填写提醒时刻后触发。',
-    denied: '浏览器已拒绝通知权限，需在浏览器站点设置中手动放行。',
-    unsupported: '当前环境不支持系统 Notification API，页面打开时将使用底部提示提醒。',
-  } as const;
+  function updateRowQuickAction(slot: 0 | 1, value: RowQuickAction): void {
+    const current = store.rowDisplay.rowActions ?? (['add-child', 'none'] as const);
+    const nextTuple: [RowQuickAction, RowQuickAction] =
+      slot === 0 ? [value, current[1]] : [current[0], value];
+    store.patchViewConfig({ rowDisplay: { ...store.rowDisplay, rowActions: nextTuple } });
+  }
 
+  const PERM_TEXT = {
+    granted: '通知已开启，到点时会弹出系统提醒。',
+    'supported-default': '开启后会向浏览器申请通知权限；只设了日期的待办需填好上面的提醒时间才会响。',
+    denied: '浏览器之前拒绝了通知，请到浏览器网站权限里手动打开。',
+    unsupported: '当前浏览器不支持系统通知，打开页面时会在底部弹出提示。',
+  } as const;
   function downloadBackup(): void {
     const json = store.buildExportJson();
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
@@ -94,7 +143,7 @@
       .split(/[,，\s]+/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isInteger(n) && n >= 0 && n <= 365);
-    const unique = [...new Set(nums)].slice(0, 6);
+    const unique = nums.filter((n, idx) => nums.indexOf(n) === idx).slice(0, 6);
     if (unique.length > 0) {
       store.patchViewConfig({
         createDefaults: { ...store.createDefaults, quickDateDays: unique },
@@ -107,7 +156,7 @@
       .split(/[,，\s]+/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isInteger(n) && n >= 5 && n <= 720);
-    const unique = [...new Set(mins)].slice(0, 6);
+    const unique = mins.filter((n, idx) => mins.indexOf(n) === idx).slice(0, 6);
     if (unique.length > 0) {
       store.patchViewConfig({
         createDefaults: { ...store.createDefaults, quickDurationsMin: unique },
@@ -190,6 +239,57 @@
     pendingIcsName = '';
     icsPreview = null;
   }
+
+  function submitNewSubscription(): void {
+    let targetStatus: 'active' | 'inbox' = 'active';
+    let parentId: string | null = null;
+    if (subDestination === 'inbox') {
+      targetStatus = 'inbox';
+    } else if (subDestination.startsWith('list:')) {
+      targetStatus = 'active';
+      parentId = subDestination.slice(5) || null;
+    }
+    const res = store.addIcsSubscription({
+      name: subName,
+      url: subUrl,
+      targetStatus,
+      parentId,
+      mode: subMode,
+      color: subColor,
+    });
+    if (!res.ok) {
+      subFormError = res.error;
+      return;
+    }
+    subUrl = '';
+    subName = '';
+    subFormError = '';
+    void store.refreshIcsSubscription(res.subscription.id);
+  }
+
+  function formatSubDestination(sub: IcsSubscription): string {
+    if (sub.parentId) {
+      const parent = store.state.tasks[sub.parentId];
+      return parent && parent.deletedAt === null ? parent.title : '原清单已删除';
+    }
+    return sub.targetStatus === 'inbox' ? '收集箱' : '待办';
+  }
+
+  function formatSubSyncMeta(sub: IcsSubscription): string {
+    if (store.syncingIcsIds[sub.id]) return '正在同步…';
+    if (!sub.lastSyncedAt) return '尚未同步';
+    const d = new Date(sub.lastSyncedAt);
+    const timeText = Number.isNaN(d.getTime())
+      ? sub.lastSyncedAt
+      : d.toLocaleString('zh-CN', {
+          month: 'numeric',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+    return `${timeText} · 最近同步 ${sub.lastCount} 条`;
+  }
 </script>
 
 <m3e-card variant="outlined" class="settings-card">
@@ -249,7 +349,7 @@
     <div class="setting-row">
       <div class="setting-copy">
         <span class="setting-label">优先级整行底纹</span>
-        <span class="setting-desc">在左侧色条与图标外，附加柔和的整行淡色提示</span>
+        <span class="setting-desc">除了左侧色条外，给整条待办铺一层很淡的底色</span>
       </div>
       <m3e-switch
         checked={store.rowDisplay.priorityTint}
@@ -264,7 +364,7 @@
     <div class="setting-row">
       <div class="setting-copy">
         <span class="setting-label">显示「已完成」折叠分组</span>
-        <span class="setting-desc">关闭后若已完成父项仍有活跃子项，仍会原位保留上下文行</span>
+        <span class="setting-desc">关闭后，已完成清单里若还有未办子项，仍会留着标题方便继续处理</span>
       </div>
       <m3e-switch
         checked={store.viewConfig.showCompleted}
@@ -278,12 +378,12 @@
 
     <div class="setting-row">
       <div class="setting-copy">
-        <span class="setting-label">跨层视图显示父路径面包屑</span>
-        <span class="setting-desc">作用于今日焦点、标签分组、看板与搜索结果</span>
+        <span class="setting-label">跨层视图显示所属清单路径</span>
+        <span class="setting-desc">在焦点、标签、看板和搜索里，顺便显示这条待办属于哪个清单</span>
       </div>
       <m3e-switch
         checked={store.rowDisplay.showBreadcrumb}
-        aria-label="显示父路径面包屑"
+        aria-label="显示所属清单路径"
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
           store.patchViewConfig({ rowDisplay: { ...store.rowDisplay, showBreadcrumb: Boolean(el.checked) } });
@@ -293,15 +393,70 @@
 
     <div class="setting-row">
       <div class="setting-copy">
-        <span class="setting-label">桌面端悬停显示快捷图标</span>
-        <span class="setting-desc">关闭后仅保留末尾「⋮」菜单按钮</span>
+        <span class="setting-label">条目行显示快捷按钮</span>
+        <span class="setting-desc">关闭后，每行右侧只留一个「⋮」按钮</span>
       </div>
       <m3e-switch
         checked={store.rowDisplay.showQuickActions}
-        aria-label="显示悬停快捷图标"
+        aria-label="条目行显示快捷按钮"
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
           store.patchViewConfig({ rowDisplay: { ...store.rowDisplay, showQuickActions: Boolean(el.checked) } });
+        }}
+      ></m3e-switch>
+    </div>
+
+    {#if store.rowDisplay.showQuickActions}
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-label">快捷按钮 1</span>
+          <span class="setting-desc">行尾第 1 个快捷图标（带「仅清单」的只在清单行出现）</span>
+        </div>
+        <select
+          class="native-input compact-select"
+          aria-label="快捷按钮 1"
+          value={(store.rowDisplay.rowActions ?? ['add-child', 'none'])[0]}
+          onchange={(e) => updateRowQuickAction(0, (e.currentTarget as HTMLSelectElement).value as RowQuickAction)}
+        >
+          {#each ROW_QUICK_ACTION_OPTIONS as opt (opt.value)}
+            <option value={opt.value}>
+              {opt.label}{opt.listOnly && !opt.label.includes('仅清单') ? '（仅清单）' : ''}
+            </option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-label">快捷按钮 2</span>
+          <span class="setting-desc">行尾第 2 个快捷图标，选「空」会更干净</span>
+        </div>
+        <select
+          class="native-input compact-select"
+          aria-label="快捷按钮 2"
+          value={(store.rowDisplay.rowActions ?? ['add-child', 'none'])[1]}
+          onchange={(e) => updateRowQuickAction(1, (e.currentTarget as HTMLSelectElement).value as RowQuickAction)}
+        >
+          {#each ROW_QUICK_ACTION_OPTIONS as opt (opt.value)}
+            <option value={opt.value}>
+              {opt.label}{opt.listOnly && !opt.label.includes('仅清单') ? '（仅清单）' : ''}
+            </option>
+          {/each}
+        </select>
+      </div>
+    {/if}
+
+    <div class="setting-row">
+      <div class="setting-copy">
+        <span class="setting-label">滑动菜单显示「添加子项」</span>
+        <span class="setting-desc">右滑清单时多出一个「子项」按钮，方便清空行尾图标</span>
+      </div>
+      <m3e-switch
+        checked={Boolean(store.rowDisplay.addChildInSwipe)}
+        aria-label="滑动菜单显示添加子项"
+        onchange={(e: Event) => {
+          const el = e.currentTarget as HTMLElement & { checked?: boolean };
+          store.patchViewConfig({ rowDisplay: { ...store.rowDisplay, addChildInSwipe: Boolean(el.checked) } });
         }}
       ></m3e-switch>
     </div>
@@ -311,7 +466,10 @@
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
     <div class="detail-section-head">
-      <h2 class="settings-heading">条目行字段显隐与顺序</h2>
+      <div class="setting-copy">
+        <h2 class="settings-heading">列表上显示哪些信息</h2>
+        <span class="setting-desc">关掉不常用的标签，并用上下箭头调整先后顺序。</span>
+      </div>
       <m3e-button variant="text" size="extra-small" onclick={() => store.resetRowDisplay()}>
         恢复默认
       </m3e-button>
@@ -353,11 +511,11 @@
 
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
-    <h2 class="settings-heading">导航、菜单与启动页</h2>
+    <h2 class="settings-heading">底栏、菜单与启动页</h2>
     <div class="setting-row">
       <div class="setting-copy">
         <span class="setting-label">默认首页</span>
-        <span class="setting-desc">下次启动应用时自动打开的目标</span>
+        <span class="setting-desc">每次打开应用时最先看到的页面</span>
       </div>
       <select
         class="native-input compact-select"
@@ -373,10 +531,19 @@
         {/each}
       </select>
     </div>
+    <div class="setting-row">
+      <div class="setting-copy">
+        <span class="setting-label">使用引导</span>
+        <span class="setting-desc">重新看一遍上手小提示</span>
+      </div>
+      <m3e-button variant="outlined" size="small" onclick={() => store.openOnboarding()}>
+        重新查看
+      </m3e-button>
+    </div>
     <div class="triage-actions">
       <m3e-button variant="tonal" size="small" onclick={() => (store.navEditorOpen = true)}>
         <Icon slot="icon" name="tune" size={18} />
-        编辑导航 / 菜单
+        编辑底栏与菜单
       </m3e-button>
       <m3e-button variant="outlined" size="small" onclick={() => store.resetAllViewConfig()}>
         <Icon slot="icon" name="restartAlt" size={18} />
@@ -388,14 +555,14 @@
 
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
-    <h2 class="settings-heading">新建默认预设与提醒</h2>
+    <h2 class="settings-heading">快捷新建与提醒</h2>
 
     <div class="setting-row">
       <div class="setting-copy">
-        <span class="setting-label">全局快录默认落点</span>
-        <span class="setting-desc">页面内快录仍优先沿用当前上下文</span>
+        <span class="setting-label">默认保存到</span>
+        <span class="setting-desc">点右下角「+」新建时默认存到这里；在具体清单里点添加仍会留在原清单。</span>
       </div>
-      <m3e-segmented-button aria-label="默认新建落点">
+      <m3e-segmented-button aria-label="默认保存到">
         <m3e-button-segment
           value="inbox"
           checked={store.createDefaults.defaultDestination === 'inbox'}
@@ -414,14 +581,14 @@
               createDefaults: { ...store.createDefaults, defaultDestination: 'active' },
             })}
         >
-          待办主树
+          待办
         </m3e-button-segment>
       </m3e-segmented-button>
     </div>
 
     <div class="time-grid-3">
       <label class="field-group">
-        <span>纯日期默认提醒时刻（留空关闭）</span>
+        <span>只选日期时的提醒时间（留空则不提醒）</span>
         <input
           class="native-input"
           type="time"
@@ -436,7 +603,7 @@
       </label>
 
       <label class="field-group">
-        <span>快捷日期偏移（天，逗号分隔）</span>
+        <span>快捷日期天数（填数字，用逗号隔开，如 0=今天、1=明天、7=一周后）</span>
         <input
           class="native-input"
           type="text"
@@ -446,7 +613,7 @@
       </label>
 
       <label class="field-group">
-        <span>快捷时长预设（分钟，逗号分隔）</span>
+        <span>常用时长选项（分钟，用逗号隔开）</span>
         <input
           class="native-input"
           type="text"
@@ -460,18 +627,18 @@
 
     <div class="setting-row">
       <div class="setting-copy">
-        <span class="setting-label">{store.android.isNative ? 'Android 本地到期提醒' : 'Web 本地到期提醒'}</span>
+        <span class="setting-label">{store.android.isNative ? '手机到期提醒' : '浏览器到期提醒'}</span>
         <span class="setting-desc">
           {store.android.isNative
             ? store.android.reminderStatus?.notificationsGranted
-              ? '已授权系统通知，将通过 AlarmManager 调度'
-              : '开启时将请求 Android 通知权限'
+              ? '已允许通知，到点后会由手机系统弹窗提醒，不用常驻后台。'
+              : '开启后会向手机申请通知权限。'
             : PERM_TEXT[store.notificationPermission]}
         </span>
       </div>
       <m3e-switch
         checked={store.notificationsEnabled}
-        aria-label={store.android.isNative ? '启用 Android 本地到期提醒' : '启用 Web 本地到期提醒'}
+        aria-label={store.android.isNative ? '开启手机到期提醒' : '开启浏览器到期提醒'}
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
           void store.setNotificationsEnabled(Boolean(el.checked));
@@ -489,26 +656,49 @@
 
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
-    <h2 class="settings-heading">本地备份与恢复</h2>
+    <h2 class="settings-heading">备份与恢复</h2>
     <span class="setting-desc">
-      所有数据与自定义视图配置仅存本机 IndexedDB。导出为版本化 JSON（当前 v2，兼容恢复 v1 备份）。
+      你的待办、清单和页面布局都保存在当前设备里。导出一个备份文件，换设备或误删时可以完整还原。
     </span>
+
+    <div class="setting-row">
+      <div class="setting-copy">
+        <span class="setting-label">回收站自动清理</span>
+        <span class="setting-desc">超过设定天数的已删除待办会在打开应用时自动彻底清除</span>
+      </div>
+      <select
+        class="native-input compact-select"
+        aria-label="回收站自动清理"
+        value={String(store.viewConfig.trashRetentionDays)}
+        onchange={(e) => {
+          const days = Number((e.currentTarget as HTMLSelectElement).value) as TrashRetentionDays;
+          store.setTrashRetentionDays(days);
+        }}
+      >
+        <option value="0">不自动清理</option>
+        <option value="7">7 天后</option>
+        <option value="30">30 天后</option>
+        <option value="90">90 天后</option>
+      </select>
+    </div>
+
+    <m3e-divider></m3e-divider>
 
     <div class="triage-actions">
       <m3e-button variant="tonal" onclick={downloadBackup}>
         <Icon slot="icon" name="download" size={18} />
-        导出 JSON 备份
+        导出备份文件
       </m3e-button>
       <m3e-button variant="outlined" onclick={() => fileInput?.click()}>
         <Icon slot="icon" name="upload" size={18} />
-        从 JSON 恢复…
+        选择备份恢复…
       </m3e-button>
       <input
         bind:this={fileInput}
         type="file"
         accept="application/json,.json"
         class="hidden-file"
-        aria-label="选择 JSON 备份文件"
+        aria-label="选择备份文件"
         onchange={handleFileChange}
       />
     </div>
@@ -516,9 +706,9 @@
     {#if preview}
       {#if preview.ok}
         <div class="backup-preview">
-          <strong>备份预览：{pendingFileName}（v{preview.schemaVersion}）</strong>
+          <strong>备份文件：{pendingFileName}</strong>
           <span>
-            活跃 {preview.counts.active} · 收集箱 {preview.counts.inbox} · 已完成 {preview.counts.done} ·
+            待办 {preview.counts.active} · 收集箱 {preview.counts.inbox} · 已完成 {preview.counts.done} ·
             回收站 {preview.counts.trash} · 标签 {preview.counts.tags} · 自定义页面 {preview.counts.customPages}
           </span>
           {#if preview.exportedAt}
@@ -526,7 +716,7 @@
               导出时间：{new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false })}
             </span>
           {/if}
-          <span class="trash-meta">恢复将覆盖当前本机数据与布局配置，并自动断开现有 WebDAV 同步绑定以避免旧备份误冲远端。</span>
+          <span class="trash-meta">恢复会用备份文件替换当前设备上的全部待办和页面布局，并自动暂停网盘同步，避免旧数据覆盖云端。</span>
           <div class="triage-actions">
             <m3e-button variant="filled" size="small" onclick={applyRestore}>
               确认覆盖恢复
@@ -545,51 +735,245 @@
   </div>
 </m3e-card>
 
-<m3e-card variant="outlined" class="settings-card">
+<m3e-card variant="outlined" class="settings-card" id="settings-ics-subscriptions" bind:this={icsSectionEl}>
   <div class="settings-card-body">
-    <h2 class="settings-heading">日历与归档导入导出（.ics / .csv / .md）</h2>
+    <h2 class="settings-heading">日历订阅与导入导出</h2>
+
+    <div class="ics-sub-block">
+      <div class="ics-sub-header">
+        <div class="setting-copy">
+          <span class="setting-label">订阅日历链接（如 Outlook）</span>
+          <span class="setting-desc">
+            粘贴公开的 <code>.ics</code> 或 <code>webcal://</code> 链接，支持自动换算常见时区与 Outlook 订阅链接，重复刷新会自动更新；可导入为待办或仅在日历只读显示，打开应用超过 30 分钟会自动刷新一次。
+          </span>
+        </div>
+        {#if store.icsSubscriptions.length > 1}
+          {@const anySyncing = store.icsSubscriptions.some((s) => Boolean(store.syncingIcsIds[s.id]))}
+          <m3e-button
+            variant="outlined"
+            size="extra-small"
+            disabled={anySyncing}
+            onclick={() => void store.refreshAllIcsSubscriptions()}
+          >
+            <Icon slot="icon" name="sync" size={16} />
+            {anySyncing ? '同步中…' : '全部刷新'}
+          </m3e-button>
+        {/if}
+      </div>
+
+      <form
+        class="ics-sub-form"
+        novalidate
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitNewSubscription();
+        }}
+      >
+        <div class="ics-sub-fields">
+          <label class="field-group">
+            <span>订阅链接</span>
+            <input
+              class="native-input"
+              type="url"
+              placeholder="粘贴 https:// 或 webcal:// 日历链接"
+              bind:value={subUrl}
+              oninput={() => {
+                if (subFormError) subFormError = '';
+              }}
+            />
+          </label>
+
+          <label class="field-group">
+            <span>名称（选填）</span>
+            <input
+              class="native-input"
+              type="text"
+              placeholder="例如：Outlook 工作日历"
+              bind:value={subName}
+            />
+          </label>
+
+        </div>
+
+        <div class="ics-mode-row">
+          <span class="ics-mode-label">显示方式</span>
+          <div class="ics-mode-options" role="group" aria-label="日历订阅显示方式">
+            <button
+              type="button"
+              class="kb-util-chip"
+              class:is-active={subMode === 'import'}
+              aria-pressed={subMode === 'import'}
+              onclick={() => (subMode = 'import')}
+            >
+              导入为待办（可勾选和编辑）
+            </button>
+            <button
+              type="button"
+              class="kb-util-chip"
+              class:is-active={subMode === 'overlay'}
+              aria-pressed={subMode === 'overlay'}
+              onclick={() => (subMode = 'overlay')}
+            >
+              仅在日历显示（只读，不混进待办列表）
+            </button>
+          </div>
+        </div>
+
+        {#if subMode === 'import'}
+          <label class="field-group">
+            <span>同步到</span>
+            <select class="native-input" bind:value={subDestination}>
+              <option value="inbox">收集箱</option>
+              <option value="active">待办（最外层）</option>
+              {#each declaredLists as list (list.id)}
+                <option value={`list:${list.id}`}>{list.title}</option>
+              {/each}
+            </select>
+          </label>
+        {:else}
+          <div class="ics-color-row">
+            <span class="ics-mode-label">日历颜色</span>
+            <div class="ics-color-dots" role="radiogroup" aria-label="日历颜色">
+              {#each ICS_OVERLAY_COLORS as opt (opt.hex)}
+                <button
+                  type="button"
+                  class="ics-color-dot"
+                  class:is-selected={subColor === opt.hex}
+                  style={`background: ${opt.hex};`}
+                  role="radio"
+                  aria-checked={subColor === opt.hex}
+                  aria-label={opt.label}
+                  title={opt.label}
+                  onclick={() => (subColor = opt.hex)}
+                ></button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if subFormError}
+          <div class="ics-sub-error" role="alert">{subFormError}</div>
+        {/if}
+
+        <div class="triage-actions">
+          <m3e-button variant="tonal" size="small" onclick={submitNewSubscription}>
+            <Icon slot="icon" name="add" size={18} />
+            添加并同步
+          </m3e-button>
+        </div>
+      </form>
+
+      {#if store.icsSubscriptions.length > 0}
+        <div class="ics-sub-list">
+          {#each store.icsSubscriptions as sub (sub.id)}
+            {@const isOverlay = sub.mode === 'overlay'}
+            {@const nextMode = isOverlay ? 'import' : 'overlay'}
+            <div class="ics-sub-item">
+              <div class="ics-sub-main">
+                <div class="ics-sub-title-row">
+                  {#if isOverlay}
+                    <span
+                      class="ics-sub-color-bar"
+                      style={`background: ${sub.color ?? '#2b5f8a'};`}
+                      aria-hidden="true"
+                    ></span>
+                  {/if}
+                  <strong>{sub.name}</strong>
+                  <span class="meta-pill">{isOverlay ? '仅日历只读' : formatSubDestination(sub)}</span>
+                </div>
+                <div class="ics-sub-url" title={sub.url}>{sub.url}</div>
+                <div class="ics-sub-meta">{formatSubSyncMeta(sub)}</div>
+                {#if sub.lastError}
+                  <div class="ics-sub-error" role="status">{sub.lastError}</div>
+                {/if}
+              </div>
+              <div class="ics-sub-actions">
+                <m3e-switch
+                  checked={sub.enabled}
+                  aria-label={`启用 ${sub.name} 自动同步`}
+                  onchange={(e: Event) => {
+                    const el = e.currentTarget as HTMLElement & { checked?: boolean };
+                    store.toggleIcsSubscription(sub.id, Boolean(el.checked));
+                  }}
+                ></m3e-switch>
+                <m3e-button
+                  variant="text"
+                  size="extra-small"
+                  onclick={() => {
+                    store.updateIcsSubscriptionMode(sub.id, nextMode);
+                    if (nextMode === 'overlay') {
+                      void store.refreshIcsSubscription(sub.id);
+                    }
+                  }}
+                >
+                  {isOverlay ? '转为导入待办' : '转为仅日历'}
+                </m3e-button>
+                <m3e-button
+                  variant="outlined"
+                  size="extra-small"
+                  disabled={Boolean(store.syncingIcsIds[sub.id])}
+                  onclick={() => void store.refreshIcsSubscription(sub.id)}
+                >
+                  刷新
+                </m3e-button>
+                <m3e-button
+                  variant="text"
+                  size="extra-small"
+                  onclick={() => store.removeIcsSubscription(sub.id)}
+                >
+                  删除
+                </m3e-button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <m3e-divider></m3e-divider>
+
     <span class="setting-desc">
-      <code>.ics</code>（RFC 5545）用于通用日历/待办互通（按 <code>UID</code> 与 <code>RECURRENCE-ID</code> 去重，解析 <code>RELATED-TO</code> 重建父子）；<code>.csv</code> 与 <code>.md</code> 供只读查看与归档。
+      也可以手动导入别人发来的 <code>.ics</code> 日历文件（重复导入会自动更新同一项，不会重复生成），或把这里的待办导出成常见格式备份查看。
     </span>
 
     <div class="triage-actions">
       <m3e-button variant="outlined" size="small" onclick={() => icsInput?.click()}>
         <Icon slot="icon" name="upload" size={18} />
-        导入 .ics…
+        导入 .ics 文件…
       </m3e-button>
       <m3e-button variant="tonal" size="small" onclick={() => downloadIcs('vtodo')}>
         <Icon slot="icon" name="download" size={18} />
-        导出 .ics（VTODO）
+        导出为待办 (.ics)
       </m3e-button>
       <m3e-button variant="tonal" size="small" onclick={() => downloadIcs('vevent')}>
         <Icon slot="icon" name="download" size={18} />
-        导出 .ics（VEVENT）
+        导出为日程 (.ics)
       </m3e-button>
       <m3e-button variant="outlined" size="small" onclick={downloadCsv}>
-        导出 .csv
+        导出表格 (.csv)
       </m3e-button>
       <m3e-button variant="outlined" size="small" onclick={downloadMarkdown}>
-        导出 .md
+        导出文档 (.md)
       </m3e-button>
       <input
         bind:this={icsInput}
         type="file"
         accept="text/calendar,.ics"
         class="hidden-file"
-        aria-label="选择 ICS 文件"
+        aria-label="选择日历文件"
         onchange={handleIcsChange}
       />
     </div>
 
     {#if icsPreview}
       <div class="backup-preview">
-        <strong>ICS 预览：{pendingIcsName}</strong>
+        <strong>待导入文件：{pendingIcsName}</strong>
         <span>
-          共解析 {icsPreview.totalFound} 条 · 新增 {icsPreview.toCreate} · 更新去重 {icsPreview.toUpdate} · 重建父子 {icsPreview.linkedChildren}
+          共识别 {icsPreview.totalFound} 条，将新增 {icsPreview.toCreate} 条、更新 {icsPreview.toUpdate} 条{#if icsPreview.linkedChildren > 0}（含 {icsPreview.linkedChildren} 条子项关联）{/if}
         </span>
         {#if icsPreview.warnings.length > 0}
           <div class="backup-error" role="status">
-            <strong>提示（{icsPreview.warnings.length} 条异常/无日期记录，未编造日期）：</strong>
+            <strong>提醒（{icsPreview.warnings.length} 条记录缺少日期或格式异常，已略过自动补全日期）：</strong>
             <ul class="ics-warn-list">
               {#each icsPreview.warnings.slice(0, 8) as w (`${w.index}-${w.summary}`)}
                 <li>{w.summary}：{w.reason}</li>
@@ -601,14 +985,14 @@
           </div>
         {/if}
         <div class="setting-row">
-          <span class="setting-label">新条目导入位置</span>
-          <m3e-segmented-button aria-label="ICS 导入位置">
+          <span class="setting-label">新条目放到哪里</span>
+          <m3e-segmented-button aria-label="日历导入位置">
             <m3e-button-segment
               value="active"
               checked={icsDestination === 'active'}
               onclick={() => (icsDestination = 'active')}
             >
-              待办主树
+              待办
             </m3e-button-segment>
             <m3e-button-segment
               value="inbox"
