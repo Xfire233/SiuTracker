@@ -1,0 +1,40 @@
+# Agent Instructions
+
+## Session Recovery & Authority
+On a new session or missing context, read `docs/STATUS.md`, `GLOSSARY.md`, and only the owning doc for the active task.
+
+Resolve conflicts in strict descending order:
+1. User's latest explicit instruction in the current conversation.
+2. Active versioned contracts: `docs/SPEC.md`, `docs/ARCHITECTURE.md`, `GLOSSARY.md`.
+3. Accepted records in `docs/adr/`.
+4. Repository source code and executable test evidence.
+5. Continuity snapshots: `docs/STATUS.md`, `.local/ACTIVE_HANDOFF.md`, external memory.
+
+## Stack & Commands
+- Stage: pre-scaffold documentation baseline (no build/test manifest yet).
+- Planned package manager: **pnpm** (monorepo workspace).
+- Add a file-scoped command table here as soon as `package.json` is introduced.
+
+## External References
+| Need | File |
+|------|------|
+| Domain vocabulary (Chinese + English IDs) | `GLOSSARY.md` |
+| Product specification, scope & non-goals | `docs/SPEC.md` |
+| System architecture, core model & boundaries | `docs/ARCHITECTURE.md` |
+| Cross-session status & next actions | `docs/STATUS.md` |
+| Significant changes & decision history | `docs/CHANGELOG.md` |
+| Architecture Decision Records | `docs/adr/` |
+| Open-source baseline evaluation | `docs/research/oss-candidates.md` |
+| UI/MD3 Expressive & lightweight stack study | `docs/research/ui-stack.md` |
+| Research/local-only handoff (gitignored, optional) | `.local/ACTIVE_HANDOFF.md` |
+
+## Conventions
+- Keep one owner per fact; link across docs instead of copying rules.
+- When a user decision changes or supersedes a rule, update the owning doc immediately and delete the conflicting rule.
+- Update `GLOSSARY.md` inline when introducing or refining a domain term; keep implementation details out of it.
+- Create a new `docs/adr/NNNN-slug.md` only when a decision is hard to reverse, non-obvious without context, and involves a real trade-off.
+- Record notable product, contract, or architecture changes under `Unreleased` in `docs/CHANGELOG.md`.
+- Refresh `docs/STATUS.md` (and `.local/ACTIVE_HANDOFF.md` when local machine state matters) before ending a substantial session.
+- Never commit secrets, API keys, sync credentials, or machine-specific absolute paths (keep local Android SDK path in `ANDROID_HOME` or ignored `local.properties`).
+- Preserve product minimalism: reject or propose separately any feature listed under Non-goals in `docs/SPEC.md`.
+- Use Chinese for project documentation, pairing domain concepts with their canonical English identifiers from `GLOSSARY.md`.

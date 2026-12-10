@@ -1,0 +1,32 @@
+# Local agent/session handoffs (never commit machine-specific state)
+.local/
+
+# Dependencies & caches
+node_modules/
+.pnpm-store/
+.vite/
+.turbo/
+.eslintcache
+
+# Build outputs
+dist/
+build/
+coverage/
+
+# Secrets & local machine config
+.env
+.env.*
+!.env.example
+local.properties
+
+# Android native build artifacts (M3+)
+*.apk
+*.aab
+*.keystore
+*.jks
+.gradle/
+android/app/build/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
