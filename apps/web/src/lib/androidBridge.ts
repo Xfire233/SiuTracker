@@ -4,6 +4,8 @@ import { setWifiCheckOverride } from './syncController.svelte';
 import { setCredentialStoreOverride, type CredentialRememberMode, type StoredSyncSecrets } from './syncStorage';
 import { setHttpPortOverride } from './webHttp';
 
+export type NativeSecretSlot = 'sync' | 'ai';
+
 export interface AndroidReminderStatus {
   notificationsGranted: boolean;
   canScheduleExactAlarms: boolean;
@@ -70,17 +72,18 @@ interface SiuTrackerNativePluginContract {
     headers: Record<string, string>;
     body: string | null;
   }): Promise<{ status: number; headers: Record<string, string>; body: string }>;
-  loadSecrets(options: { mode: CredentialRememberMode }): Promise<{
+  loadSecrets(options: { mode: CredentialRememberMode; slot?: NativeSecretSlot }): Promise<{
     found: boolean;
     password?: string;
     rawKeyB64?: string | null;
   }>;
   saveSecrets(options: {
     mode: CredentialRememberMode;
+    slot?: NativeSecretSlot;
     password: string;
     rawKeyB64: string | null;
   }): Promise<void>;
-  clearSecrets(): Promise<void>;
+  clearSecrets(options?: { slot?: NativeSecretSlot }): Promise<void>;
   isWifiConnected(): Promise<{ isWifi: boolean }>;
   getReminderStatus(): Promise<AndroidReminderStatus>;
   requestReminderPermission(): Promise<AndroidReminderStatus>;
@@ -137,19 +140,20 @@ export function installAndroidOverrides(): void {
 
   setCredentialStoreOverride({
     async read(mode: CredentialRememberMode): Promise<StoredSyncSecrets | null> {
-      const res = await nativePlugin.loadSecrets({ mode });
+      const res = await nativePlugin.loadSecrets({ mode, slot: 'sync' });
       if (!res.found) return null;
       return { password: res.password ?? '', rawKeyB64: res.rawKeyB64 ?? null };
     },
     async write(mode: CredentialRememberMode, secrets: StoredSyncSecrets): Promise<void> {
       await nativePlugin.saveSecrets({
         mode,
+        slot: 'sync',
         password: secrets.password,
         rawKeyB64: secrets.rawKeyB64,
       });
     },
     async clear(): Promise<void> {
-      await nativePlugin.clearSecrets();
+      await nativePlugin.clearSecrets({ slot: 'sync' });
     },
   });
 
@@ -188,6 +192,15 @@ export function saveAndroidCalendarPrefs(prefs: AndroidCalendarPrefs): void {
 }
 
 export const androidNative = {
+  loadSecrets: (mode: CredentialRememberMode, slot: NativeSecretSlot = 'sync') =>
+    nativePlugin.loadSecrets({ mode, slot }),
+  saveSecrets: (
+    mode: CredentialRememberMode,
+    password: string,
+    rawKeyB64: string | null = null,
+    slot: NativeSecretSlot = 'sync',
+  ) => nativePlugin.saveSecrets({ mode, slot, password, rawKeyB64 }),
+  clearSecrets: (slot: NativeSecretSlot = 'sync') => nativePlugin.clearSecrets({ slot }),
   getReminderStatus: () => nativePlugin.getReminderStatus(),
   requestReminderPermission: () => nativePlugin.requestReminderPermission(),
   openExactAlarmSettings: () => nativePlugin.openExactAlarmSettings(),

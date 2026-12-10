@@ -13,7 +13,7 @@ export interface ClockPort {
 
 export type IdGenerator = () => string;
 
-export type HttpMethod = 'GET' | 'PUT' | 'DELETE' | 'MKCOL' | 'PROPFIND';
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'MKCOL' | 'PROPFIND';
 
 export interface HttpRequest {
   method: HttpMethod;

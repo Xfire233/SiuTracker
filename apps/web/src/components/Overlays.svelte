@@ -11,12 +11,16 @@
   import { getQuickDatePresets } from '../lib/dateFormat';
   import { EXPLICIT_PRIORITY_OPTIONS, SORT_LABELS } from '../lib/priorityMeta';
   import { generateId, store } from '../lib/store.svelte';
+  import { aiController } from '../lib/aiController.svelte';
   import Icon from './Icon.svelte';
   import NavEditorDialog from './NavEditorDialog.svelte';
   import PersistentMenuDialog from './PersistentMenuDialog.svelte';
   import QuickAdd from './QuickAdd.svelte';
   import TaskDetailDialog from './TaskDetailDialog.svelte';
 
+
+  let aiDialogModulePromise: Promise<typeof import('./AiAssistantDialog.svelte')> | null = null;
+  const loadAiDialog = () => (aiDialogModulePromise ??= import('./AiAssistantDialog.svelte'));
   let taskMenuEl = $state<M3eMenuElement | null>(null);
   let prioMenuEl = $state<M3eMenuElement | null>(null);
 
@@ -737,3 +741,9 @@
 <TaskDetailDialog />
 <PersistentMenuDialog />
 <NavEditorDialog />
+
+{#if aiController.dialogOpen}
+  {#await loadAiDialog() then mod}
+    <mod.default />
+  {/await}
+{/if}

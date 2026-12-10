@@ -42,6 +42,14 @@ export default tseslint.config(
     },
   },
   {
+    files: ['apps/cli/src/**/*.ts', 'apps/mcp/src/**/*.ts', 'scripts/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+    },
+  },
+  {
     rules: {
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
     },

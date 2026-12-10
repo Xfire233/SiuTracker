@@ -9,6 +9,7 @@ import {
   clearFocus,
   clearNavEntries,
   combineDateAndTime,
+  commitProposal,
   completeAllChildren,
   countTasksByStatus,
   createDefaultMenu,
@@ -73,6 +74,8 @@ import {
   type OutlineNode,
   type PageSectionConfig,
   type ProjectedRow,
+  type Proposal,
+  type ProposalCommitResult,
   type RowFieldKey,
   type SortField,
   type TaskFilterSpec,
@@ -228,6 +231,16 @@ class AppStore {
     nowIso: () => this.nowIso(),
     nextId: () => generateId(),
   });
+  private overlayBackHandlers: Array<() => boolean> = [];
+
+  registerNativeBackHandler(handler: () => boolean): () => void {
+    this.overlayBackHandlers.push(handler);
+    return () => {
+      const idx = this.overlayBackHandlers.indexOf(handler);
+      if (idx !== -1) this.overlayBackHandlers.splice(idx, 1);
+    };
+  }
+
 
   readonly android = new AndroidController({
     getState: () => this.state,
@@ -496,6 +509,9 @@ class AppStore {
       this.confirmDialog = null;
       return true;
     }
+    for (let i = this.overlayBackHandlers.length - 1; i >= 0; i--) {
+      if (this.overlayBackHandlers[i]!()) return true;
+    }
     if (this.pendingOutlinePaste) {
       this.pendingOutlinePaste = null;
       return true;
@@ -647,6 +663,38 @@ class AppStore {
     this.persistState(next);
     this.syncReminders();
     this.android.onTasksMutated();
+  }
+
+  applyAiProposal(proposal: Proposal): ProposalCommitResult {
+    const res = commitProposal(this.state, proposal);
+    if (!res.ok) return res;
+    if (
+      this.zoomTaskId &&
+      (!res.state.tasks[this.zoomTaskId] || res.state.tasks[this.zoomTaskId]!.deletedAt !== null)
+    ) {
+      this.zoomTaskId = null;
+    }
+    if (
+      this.detailTaskId &&
+      (!res.state.tasks[this.detailTaskId] || res.state.tasks[this.detailTaskId]!.deletedAt !== null)
+    ) {
+      this.detailTaskId = null;
+    }
+    const triagedIds = new Set(
+      proposal.operations.filter((op) => op.op === 'triage_inbox').map((op) => op.taskId),
+    );
+    if (triagedIds.size > 0 && this.inboxSkippedIds.length > 0) {
+      this.inboxSkippedIds = this.inboxSkippedIds.filter((id) => !triagedIds.has(id));
+    }
+    for (const op of proposal.operations) {
+      if (op.op === 'create_task' && op.parentId) {
+        this.toggleExpand(op.parentId, true);
+      } else if (op.op === 'triage_inbox' && op.targetParentId) {
+        this.toggleExpand(op.targetParentId, true);
+      }
+    }
+    this.commit(res.state, res.undoLabel, true);
+    return res;
   }
 
   undoLast(): void {

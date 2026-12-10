@@ -2,6 +2,7 @@
   import { resolveNavEntryTarget } from '@siutracker/core';
   import { asIconName } from '../lib/icons';
   import { store } from '../lib/store.svelte';
+  import { aiController } from '../lib/aiController.svelte';
   import Icon from './Icon.svelte';
 
   let newPageTitle = $state('');
@@ -87,6 +88,19 @@
 
     <!-- Undeletable recovery/customization entries -->
     <div class="target-list">
+      {#if aiController.enabled}
+        <m3e-button
+          class="menu-sheet-btn"
+          variant="text"
+          onclick={() => {
+            store.persistentMenuOpen = false;
+            aiController.openDialog('qa-focus');
+          }}
+        >
+          <Icon slot="icon" name="autoAwesome" size={18} />
+          AI 助手
+        </m3e-button>
+      {/if}
       <m3e-button
         class="menu-sheet-btn"
         variant="text"

@@ -11,15 +11,16 @@ Resolve conflicts in strict descending order:
 5. Continuity snapshots: `docs/STATUS.md`, `.local/ACTIVE_HANDOFF.md`, external memory.
 
 ## Stack & Commands
-- Monorepo: **pnpm 10.26.1** workspace (`packages/core` zero-dep TS, `apps/web` Svelte 5 + Vite 8 + `@m3e/web@2.14.1` + Dexie + `vite-plugin-pwa` + Capacitor `9.1.1` Android in `apps/web/android`).
+- Monorepo: **pnpm 10.26.1** workspace (`packages/core` zero-dep TS, `apps/web` Svelte 5 + Vite 8 + `@m3e/web@2.14.1` + Dexie + `vite-plugin-pwa` + Capacitor `9.1.1` Android in `apps/web/android`, `apps/cli` Node CLI / local HTTP API, `apps/mcp` stdio MCP Server).
 
 | Need | Command |
 |------|---------|
 | Dev server (`apps/web`) | `pnpm dev` |
 | Core unit tests | `pnpm test` (single run: `pnpm --filter @siutracker/core exec vitest run <file>`) |
-| Typecheck (`core` / `web`) | `pnpm --filter @siutracker/core typecheck` / `pnpm --filter @siutracker/web typecheck` |
+| CLI / HTTP / MCP integration tests | `pnpm run test:external` (run after `pnpm run build:node`) |
+| Typecheck (`core` / `web` / `cli`+`mcp`) | `pnpm typecheck` (`pnpm run typecheck:node` for CLI & MCP only) |
 | Lint | `pnpm lint` (scoped: `pnpm exec eslint <path>`) |
-| Production PWA build | `pnpm build` |
+| Production build (core + PWA + CLI/MCP) | `pnpm build` (`pnpm run build:node` for `apps/{cli,mcp}/dist/*.mjs`) |
 | Preview built bundle | `pnpm preview` |
 | Sync web build into Android | `pnpm android:sync` |
 | Build Android debug APK | `cd apps/web/android && ./gradlew :app:assembleDebug` (requires JDK 21+ & `ANDROID_HOME` or gitignored `local.properties`) |

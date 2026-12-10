@@ -23,3 +23,6 @@ export * from './syncCrypto';
 export * from './webdavSync';
 export * from './interop';
 export * from './calendarPush';
+export * from './aiTools';
+export * from './aiContext';
+export * from './aiClient';

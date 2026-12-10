@@ -12,6 +12,7 @@
   import { formatDurationLabel, getQuickDatePresets } from '../lib/dateFormat';
   import { EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
   import { generateId, store } from '../lib/store.svelte';
+  import { aiController } from '../lib/aiController.svelte';
   import Icon from './Icon.svelte';
   import MarkdownView from './MarkdownView.svelte';
 
@@ -485,6 +486,20 @@
     </div>
   {/if}
   <div slot="actions">
+    {#if aiController.enabled && task}
+      <m3e-button
+        class="ai-detail-action"
+        variant="tonal"
+        onclick={() => {
+          const id = task.id;
+          store.detailTaskId = null;
+          aiController.openDialog('capture-breakdown', { targetTaskId: id });
+        }}
+      >
+        <Icon slot="icon" name="autoAwesome" size={18} />
+        AI 拆解子项
+      </m3e-button>
+    {/if}
     <m3e-button variant="text" onclick={() => (store.detailTaskId = null)}>取消</m3e-button>
     <m3e-button variant="filled" disabled={!titleDraft.trim()} onclick={save}>保存</m3e-button>
   </div>

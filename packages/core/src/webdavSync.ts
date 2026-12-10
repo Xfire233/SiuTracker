@@ -520,6 +520,67 @@ export async function joinRemoteVault(input: {
   };
 }
 
+export interface ReadRemoteVaultSuccess {
+  ok: true;
+  state: AppState;
+  meta: SyncMetadata;
+  peerCount: number;
+  peerCache: Record<string, PeerCacheEntry>;
+  conflicts: ConflictRecord[];
+}
+
+/**
+ * Fetches and merges all remote peer snapshots strictly read-only (zero MKCOL/PUT/DELETE requests).
+ * Used by external CLI / MCP Server queries against a configured WebDAV vault.
+ */
+export async function readRemoteVaultSnapshot(input: {
+  endpoint: WebDavEndpoint;
+  manifest: VaultManifest;
+  key: SymmetricKeyHandle | null;
+  readerDeviceId?: string;
+  deps: WebDavSyncDeps;
+}): Promise<ReadRemoteVaultSuccess | SyncError> {
+  const { endpoint, manifest, key, deps } = input;
+  const base = normalizeBaseUrl(endpoint.baseUrl);
+  const readerId = sanitizeDeviceId(input.readerDeviceId ?? 'readonly-reader');
+
+  const listing = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps, '1');
+  if (!listing.ok) {
+    if (listing.code === 'NOT_FOUND') {
+      return {
+        ok: true,
+        state: createEmptyState(),
+        meta: createEmptySyncMeta(),
+        peerCount: 0,
+        peerCache: {},
+        conflicts: [],
+      };
+    }
+    return listing;
+  }
+  const deviceFiles = filterDeviceFiles(listing.entries);
+  const fetched = await fetchAndOpenPeers(endpoint, manifest, key, deviceFiles, {}, deps);
+  if (!fetched.ok) return fetched;
+
+  const merged = mergeDevicePayloads({
+    localState: createEmptyState(),
+    localMeta: createEmptySyncMeta(),
+    localDeviceId: readerId,
+    peers: fetched.payloads,
+    nowIso: deps.nowIso(),
+    nowMs: deps.nowMs(),
+    nextId: deps.nextId,
+  });
+  return {
+    ok: true,
+    state: merged.state,
+    meta: merged.meta,
+    peerCount: fetched.payloads.length,
+    peerCache: fetched.updatedCache,
+    conflicts: merged.conflicts,
+  };
+}
+
 export interface SyncOnceSuccess {
   ok: true;
   state: AppState;

@@ -95,7 +95,8 @@ class SiuTrackerNativePlugin : Plugin() {
     @PluginMethod
     fun loadSecrets(call: PluginCall) {
         val mode = call.getString("mode", "local") ?: "local"
-        val loaded = KeystoreCredentialStore.load(context, mode)
+        val slot = call.getString("slot", "sync") ?: "sync"
+        val loaded = KeystoreCredentialStore.load(context, mode, slot)
         val out = JSObject()
         if (loaded == null) {
             out.put("found", false)
@@ -111,10 +112,11 @@ class SiuTrackerNativePlugin : Plugin() {
     @PluginMethod
     fun saveSecrets(call: PluginCall) {
         val mode = call.getString("mode", "local") ?: "local"
+        val slot = call.getString("slot", "sync") ?: "sync"
         val password = call.getString("password") ?: ""
         val rawKey = if (call.data.isNull("rawKeyB64")) null else call.getString("rawKeyB64")
         try {
-            KeystoreCredentialStore.save(context, mode, StoredSecretsPayload(password, rawKey))
+            KeystoreCredentialStore.save(context, mode, StoredSecretsPayload(password, rawKey), slot)
             call.resolve()
         } catch (err: Exception) {
             call.reject(err.message ?: "Failed to save encrypted credentials")
@@ -123,11 +125,10 @@ class SiuTrackerNativePlugin : Plugin() {
 
     @PluginMethod
     fun clearSecrets(call: PluginCall) {
-        KeystoreCredentialStore.clear(context)
+        val slot = call.getString("slot", "sync") ?: "sync"
+        KeystoreCredentialStore.clear(context, slot)
         call.resolve()
     }
-
-    // --- Network unmetered / Wi-Fi detection ---
 
     @PluginMethod
     fun isWifiConnected(call: PluginCall) {

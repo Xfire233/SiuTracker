@@ -30,17 +30,24 @@ internal object KeystoreCredentialStore {
     private const val FIELD_CT = "ct"
     private const val GCM_TAG_BITS = 128
 
-    @Volatile
-    private var sessionSecrets: StoredSecretsPayload? = null
+    private val sessionSecrets = HashMap<String, StoredSecretsPayload>()
+
+    private fun normalizeSlot(raw: String?): String =
+        if (raw == "ai") "ai" else "sync"
+
+    private fun ivKey(slot: String): String = if (slot == "sync") FIELD_IV else "${slot}_$FIELD_IV"
+
+    private fun ctKey(slot: String): String = if (slot == "sync") FIELD_CT else "${slot}_$FIELD_CT"
 
     @Synchronized
-    fun load(context: Context, mode: String): StoredSecretsPayload? {
+    fun load(context: Context, mode: String, slot: String = "sync"): StoredSecretsPayload? {
+        val keySlot = normalizeSlot(slot)
         if (mode == "session") {
-            return sessionSecrets
+            return sessionSecrets[keySlot]
         }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val ivB64 = prefs.getString(FIELD_IV, null) ?: return null
-        val ctB64 = prefs.getString(FIELD_CT, null) ?: return null
+        val ivB64 = prefs.getString(ivKey(keySlot), null) ?: return null
+        val ctB64 = prefs.getString(ctKey(keySlot), null) ?: return null
         return try {
             val key = getOrCreateKey()
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
@@ -58,14 +65,15 @@ internal object KeystoreCredentialStore {
     }
 
     @Synchronized
-    fun save(context: Context, mode: String, secrets: StoredSecretsPayload) {
+    fun save(context: Context, mode: String, secrets: StoredSecretsPayload, slot: String = "sync") {
+        val keySlot = normalizeSlot(slot)
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (mode == "session") {
-            sessionSecrets = secrets
-            prefs.edit().clear().apply()
+            sessionSecrets[keySlot] = secrets
+            prefs.edit().remove(ivKey(keySlot)).remove(ctKey(keySlot)).apply()
             return
         }
-        sessionSecrets = null
+        sessionSecrets.remove(keySlot)
         val json = JSONObject().apply {
             put("password", secrets.password)
             if (secrets.rawKeyB64 != null) put("rawKeyB64", secrets.rawKeyB64)
@@ -77,18 +85,20 @@ internal object KeystoreCredentialStore {
         val ct = cipher.doFinal(json.toString().toByteArray(StandardCharsets.UTF_8))
         val iv = cipher.iv
         prefs.edit()
-            .putString(FIELD_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-            .putString(FIELD_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
+            .putString(ivKey(keySlot), Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString(ctKey(keySlot), Base64.encodeToString(ct, Base64.NO_WRAP))
             .apply()
     }
 
     @Synchronized
-    fun clear(context: Context) {
-        sessionSecrets = null
+    fun clear(context: Context, slot: String = "sync") {
+        val keySlot = normalizeSlot(slot)
+        sessionSecrets.remove(keySlot)
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .clear()
+            .remove(ivKey(keySlot))
+            .remove(ctKey(keySlot))
             .apply()
     }
 

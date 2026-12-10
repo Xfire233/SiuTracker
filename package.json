@@ -11,11 +11,14 @@
   },
   "scripts": {
     "dev": "pnpm --filter @siutracker/web dev",
-    "build": "pnpm --filter @siutracker/core build && pnpm --filter @siutracker/web build",
+    "build": "pnpm --filter @siutracker/core build && pnpm --filter @siutracker/web build && pnpm run build:node",
+    "build:node": "node scripts/build-node-apps.mjs",
     "preview": "pnpm --filter @siutracker/web preview",
     "test": "pnpm --filter @siutracker/core test",
-    "typecheck": "pnpm --filter @siutracker/core typecheck && pnpm --filter @siutracker/web typecheck",
-    "lint": "eslint packages apps",
+    "test:external": "vitest run apps/cli/src/__tests__/external.test.ts",
+    "typecheck": "pnpm --filter @siutracker/core typecheck && pnpm --filter @siutracker/web typecheck && pnpm run typecheck:node",
+    "typecheck:node": "tsc -p apps/cli/tsconfig.json && tsc -p apps/mcp/tsconfig.json",
+    "lint": "eslint packages apps scripts",
     "android:sync": "pnpm --filter @siutracker/core build && pnpm --filter @siutracker/web build && pnpm --filter @siutracker/web exec cap sync android"
   },
   "devDependencies": {

@@ -18,6 +18,7 @@
   import TrashView from './components/TrashView.svelte';
   import TreeList from './components/TreeList.svelte';
   import { asIconName } from './lib/icons';
+  import { aiController } from './lib/aiController.svelte';
   import { SORT_LABELS } from './lib/priorityMeta';
   import { generateId, store } from './lib/store.svelte';
 
@@ -85,6 +86,7 @@
 
   function hasOpenDialog(): boolean {
     return (
+      aiController.dialogOpen ||
       store.persistentMenuOpen ||
       store.navEditorOpen ||
       store.globalQuickAddOpen ||
@@ -350,6 +352,12 @@
               <Icon slot="icon" name="playArrow" size={18} />
               开始整理 ({store.counts.inboxRoots})
             </m3e-button>
+            {#if aiController.enabled}
+              <m3e-button variant="tonal" size="small" onclick={() => aiController.openDialog('inbox-triage')}>
+                <Icon slot="icon" name="autoAwesome" size={18} />
+                AI 整理
+              </m3e-button>
+            {/if}
           {/if}
 
           {#if supportsTreeToolbar}

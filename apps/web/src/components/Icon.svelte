@@ -1,16 +1,24 @@
 <script lang="ts">
+  import autoAwesome from '@ktibow/iconset-material-symbols/auto-awesome-rounded';
   import { getIconPaths, type IconName } from '../lib/icons';
 
+  const EXTRA_GLYPHS = {
+    autoAwesome: [...autoAwesome.body.matchAll(/\bd="([^"]+)"/g)].map((m) => m[1]!),
+  } as const;
+
+  type ExtraIconName = keyof typeof EXTRA_GLYPHS;
+
   interface Props {
-    name: IconName;
+    name: IconName | ExtraIconName;
     size?: number;
     class?: string;
     slot?: string;
   }
 
   let { name, size = 20, class: className = '', slot }: Props = $props();
-  let paths = $derived(getIconPaths(name));
-
+  let paths = $derived(
+    name in EXTRA_GLYPHS ? EXTRA_GLYPHS[name as ExtraIconName] : getIconPaths(name as IconName),
+  );
   function bindSlot(node: SVGSVGElement, value: string | undefined) {
     if (value) node.setAttribute('slot', value);
     return {

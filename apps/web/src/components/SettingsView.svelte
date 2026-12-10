@@ -12,6 +12,7 @@
   import { DENSITY_LABELS, ROW_FIELD_LABELS } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
   import AndroidNativeSettingsSection from './AndroidNativeSettingsSection.svelte';
+  import AiSettingsSection from './AiSettingsSection.svelte';
   import Icon from './Icon.svelte';
   import SyncSettingsSection from './SyncSettingsSection.svelte';
 
@@ -483,6 +484,8 @@
 <AndroidNativeSettingsSection />
 
 <SyncSettingsSection onExportJsonBackup={downloadBackup} />
+
+<AiSettingsSection />
 
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
