@@ -1,8 +1,12 @@
 import Dexie, { type EntityTable } from 'dexie';
 import {
+  createEmptySyncMeta,
   normalizeViewConfig,
   type AppState,
+  type ConflictRecord,
+  type PeerCacheEntry,
   type StoragePort,
+  type SyncMetadata,
   type Tag,
   type Task,
   type ThemePreference,
@@ -132,5 +136,38 @@ export async function saveLocalUiPrefs(prefs: LocalUiPrefs): Promise<void> {
       localThemeOverride: prefs.localThemeOverride,
       notificationsEnabled: prefs.notificationsEnabled,
     },
+  });
+}
+
+export interface SyncLocalStore {
+  meta: SyncMetadata | null;
+  peerCache: Record<string, PeerCacheEntry>;
+  conflicts: ConflictRecord[];
+}
+
+export async function loadSyncLocalStore(): Promise<SyncLocalStore> {
+  const [metaRow, peerRow, conflictRow] = await Promise.all([
+    db.meta.get('syncMeta'),
+    db.meta.get('syncPeerCache'),
+    db.meta.get('syncConflicts'),
+  ]);
+  return {
+    meta:
+      metaRow && typeof metaRow.value === 'object' && metaRow.value !== null
+        ? (metaRow.value as SyncMetadata)
+        : createEmptySyncMeta(),
+    peerCache:
+      peerRow && typeof peerRow.value === 'object' && peerRow.value !== null
+        ? (peerRow.value as Record<string, PeerCacheEntry>)
+        : {},
+    conflicts: Array.isArray(conflictRow?.value) ? (conflictRow.value as ConflictRecord[]) : [],
+  };
+}
+
+export async function saveSyncLocalStore(data: SyncLocalStore): Promise<void> {
+  await db.transaction('rw', db.meta, async () => {
+    await db.meta.put({ key: 'syncMeta', value: clonePlain(data.meta ?? createEmptySyncMeta()) });
+    await db.meta.put({ key: 'syncPeerCache', value: clonePlain(data.peerCache) });
+    await db.meta.put({ key: 'syncConflicts', value: clonePlain(data.conflicts) });
   });
 }

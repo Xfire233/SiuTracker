@@ -1,20 +1,29 @@
 <script lang="ts">
   import {
+    previewIcsImport,
     previewSnapshot,
     type BackupPreviewResult,
     type BuiltinViewId,
+    type IcsExportMode,
+    type IcsImportPreview,
     type ListDensity,
     type ThemePreference,
   } from '@siutracker/core';
   import { DENSITY_LABELS, ROW_FIELD_LABELS } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import SyncSettingsSection from './SyncSettingsSection.svelte';
 
   let fileInput = $state<HTMLInputElement | null>(null);
   let pendingRawJson = $state<string | null>(null);
   let pendingFileName = $state('');
   let preview = $state<BackupPreviewResult | null>(null);
 
+  let icsInput = $state<HTMLInputElement | null>(null);
+  let pendingRawIcs = $state<string | null>(null);
+  let pendingIcsName = $state('');
+  let icsPreview = $state<IcsImportPreview | null>(null);
+  let icsDestination = $state<'active' | 'inbox'>('active');
   let quickDatesInput = $derived(store.createDefaults.quickDateDays.join(', '));
   let quickDurationsInput = $derived(store.createDefaults.quickDurationsMin.join(', '));
 
@@ -127,6 +136,57 @@
         defaultHomeTarget: { id: 'home-builtin', kind: 'builtin-view', view },
       });
     }
+  }
+
+  function triggerDownload(content: string, mime: string, filename: string): void {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function downloadIcs(mode: IcsExportMode): void {
+    triggerDownload(
+      store.buildExportIcs(mode),
+      'text/calendar;charset=utf-8',
+      `siutracker-${mode}-${store.todayYmd}.ics`,
+    );
+  }
+
+  function downloadCsv(): void {
+    triggerDownload(store.buildExportCsv(), 'text/csv;charset=utf-8', `siutracker-${store.todayYmd}.csv`);
+  }
+
+  function downloadMarkdown(): void {
+    triggerDownload(store.buildExportMarkdown(), 'text/markdown;charset=utf-8', `siutracker-${store.todayYmd}.md`);
+  }
+
+  async function handleIcsChange(e: Event): Promise<void> {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    const text = await file.text();
+    pendingIcsName = file.name;
+    pendingRawIcs = text;
+    icsPreview = previewIcsImport(text, store.state);
+  }
+
+  function applyIcs(): void {
+    if (!pendingRawIcs) return;
+    store.importIcs(pendingRawIcs, icsDestination);
+    pendingRawIcs = null;
+    pendingIcsName = '';
+    icsPreview = null;
+  }
+
+  function cancelIcs(): void {
+    pendingRawIcs = null;
+    pendingIcsName = '';
+    icsPreview = null;
   }
 </script>
 
@@ -413,6 +473,8 @@
   </div>
 </m3e-card>
 
+<SyncSettingsSection onExportJsonBackup={downloadBackup} />
+
 <m3e-card variant="outlined" class="settings-card">
   <div class="settings-card-body">
     <h2 class="settings-heading">本地备份与恢复</h2>
@@ -452,7 +514,7 @@
               导出时间：{new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false })}
             </span>
           {/if}
-          <span class="trash-meta">恢复将覆盖当前本机数据与布局配置。</span>
+          <span class="trash-meta">恢复将覆盖当前本机数据与布局配置，并自动断开现有 WebDAV 同步绑定以避免旧备份误冲远端。</span>
           <div class="triage-actions">
             <m3e-button variant="filled" size="small" onclick={applyRestore}>
               确认覆盖恢复
@@ -467,6 +529,93 @@
           {pendingFileName}：{preview.message}
         </div>
       {/if}
+    {/if}
+  </div>
+</m3e-card>
+
+<m3e-card variant="outlined" class="settings-card">
+  <div class="settings-card-body">
+    <h2 class="settings-heading">日历与归档导入导出（.ics / .csv / .md）</h2>
+    <span class="setting-desc">
+      <code>.ics</code>（RFC 5545）用于通用日历/待办互通（按 <code>UID</code> 与 <code>RECURRENCE-ID</code> 去重，解析 <code>RELATED-TO</code> 重建父子）；<code>.csv</code> 与 <code>.md</code> 供只读查看与归档。
+    </span>
+
+    <div class="triage-actions">
+      <m3e-button variant="outlined" size="small" onclick={() => icsInput?.click()}>
+        <Icon slot="icon" name="upload" size={18} />
+        导入 .ics…
+      </m3e-button>
+      <m3e-button variant="tonal" size="small" onclick={() => downloadIcs('vtodo')}>
+        <Icon slot="icon" name="download" size={18} />
+        导出 .ics（VTODO）
+      </m3e-button>
+      <m3e-button variant="tonal" size="small" onclick={() => downloadIcs('vevent')}>
+        <Icon slot="icon" name="download" size={18} />
+        导出 .ics（VEVENT）
+      </m3e-button>
+      <m3e-button variant="outlined" size="small" onclick={downloadCsv}>
+        导出 .csv
+      </m3e-button>
+      <m3e-button variant="outlined" size="small" onclick={downloadMarkdown}>
+        导出 .md
+      </m3e-button>
+      <input
+        bind:this={icsInput}
+        type="file"
+        accept="text/calendar,.ics"
+        class="hidden-file"
+        aria-label="选择 ICS 文件"
+        onchange={handleIcsChange}
+      />
+    </div>
+
+    {#if icsPreview}
+      <div class="backup-preview">
+        <strong>ICS 预览：{pendingIcsName}</strong>
+        <span>
+          共解析 {icsPreview.totalFound} 条 · 新增 {icsPreview.toCreate} · 更新去重 {icsPreview.toUpdate} · 重建父子 {icsPreview.linkedChildren}
+        </span>
+        {#if icsPreview.warnings.length > 0}
+          <div class="backup-error" role="status">
+            <strong>提示（{icsPreview.warnings.length} 条异常/无日期记录，未编造日期）：</strong>
+            <ul class="ics-warn-list">
+              {#each icsPreview.warnings.slice(0, 8) as w (`${w.index}-${w.summary}`)}
+                <li>{w.summary}：{w.reason}</li>
+              {/each}
+              {#if icsPreview.warnings.length > 8}
+                <li>其余 {icsPreview.warnings.length - 8} 条已略去</li>
+              {/if}
+            </ul>
+          </div>
+        {/if}
+        <div class="setting-row">
+          <span class="setting-label">新条目导入位置</span>
+          <m3e-segmented-button aria-label="ICS 导入位置">
+            <m3e-button-segment
+              value="active"
+              checked={icsDestination === 'active'}
+              onclick={() => (icsDestination = 'active')}
+            >
+              待办主树
+            </m3e-button-segment>
+            <m3e-button-segment
+              value="inbox"
+              checked={icsDestination === 'inbox'}
+              onclick={() => (icsDestination = 'inbox')}
+            >
+              收集箱
+            </m3e-button-segment>
+          </m3e-segmented-button>
+        </div>
+        <div class="triage-actions">
+          <m3e-button variant="filled" size="small" disabled={icsPreview.totalFound === 0} onclick={applyIcs}>
+            确认导入
+          </m3e-button>
+          <m3e-button variant="text" size="small" onclick={cancelIcs}>
+            取消
+          </m3e-button>
+        </div>
+      </div>
     {/if}
   </div>
 </m3e-card>

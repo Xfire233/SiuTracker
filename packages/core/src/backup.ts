@@ -65,7 +65,7 @@ function sanitizeRecurrence(raw: unknown): RecurrenceRule | null {
   };
 }
 
-function sanitizeTask(raw: unknown): Task | null {
+export function sanitizeTask(raw: unknown): Task | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id) return null;
   if (typeof raw.title !== 'string') return null;
@@ -115,10 +115,19 @@ function sanitizeTask(raw: unknown): Task | null {
   if (raw.clearDue === true) {
     task.clearDue = true;
   }
+  if (raw.syncToDeviceCalendar === true) {
+    task.syncToDeviceCalendar = true;
+  }
+  if (typeof raw.externalIcsUid === 'string') {
+    task.externalIcsUid = raw.externalIcsUid;
+  }
+  if (typeof raw.externalIcsRecurrenceId === 'string') {
+    task.externalIcsRecurrenceId = raw.externalIcsRecurrenceId;
+  }
   return task;
 }
 
-function sanitizeTag(raw: unknown): Tag | null {
+export function sanitizeTag(raw: unknown): Tag | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id) return null;
   if (typeof raw.name !== 'string' || !raw.name.trim()) return null;

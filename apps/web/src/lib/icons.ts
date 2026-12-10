@@ -11,6 +11,7 @@ import close from '@ktibow/iconset-material-symbols/close-rounded';
 import dashboard from '@ktibow/iconset-material-symbols/dashboard-rounded';
 import deleteForever from '@ktibow/iconset-material-symbols/delete-forever-rounded';
 import deleteIcon from '@ktibow/iconset-material-symbols/delete-rounded';
+import devices from '@ktibow/iconset-material-symbols/devices-rounded';
 import doneAll from '@ktibow/iconset-material-symbols/done-all-rounded';
 import download from '@ktibow/iconset-material-symbols/download-rounded';
 import driveFileMove from '@ktibow/iconset-material-symbols/drive-file-move-rounded';
@@ -53,6 +54,8 @@ import stat1 from '@ktibow/iconset-material-symbols/stat-1-rounded';
 import stat2 from '@ktibow/iconset-material-symbols/stat-2-rounded';
 import stat3 from '@ktibow/iconset-material-symbols/stat-3-rounded';
 import stopCircle from '@ktibow/iconset-material-symbols/stop-circle-rounded';
+import sync from '@ktibow/iconset-material-symbols/sync-rounded';
+import syncProblem from '@ktibow/iconset-material-symbols/sync-problem-rounded';
 import subdirectory from '@ktibow/iconset-material-symbols/subdirectory-arrow-right-rounded';
 import today from '@ktibow/iconset-material-symbols/today-rounded';
 import tune from '@ktibow/iconset-material-symbols/tune-rounded';
@@ -60,6 +63,7 @@ import upload from '@ktibow/iconset-material-symbols/upload-rounded';
 import viewKanban from '@ktibow/iconset-material-symbols/view-kanban-rounded';
 import visibility from '@ktibow/iconset-material-symbols/visibility-rounded';
 import visibilityOff from '@ktibow/iconset-material-symbols/visibility-off-rounded';
+import warning from '@ktibow/iconset-material-symbols/warning-rounded';
 import wbSunny from '@ktibow/iconset-material-symbols/wb-sunny-rounded';
 import wbSunnyOutline from '@ktibow/iconset-material-symbols/wb-sunny-outline-rounded';
 
@@ -86,6 +90,7 @@ export const ICONS = {
   doneAll,
   download,
   driveFileMove,
+  devices,
   edit,
   error: errorIcon,
   event,
@@ -126,12 +131,15 @@ export const ICONS = {
   stat3,
   stopCircle,
   subdirectory,
+  sync,
+  syncProblem,
   today,
   tune,
   upload,
   viewKanban,
   visibility,
   visibilityOff,
+  warning,
   wbSunny,
   wbSunnyOutline,
 } as const satisfies Record<string, IconGlyph>;

@@ -46,6 +46,9 @@ export interface Task {
   reminderTime?: string | null;
   tagIds: string[];
   childSortOverride: SortField | null;
+  syncToDeviceCalendar?: boolean;
+  externalIcsUid?: string | null;
+  externalIcsRecurrenceId?: string | null;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -480,3 +483,231 @@ export type BackupParseResult =
       reason: 'INVALID_JSON' | 'INVALID_SHAPE' | 'UNSUPPORTED_VERSION';
       message: string;
     };
+
+// M3a WebDAV sync (ADR-0008: per-device-v1) & interop types
+
+export type HlcString = string;
+export type VectorClock = Record<string, HlcString>;
+
+export type TaskFieldGroup =
+  | 'title'
+  | 'note'
+  | 'status'
+  | 'parent'
+  | 'priority'
+  | 'pin'
+  | 'focus'
+  | 'schedule'
+  | 'due'
+  | 'recurrence'
+  | 'reminder'
+  | 'tags'
+  | 'childSort'
+  | 'deleted'
+  | 'calendar';
+
+export type TagFieldGroup = 'name' | 'color' | 'order' | 'deleted';
+
+export type ViewConfigSlot =
+  | 'rowDisplay'
+  | 'theme'
+  | 'defaultSort'
+  | 'defaultHomeTarget'
+  | 'showCompleted'
+  | 'createDefaults'
+  | 'navDesktop'
+  | 'navMobile'
+  | 'menu'
+  | 'recentTargets';
+
+export interface SyncTombstones {
+  tasks: Record<string, HlcString>;
+  tags: Record<string, HlcString>;
+  customPages: Record<string, HlcString>;
+}
+
+export interface SyncMetadata {
+  hlc: HlcString;
+  vectorClock: VectorClock;
+  taskClocks: Record<string, Partial<Record<TaskFieldGroup, HlcString>>>;
+  tagClocks: Record<string, Partial<Record<TagFieldGroup, HlcString>>>;
+  viewClocks: Partial<Record<ViewConfigSlot, HlcString>>;
+  customPageClocks: Record<string, HlcString>;
+  tombstones: SyncTombstones;
+}
+
+export type ConflictReason = 'concurrent-edit' | 'cycle-broken' | 'duplicate-tag-name';
+
+export interface ConflictRecord {
+  id: string;
+  createdAt: string;
+  entityKind: 'task' | 'tag' | 'view-config' | 'custom-page';
+  entityId: string;
+  entityTitle: string;
+  fieldGroup: string;
+  reason: ConflictReason;
+  winnerClock: HlcString;
+  loserClock: HlcString;
+  loserDeviceId: string;
+  winnerValue: unknown;
+  loserValue: unknown;
+}
+
+export const VAULT_FORMAT_VERSION = 1;
+export const VAULT_PROTOCOL = 'per-device-v1';
+export const DEVICE_ENVELOPE_VERSION = 1;
+export const PBKDF2_ITERATIONS = 600_000;
+
+export interface VaultEncryptionNone {
+  mode: 'none';
+}
+
+export interface VaultEncryptionAesGcm {
+  mode: 'aes-gcm-v1';
+  kdf: 'pbkdf2-sha256';
+  iterations: number;
+  saltB64: string;
+  keyCheck: {
+    ivB64: string;
+    ciphertextB64: string;
+  };
+}
+
+export type VaultEncryptionSpec = VaultEncryptionNone | VaultEncryptionAesGcm;
+
+export interface VaultManifest {
+  formatVersion: number;
+  vaultId: string;
+  protocol: string;
+  createdAt: string;
+  encryption: VaultEncryptionSpec;
+}
+
+export interface DevicePayload {
+  schemaVersion: number;
+  deviceId: string;
+  deviceLabel: string;
+  hlc: HlcString;
+  vectorClock: VectorClock;
+  syncedAt: string;
+  tasks: Task[];
+  tags: Tag[];
+  viewConfig: ViewConfig;
+  taskClocks: Record<string, Partial<Record<TaskFieldGroup, HlcString>>>;
+  tagClocks: Record<string, Partial<Record<TagFieldGroup, HlcString>>>;
+  viewClocks: Partial<Record<ViewConfigSlot, HlcString>>;
+  customPageClocks: Record<string, HlcString>;
+  tombstones: SyncTombstones;
+}
+
+export interface PlainDeviceEnvelope {
+  envelopeVersion: 1;
+  vaultId: string;
+  deviceId: string;
+  exportedAt: string;
+  sha256: string;
+  payload: DevicePayload;
+}
+
+export interface EncryptedDeviceEnvelope {
+  envelopeVersion: 1;
+  vaultId: string;
+  deviceId: string;
+  exportedAt: string;
+  cipher: 'aes-256-gcm';
+  ivB64: string;
+  ciphertextB64: string;
+}
+
+export type DeviceEnvelope = PlainDeviceEnvelope | EncryptedDeviceEnvelope;
+
+export interface RemoteFileMeta {
+  href: string;
+  name: string;
+  isCollection: boolean;
+  etag: string | null;
+  lastModified: string | null;
+  contentLength: number | null;
+}
+
+export interface PeerCacheEntry {
+  deviceId: string;
+  fileName: string;
+  etag: string | null;
+  lastModified: string | null;
+  contentLength: number | null;
+  deviceLabel: string;
+  lastSyncedAt: string;
+}
+
+export interface WebDavEndpoint {
+  baseUrl: string;
+  username: string;
+  password: string;
+}
+
+export interface SyncBinding {
+  baseUrl: string;
+  username: string;
+  deviceId: string;
+  manifest: VaultManifest;
+}
+
+export type FirstBindResolution = 'merge' | 'remote-overwrite';
+
+export type SyncErrorCode =
+  | 'NETWORK'
+  | 'AUTH_FAILED'
+  | 'RATE_LIMITED'
+  | 'HTTP_ERROR'
+  | 'NOT_FOUND'
+  | 'INVALID_MANIFEST'
+  | 'NON_EMPTY_UNINITIALIZED'
+  | 'UNSUPPORTED_VERSION'
+  | 'UNSUPPORTED_SCHEMA'
+  | 'VAULT_MISMATCH'
+  | 'ENCRYPTION_MISMATCH'
+  | 'PASSPHRASE_REQUIRED'
+  | 'WRONG_PASSPHRASE'
+  | 'INVALID_ENVELOPE'
+  | 'CHECKSUM_MISMATCH'
+  | 'DECRYPT_FAILED'
+  | 'CONCURRENT_INIT';
+
+export interface SyncError {
+  ok: false;
+  code: SyncErrorCode;
+  message: string;
+  peerDeviceId?: string;
+  status?: number;
+  retryAfterMs?: number;
+}
+
+export type BindInspectionResult =
+  | { ok: true; kind: 'empty' }
+  | { ok: true; kind: 'vault'; manifest: VaultManifest; peerFiles: RemoteFileMeta[] }
+  | SyncError;
+
+export interface IcsPreviewWarning {
+  index: number;
+  summary: string;
+  reason: string;
+}
+
+export interface IcsImportPreview {
+  totalFound: number;
+  toCreate: number;
+  toUpdate: number;
+  linkedChildren: number;
+  warnings: IcsPreviewWarning[];
+}
+
+export interface IcsImportResult {
+  state: AppState;
+  created: number;
+  updated: number;
+  linkedChildren: number;
+  warnings: IcsPreviewWarning[];
+}
+
+export type IcsExportMode = 'vtodo' | 'vevent';

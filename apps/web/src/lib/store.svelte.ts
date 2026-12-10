@@ -4,6 +4,7 @@ import {
   addMenuItem,
   addNavEntry,
   applyBoardDrop,
+  applyIcsImport,
   applyUndo,
   clearFocus,
   clearNavEntries,
@@ -20,6 +21,9 @@ import {
   createUndoEntry,
   deleteTag,
   emptyTrash,
+  exportCsv,
+  exportIcs,
+  exportMarkdown,
   exportSnapshot,
   formatLocalIso,
   formatLocalYmd,
@@ -60,6 +64,8 @@ import {
   type CustomPageConfig,
   type DueBucketId,
   type ExplicitPriority,
+  type IcsExportMode,
+  type IcsImportResult,
   type MoveTaskOptions,
   type NavEntryRef,
   type NavSurface,
@@ -83,6 +89,7 @@ import {
   WebReminderScheduler,
   type NotificationPermissionState,
 } from './reminders';
+import { SyncController } from './syncController.svelte';
 
 export type InboxMode = 'list' | 'process';
 export type DropPosition = 'before' | 'inside' | 'after';
@@ -210,6 +217,13 @@ class AppStore {
         });
       }
     }
+  });
+
+  readonly sync = new SyncController({
+    getState: () => this.state,
+    applySyncedState: (next) => this.applyExternalState(next),
+    nowIso: () => this.nowIso(),
+    nextId: () => generateId(),
   });
 
   viewConfig = $derived(this.state.viewConfig);
@@ -364,6 +378,7 @@ class AppStore {
     this.ready = true;
     this.scheduleMidnightRollover();
     this.syncReminders();
+    void this.sync.init(this.state);
   }
 
   dispose(): void {
@@ -372,6 +387,7 @@ class AppStore {
       this.midnightTimer = null;
     }
     this.reminderScheduler.clear();
+    this.sync.dispose();
   }
 
   refreshClock(): void {
@@ -447,6 +463,7 @@ class AppStore {
     this.state = next;
     this.persistState(next);
     this.syncReminders();
+    this.sync.recordLocalCommit(prev, next);
 
     if (undoLabel) {
       const entry = createUndoEntry(undoLabel, prev, next, generateId);
@@ -460,6 +477,12 @@ class AppStore {
         }
       }
     }
+  }
+
+  private applyExternalState(next: AppState): void {
+    this.state = next;
+    this.persistState(next);
+    this.syncReminders();
   }
 
   undoLast(): void {
@@ -1132,9 +1155,30 @@ class AppStore {
     return exportSnapshot(this.state, this.nowIso());
   }
 
+  buildExportIcs(mode: IcsExportMode): string {
+    return exportIcs(this.state, mode, this.nowIso());
+  }
+
+  buildExportCsv(): string {
+    return exportCsv(this.state);
+  }
+
+  buildExportMarkdown(): string {
+    return exportMarkdown(this.state);
+  }
+
+  importIcs(rawText: string, defaultStatus: 'active' | 'inbox' = 'active'): IcsImportResult {
+    const res = applyIcsImport(this.state, rawText, this.nowIso(), generateId, defaultStatus);
+    if (res.created > 0 || res.updated > 0) {
+      this.commit(res.state, `已导入 ICS（新增 ${res.created}，更新 ${res.updated}）`, true);
+    }
+    return res;
+  }
+
   restoreFromJson(rawJson: string): { ok: true } | { ok: false; message: string } {
     const parsed = parseSnapshotToState(rawJson);
     if (!parsed.ok) return { ok: false, message: parsed.message };
+    const wasBound = this.sync.binding !== null;
     this.undoStack = [];
     this.state = parsed.state;
     this.zoomTaskId = null;
@@ -1143,7 +1187,11 @@ class AppStore {
     this.editingRowKey = null;
     this.persistState(parsed.state);
     this.syncReminders();
-    M3eSnackbar.open('已从备份恢复全部数据。', { duration: 3500 });
+    void this.sync.disconnect(parsed.state);
+    M3eSnackbar.open(
+      wasBound ? '已从备份恢复全部数据，并已自动断开原有 WebDAV 同步绑定。' : '已从备份恢复全部数据。',
+      { duration: 4200 },
+    );
     return { ok: true };
   }
 

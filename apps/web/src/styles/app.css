@@ -1677,3 +1677,21 @@ m3e-snackbar {
     opacity: 1;
   }
 }
+
+/* M3a sync & interop */
+.sync-pill-error {
+  background: var(--prio-urgent-bg);
+  color: var(--prio-urgent);
+}
+
+.conflict-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ics-warn-list {
+  margin: 4px 0 0;
+  padding-inline-start: 18px;
+  font-size: 0.8rem;
+}

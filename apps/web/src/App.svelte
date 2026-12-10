@@ -210,11 +210,22 @@
   onMount(() => {
     void store.init();
     const onVis = () => {
-      if (document.visibilityState === 'visible') store.refreshClock();
+      if (document.visibilityState === 'visible') {
+        store.refreshClock();
+        store.sync.handleForegroundResume();
+      } else {
+        store.sync.handleBackgroundHide();
+      }
     };
+    const onPageHide = () => store.sync.handleBackgroundHide();
+    const onOnline = () => store.sync.handleOnline();
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('online', onOnline);
       store.dispose();
     };
   });
