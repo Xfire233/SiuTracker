@@ -1,0 +1,29 @@
+{
+  "name": "siutracker",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.26.1",
+  "engines": {
+    "node": ">=22.12.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @siutracker/web dev",
+    "build": "pnpm --filter @siutracker/core build && pnpm --filter @siutracker/web build",
+    "preview": "pnpm --filter @siutracker/web preview",
+    "test": "pnpm --filter @siutracker/core test",
+    "typecheck": "pnpm --filter @siutracker/core typecheck && pnpm --filter @siutracker/web typecheck",
+    "lint": "eslint packages apps"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "eslint-plugin-svelte": "^3.24.1",
+    "globals": "^16.0.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
+  }
+}

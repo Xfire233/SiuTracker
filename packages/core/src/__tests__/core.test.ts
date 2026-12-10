@@ -1,0 +1,467 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyUndo,
+  clearFocus,
+  compareDue,
+  completeAllChildren,
+  countTasksByStatus,
+  createEmptyState,
+  createTag,
+  createTask,
+  createTasksFromOutline,
+  createUndoEntry,
+  deleteTag,
+  emptyTrash,
+  exportSnapshot,
+  isDueOverdue,
+  moveTask,
+  parseOutlineText,
+  parseSnapshotToState,
+  previewSnapshot,
+  projectFocusRows,
+  projectTagGroups,
+  projectTrashItems,
+  projectTreeRows,
+  purgeTask,
+  reorderFocusTask,
+  resolveDue,
+  resolveEffectivePriority,
+  restoreTask,
+  softDeleteTask,
+  toggleTaskDone,
+  triageInboxTask,
+  updatePrefs,
+  updateTask,
+  type AppState,
+  type ProjectedTaskRow,
+} from '../index';
+
+const NOW = '2026-12-10T09:00:00.000Z';
+const TODAY = '2026-12-10';
+const NOW_LOCAL = '2026-12-10T09:00:00';
+
+function makeIdGen() {
+  let seq = 0;
+  return () => `id_${++seq}`;
+}
+
+function addTask(
+  state: AppState,
+  nextId: () => string,
+  input: Parameters<typeof createTask>[1],
+  now = NOW,
+) {
+  const res = createTask(state, input, now, TODAY, nextId);
+  if (!res.task) throw new Error(`Expected task created for ${input.title}`);
+  return { state: res.state, id: res.task.id };
+}
+
+function taskIds(rows: ReturnType<typeof projectTreeRows>): string[] {
+  return rows.filter((r): r is ProjectedTaskRow => r.kind === 'task').map((r) => r.task.id);
+}
+
+describe('priority inheritance & strict priority sorting', () => {
+  it('inherits nearest ancestor priority, allows explicit none override, and guards cycles', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const root = addTask(s, id, { title: 'Root', status: 'active', priority: 'high' });
+    s = root.state;
+    const mid = addTask(s, id, { title: 'Mid', parentId: root.id });
+    s = mid.state;
+    const leafNone = addTask(s, id, { title: 'LeafNone', parentId: mid.id, priority: 'none' });
+    s = leafNone.state;
+    const underNone = addTask(s, id, { title: 'UnderNone', parentId: leafNone.id });
+    s = underNone.state;
+
+    expect(resolveEffectivePriority(root.id, s.tasks)).toEqual({ value: 'high', inherited: false });
+    expect(resolveEffectivePriority(mid.id, s.tasks)).toEqual({ value: 'high', inherited: true });
+    expect(resolveEffectivePriority(leafNone.id, s.tasks)).toEqual({ value: 'none', inherited: false });
+    expect(resolveEffectivePriority(underNone.id, s.tasks)).toEqual({ value: 'none', inherited: true });
+
+    // Restore inheritance by writing 'inherit'
+    s = updateTask(s, leafNone.id, { priority: 'inherit' }, NOW, TODAY);
+    expect(resolveEffectivePriority(underNone.id, s.tasks)).toEqual({ value: 'high', inherited: true });
+
+    // Cycle guard
+    s = {
+      ...s,
+      tasks: {
+        ...s.tasks,
+        [root.id]: { ...s.tasks[root.id]!, parentId: mid.id, priority: 'inherit' },
+      },
+    };
+    expect(resolveEffectivePriority(root.id, s.tasks)).toEqual({ value: 'none', inherited: false });
+  });
+
+  it('sorts strictly by effective priority without leaking due dates', () => {
+    const id = makeIdGen();
+    let s = updatePrefs(createEmptyState(), { defaultSort: 'priority' });
+    const highToday = addTask(s, id, {
+      title: 'High due today',
+      status: 'active',
+      priority: 'high',
+      dueAt: TODAY,
+      dueHasTime: false,
+    });
+    s = highToday.state;
+    const urgentNoDate = addTask(s, id, {
+      title: 'Urgent dateless',
+      status: 'active',
+      priority: 'urgent',
+    });
+    s = urgentNoDate.state;
+
+    const rows = projectTreeRows(s, {
+      scope: 'active',
+      expandedIds: new Set(),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: true,
+      todayYmd: TODAY,
+      nowLocalIso: NOW_LOCAL,
+    });
+    expect(taskIds(rows)).toEqual([urgentNoDate.id, highToday.id]);
+  });
+});
+
+describe('due time fallback, clearDue, and pure-date semantics', () => {
+  it('defaults due to scheduledEndAt ?? scheduledAt unless clearDue is set', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const ranged = addTask(s, id, {
+      title: 'Workshop',
+      status: 'active',
+      scheduledAt: '2026-12-11T10:00',
+      scheduledEndAt: '2026-12-11T12:00',
+      scheduledHasTime: true,
+    });
+    s = ranged.state;
+    expect(resolveDue(s.tasks[ranged.id]!)).toEqual({
+      value: '2026-12-11T12:00',
+      hasTime: true,
+      fromSchedule: true,
+    });
+
+    // Clearing due silences fallback without touching scheduledAt
+    s = updateTask(s, ranged.id, { clearDue: true }, NOW, TODAY);
+    expect(resolveDue(s.tasks[ranged.id]!)).toBeNull();
+    expect(s.tasks[ranged.id]!.scheduledAt).toBe('2026-12-11T10:00');
+    expect(s.tasks[ranged.id]!.clearDue).toBe(true);
+
+    // Explicit due overrides fallback and drops clearDue without altering scheduledAt
+    s = updateTask(s, ranged.id, { dueAt: '2026-12-12', dueHasTime: false }, NOW, TODAY);
+    expect(resolveDue(s.tasks[ranged.id]!)).toEqual({
+      value: '2026-12-12',
+      hasTime: false,
+      fromSchedule: false,
+    });
+    expect(s.tasks[ranged.id]!.clearDue).toBeUndefined();
+    expect(s.tasks[ranged.id]!.scheduledAt).toBe('2026-12-11T10:00');
+  });
+
+  it('treats pure date as valid all day and sorts timed same-day before date-only', () => {
+    const fridayDate = { value: '2026-12-11', hasTime: false, fromSchedule: false };
+    const fridayNoon = { value: '2026-12-11T12:00', hasTime: true, fromSchedule: false };
+
+    expect(isDueOverdue(fridayDate, '2026-12-11', '2026-12-11T23:59:00')).toBe(false);
+    expect(isDueOverdue(fridayDate, '2026-12-12', '2026-12-12T00:00:00')).toBe(true);
+    expect(isDueOverdue(fridayNoon, '2026-12-11', '2026-12-11T11:59:00')).toBe(false);
+    expect(isDueOverdue(fridayNoon, '2026-12-11', '2026-12-11T12:01:00')).toBe(true);
+    expect(compareDue(fridayNoon, fridayDate)).toBeLessThan(0);
+    expect(compareDue(fridayDate, null)).toBeLessThan(0);
+  });
+});
+
+describe('tree completion, pin persistence, auto-sort boundary, and inbox triage', () => {
+  it('keeps parent/child completion independent, flags last done child, and supports completeAllChildren', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const p = addTask(s, id, { title: 'Parent', status: 'active' });
+    s = p.state;
+    const c1 = addTask(s, id, { title: 'Child 1', parentId: p.id });
+    s = c1.state;
+    const c2 = addTask(s, id, { title: 'Child 2', parentId: p.id });
+    s = c2.state;
+
+    const r1 = toggleTaskDone(s, c1.id, NOW);
+    expect(r1.allSiblingsDoneParentId).toBeNull();
+    const r2 = toggleTaskDone(r1.state, c2.id, NOW);
+    expect(r2.allSiblingsDoneParentId).toBe(p.id);
+    expect(r2.state.tasks[p.id]!.status).toBe('active');
+
+    // Toggling parent leaves children untouched; completeAllChildren completes descendants only
+    const r3 = toggleTaskDone(r1.state, p.id, NOW);
+    expect(r3.state.tasks[p.id]!.status).toBe('done');
+    expect(r3.state.tasks[c2.id]!.status).toBe('active');
+
+    const completedSubs = completeAllChildren(r1.state, p.id, NOW);
+    expect(completedSubs.tasks[p.id]!.status).toBe('active');
+    expect(completedSubs.tasks[c2.id]!.status).toBe('done');
+  });
+
+  it('retains pin across completion/reopen and blocks manual sibling reorder only under auto-sort for unpinned', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const a = addTask(s, id, { title: 'A', status: 'active', isPinned: true });
+    s = a.state;
+    const b = addTask(s, id, { title: 'B', status: 'active', isPinned: true });
+    s = b.state;
+    const c = addTask(s, id, { title: 'C', status: 'active' });
+    s = c.state;
+    const d = addTask(s, id, { title: 'D', status: 'active' });
+    s = d.state;
+
+    // Complete pinned A → moves to done, retains isPinned; reopen restores top pinned position
+    s = toggleTaskDone(s, a.id, NOW).state;
+    expect(s.tasks[a.id]!.isPinned).toBe(true);
+    s = toggleTaskDone(s, a.id, NOW).state;
+    expect(s.tasks[a.id]!.isPinned).toBe(true);
+    expect(
+      taskIds(
+        projectTreeRows(s, {
+          scope: 'active',
+          expandedIds: new Set(),
+          expandedDoneGroupKeys: new Set(),
+          showCompleted: true,
+          todayYmd: TODAY,
+          nowLocalIso: NOW_LOCAL,
+        }),
+      ),
+    ).toEqual([a.id, b.id, c.id, d.id]);
+
+    // Enable priority sort: regular same-level move rejected, pinned reorder allowed, reparenting allowed
+    s = updatePrefs(s, { defaultSort: 'priority' });
+    expect(moveTask(s, d.id, null, { beforeId: c.id }, NOW)).toEqual({
+      ok: false,
+      reason: 'AUTO_SORT_ACTIVE',
+    });
+
+    const pinMove = moveTask(s, b.id, null, { beforeId: a.id }, NOW);
+    expect(pinMove.ok).toBe(true);
+    if (pinMove.ok) {
+      expect(
+        taskIds(
+          projectTreeRows(pinMove.state, {
+            scope: 'active',
+            expandedIds: new Set(),
+            expandedDoneGroupKeys: new Set(),
+            showCompleted: true,
+            todayYmd: TODAY,
+            nowLocalIso: NOW_LOCAL,
+          }),
+        ).slice(0, 2),
+      ).toEqual([b.id, a.id]);
+    }
+
+    const reparent = moveTask(s, d.id, c.id, {}, NOW);
+    expect(reparent.ok).toBe(true);
+    if (reparent.ok) {
+      expect(moveTask(reparent.state, c.id, d.id, {}, NOW)).toEqual({ ok: false, reason: 'CYCLE' });
+    }
+  });
+
+  it('triages inbox subtree to active without reopening done descendants', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const target = addTask(s, id, { title: 'Target', status: 'active' });
+    s = target.state;
+    const inboxRoot = addTask(s, id, { title: 'Trip', status: 'inbox' });
+    s = inboxRoot.state;
+    const openChild = addTask(s, id, { title: 'Pack', parentId: inboxRoot.id });
+    s = openChild.state;
+    const doneChild = addTask(s, id, { title: 'Book flight', parentId: inboxRoot.id });
+    s = toggleTaskDone(doneChild.state, doneChild.id, '2026-12-09T10:00:00.000Z').state;
+
+    const moved = triageInboxTask(s, inboxRoot.id, { parentId: target.id }, NOW, TODAY);
+    expect(moved.ok).toBe(true);
+    if (!moved.ok) return;
+    expect(moved.state.tasks[inboxRoot.id]!.status).toBe('active');
+    expect(moved.state.tasks[openChild.id]!.status).toBe('active');
+    expect(moved.state.tasks[doneChild.id]!.status).toBe('done');
+    expect(moved.state.tasks[doneChild.id]!.completedAt).toBe('2026-12-09T10:00:00.000Z');
+    expect(moved.state.prefs.recentTargets).toEqual([{ kind: 'parent', id: target.id }]);
+  });
+});
+
+describe('projections: collapsed pruning, context-only done parent, focus, tags, trash', () => {
+  it('omits collapsed descendants and keeps done parents with live descendants when showCompleted is false', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const doneParent = addTask(s, id, { title: 'Done Parent', status: 'active' });
+    s = doneParent.state;
+    const liveChild = addTask(s, id, { title: 'Live Child', parentId: doneParent.id });
+    s = liveChild.state;
+    const pureDone = addTask(s, id, { title: 'Pure Done', status: 'active' });
+    s = pureDone.state;
+    s = toggleTaskDone(s, doneParent.id, NOW).state;
+    s = toggleTaskDone(s, pureDone.id, NOW).state;
+
+    // Collapsed: only context-only doneParent rendered, liveChild NOT emitted
+    const collapsed = projectTreeRows(s, {
+      scope: 'active',
+      expandedIds: new Set(),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: false,
+      todayYmd: TODAY,
+      nowLocalIso: NOW_LOCAL,
+    });
+    expect(collapsed).toHaveLength(1);
+    const parentRow = collapsed[0] as ProjectedTaskRow;
+    expect(parentRow.task.id).toBe(doneParent.id);
+    expect(parentRow.isContextOnlyDone).toBe(true);
+
+    // Expanded: liveChild emitted right under context-only doneParent
+    const expanded = projectTreeRows(s, {
+      scope: 'active',
+      expandedIds: new Set([doneParent.id]),
+      expandedDoneGroupKeys: new Set(),
+      showCompleted: false,
+      todayYmd: TODAY,
+      nowLocalIso: NOW_LOCAL,
+    });
+    expect(taskIds(expanded)).toEqual([doneParent.id, liveChild.id]);
+
+    // Done parent with live descendant is NOT counted as undone active
+    expect(countTasksByStatus(s.tasks).active).toBe(1);
+  });
+
+  it('tracks carried-over daily focus, reorders focus items, and clears carried vs all', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const oldF = addTask(s, id, {
+      title: 'Yesterday',
+      status: 'active',
+      isFocused: true,
+      focusedDate: '2026-12-09',
+    });
+    s = oldF.state;
+    const todayF = addTask(s, id, {
+      title: 'Today',
+      status: 'active',
+      isFocused: true,
+      focusedDate: TODAY,
+    });
+    s = todayF.state;
+
+    s = reorderFocusTask(s, todayF.id, oldF.id, NOW);
+    const rows = projectFocusRows(s, new Set(), new Set(), true, TODAY, NOW_LOCAL);
+    expect(taskIds(rows)).toEqual([todayF.id, oldF.id]);
+    expect((rows[1] as ProjectedTaskRow).isCarriedFocus).toBe(true);
+
+    const afterCarried = clearFocus(s, 'carried', TODAY, NOW);
+    expect(afterCarried.tasks[oldF.id]!.isFocused).toBe(false);
+    expect(afterCarried.tasks[todayF.id]!.isFocused).toBe(true);
+
+    const afterAll = clearFocus(afterCarried, 'all', TODAY, NOW);
+    expect(afterAll.tasks[todayF.id]!.isFocused).toBe(false);
+  });
+
+  it('groups multi-tag items under every tag and untagged separately, and promotes orphan on restore', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const t1 = createTag(s, '#Work', null, NOW, id);
+    s = t1.state;
+    const t2 = createTag(s, 'Home', null, NOW, id);
+    s = t2.state;
+    const dup = createTag(s, 'work', null, NOW, id);
+    expect(dup.tag?.id).toBe(t1.tag?.id);
+
+    const both = addTask(s, id, { title: 'Both', status: 'active', tagIds: [t1.tag!.id, t2.tag!.id] });
+    s = both.state;
+    const child = addTask(s, id, { title: 'Sub', parentId: both.id });
+    s = child.state;
+
+    const groups = projectTagGroups(s, new Set([`tag:${t1.tag!.id}:${both.id}`]), new Set(), true, TODAY, NOW_LOCAL);
+    expect(groups.find((g) => g.tag?.id === t1.tag!.id)?.rows).toHaveLength(2);
+    expect(groups.find((g) => g.tag?.id === t2.tag!.id)?.rows).toHaveLength(1);
+    expect(groups.find((g) => g.tag === null)?.directCount).toBe(1);
+
+    // Deleting tag strips references cleanly
+    s = deleteTag(s, t2.tag!.id, NOW);
+    expect(s.tasks[both.id]!.tagIds).toEqual([t1.tag!.id]);
+
+    // Soft delete child separately, then soft delete parent, then purge parent, then restore child → promoted to root
+    s = softDeleteTask(s, child.id, '2026-12-10T09:01:00.000Z');
+    s = softDeleteTask(s, both.id, '2026-12-10T09:02:00.000Z');
+    expect(projectTrashItems(s)).toHaveLength(2);
+    s = purgeTask(s, both.id);
+    s = restoreTask(s, child.id, '2026-12-10T09:03:00.000Z');
+    expect(s.tasks[child.id]!.deletedAt).toBeNull();
+    expect(s.tasks[child.id]!.parentId).toBeNull();
+
+    s = softDeleteTask(s, child.id, NOW);
+    s = emptyTrash(s);
+    expect(Object.keys(s.tasks)).toHaveLength(0);
+  });
+});
+
+describe('outline paste parser, conflict-safe undo, and versioned backup', () => {
+  it('parses indented markdown lists and checkboxes into nested outline tasks', () => {
+    expect(parseOutlineText('Single line only')).toBeNull();
+    const nodes = parseOutlineText('- Launch\n  - [x] Build\n  - [ ] Verify\n2. Celebrate');
+    expect(nodes).toHaveLength(2);
+    expect(nodes![0]!.children).toEqual([
+      { title: 'Build', done: true, children: [] },
+      { title: 'Verify', done: false, children: [] },
+    ]);
+
+    const id = makeIdGen();
+    const { state, createdIds } = createTasksFromOutline(
+      createEmptyState(),
+      nodes!,
+      { status: 'active' },
+      NOW,
+      TODAY,
+      id,
+    );
+    expect(createdIds).toHaveLength(4);
+    expect(state.tasks[createdIds[1]!]!.parentId).toBe(createdIds[0]);
+    expect(state.tasks[createdIds[1]!]!.status).toBe('done');
+  });
+
+  it('reverts changes when revs match and returns CONFLICT when record diverged', () => {
+    const id = makeIdGen();
+    const s0 = createEmptyState();
+    const created = addTask(s0, id, { title: 'Draft', status: 'active' });
+    const s1 = created.state;
+    const s2 = updateTask(s1, created.id, { title: 'Edited' }, NOW, TODAY);
+    const entry = createUndoEntry('重命名', s1, s2, id)!;
+
+    const undone = applyUndo(s2, entry, NOW);
+    expect(undone.ok).toBe(true);
+    if (undone.ok) expect(undone.state.tasks[created.id]!.title).toBe('Draft');
+
+    const s3 = updateTask(s2, created.id, { title: 'Edited again' }, NOW, TODAY);
+    expect(applyUndo(s3, entry, NOW)).toEqual({ ok: false, reason: 'CONFLICT' });
+  });
+
+  it('exports, previews, and restores snapshots while rejecting invalid or newer schema versions', () => {
+    const id = makeIdGen();
+    let s = createEmptyState();
+    const t = createTag(s, 'Focus', '#2e6b5e', NOW, id);
+    s = t.state;
+    s = addTask(s, id, { title: 'Ship M1', status: 'active', tagIds: [t.tag!.id] }).state;
+    s = addTask(s, id, { title: 'Capture', status: 'inbox' }).state;
+
+    const raw = exportSnapshot(s, NOW);
+    const preview = previewSnapshot(raw);
+    expect(preview).toEqual({
+      ok: true,
+      schemaVersion: 1,
+      exportedAt: NOW,
+      counts: { active: 1, inbox: 1, done: 0, trash: 0, tags: 1 },
+    });
+
+    const restored = parseSnapshotToState(raw);
+    expect(restored.ok).toBe(true);
+    if (restored.ok) {
+      expect(Object.keys(restored.state.tasks)).toHaveLength(2);
+      expect(Object.keys(restored.state.tags)).toHaveLength(1);
+    }
+
+    expect(previewSnapshot('{broken')).toMatchObject({ ok: false, reason: 'INVALID_JSON' });
+    expect(previewSnapshot(JSON.stringify({ schemaVersion: 99, tasks: [], tags: [] }))).toMatchObject({
+      ok: false,
+      reason: 'UNSUPPORTED_VERSION',
+    });
+  });
+});

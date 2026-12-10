@@ -4,17 +4,17 @@
 
 ## 当前阶段
 
-- **阶段**：M0 文档基建已完成并完成去臃肿瘦身，待启动 **M1（核心树与轻量 GTD）**。
-- **业务代码**：尚未创建；当前目录尚未执行 `git init`。
-- **未决设计问题**：无（M3 WebDAV 具体单一协议方案待进入 M3 前按 `ADR-0004` 二选一，不阻塞 M1 / M2）。
+- **阶段**：**M1（核心树与轻量 GTD）** 已实现并通过静态检查、单元测试、生产 PWA 构建与无头浏览器实测（含离线冷启动与 JSON 备份恢复），待按需提交后进入 **M2（多视图、完全自定义与常用功能）**。
+- **基线提交**：`fbe5694`（M0 文档基线）；当前工作区包含 M1 完整交付。
+- **未决设计问题**：无（M3 WebDAV 具体单一协议方案待进入 M3 前按 `ADR-0004` 二选一，不阻塞 M2）。
 
 ## 里程碑总览
 
 | 里程碑 | 状态 | 说明 |
 | --- | --- | --- |
 | M0：调研、Grilling 与文档基建 | `done` | 2026-12-10 完成调研、4 轮 grilling、UI/轻量栈选型与文档精简对齐 |
-| M1：核心树与轻量 GTD | `next` | 初始化 `pnpm` Monorepo（`packages/core`、`apps/web`）；交付待办树、收集箱、优先级、排序、置顶、每日焦点、标签、PWA 离线冷启动与版本化 `.json` 备份恢复 |
-| M2：多视图、完全自定义与常用功能 | `pending` | 动态看板、日历视图、三层 `View Config`（含可调导航栏/拖入 `Task`/常驻二级菜单）、重复待办、Markdown 安全预览、搜索筛选与快录 token |
+| M1：核心树与轻量 GTD | `done` | 2026-12-10 交付 `pnpm` Monorepo（`packages/core`、`apps/web`），锁定 `@m3e/web@2.14.1`，含无限树、收集箱双模式、优先级继承/显式 `none`、逐层排序、置顶保留、今日焦点、标签分组、回收站、大纲态、Undo、PWA 离线冷启动与版本化 JSON 备份恢复 |
+| M2：多视图、完全自定义与常用功能 | `next` | 动态看板、日历视图、三层 `View Config`（含可调导航栏/拖入 `Task`/常驻二级菜单）、重复待办、Markdown 安全预览、搜索筛选与快录 token |
 | M3：WebDAV 同步、互通与 Android 端 | `pending` | 单一 WebDAV 同步方案与可选 E2EE、`apps/server` Go 单二进制宿主（含可选鉴权白名单反代）、ICS/JSON/CSV/MD、Capacitor Android APK（后台零 WebView、提醒、分享 `Activity`/小组件队列、日历读多写单） |
 | M4：多通道自定义 LLM 辅助 | `pending` | `core` 工具契约与 `Proposal`、应用内自定义端点、MCP Server、CLI / 可选本地 HTTP API |
 
@@ -31,13 +31,12 @@
 
 ## 下一步行动
 
-1. 用户确认开工后，初始化 Git 与 `pnpm` workspace 骨架（`packages/core` + `apps/web` [Svelte 5 + Vite + `@m3e/web` + Dexie] + Vitest + 严格 TS + ESLint）。
-2. 在 `AGENTS.md` 补齐真实可用的文件级校验命令表。
-3. 实现 `packages/core` 的 M1 领域模型与纯逻辑（树操作与防环、`Effective Priority` 继承与显式 `none`、逐层排序+单节点覆盖、`Pin` 完成保留、跨天 `Daily Focus`、扁平 `Tag` 分组、`Inbox` 整支归类、版本化 `.json` 导出/恢复）及单元测试。
-4. 实现 `apps/web` 的默认极简待办首页（可见行组合 `@m3e/web` 标准基础控件）、`Inbox` 双模式、可退出大纲键盘操作、拖拽+行菜单替代、`Zoom-in View`、Undo、回收站与 PWA 离线预缓存，并在浏览器实测验证。
+1. 启动 M2：在 `packages/core` 扩展 `ViewConfig` 三层配置、`Dynamic Board` 投影/拖拽落位、`Calendar` 投影、重复待办规则与中文快捷日期/属性 token 解析（默认写入 `Scheduled Time`）。
+2. 在 `apps/web` 按次级入口接入动态看板、日历视图、可自定义导航与首页配置、Markdown 安全预览、搜索筛选与新建默认预设扩展（纯日期默认提醒时刻、常用快捷日期与时长）。
 
 ## 风险与前置留意
 
-- **`@m3e/web` 与 Shadow DOM**：单主维护者项目且基于 Shadow DOM；安装时需注意 peerDep（`lit ^3.3.0`、`tslib ^2.8.1`）并锁定精确版本，主待办树不强套 `<m3e-tree>`，M1 尽早验证拖拽与焦点行为。
+- **`@m3e/web@2.14.1` 实测特性**：`M3eSnackbar.open` 将 `<m3e-snackbar>` 挂在 `document.body`（需通过 `apps/web/src/styles/app.css` 注入反色主题令牌）；`m3e-badge` 仅 `medium`/`large` 显示数字文本；移动端 5 项 `<m3e-nav-bar>` 需覆写 `--m3e-nav-bar-vertical-item-width`；`<m3e-nav-item>` 选中态通过 `syncSelected` action 同步。
+- **Bundle 体积**：当前生产主包 `848.76 kB`（gzip `197.38 kB`），M2 新增视图建议使用动态 `import()` 按需拆分。
 - **Go / JDK 工具链**：M3 打包 `apps/server` 需安装 `go`，若 Capacitor Android 升至 9.x 需 JDK 21。
 - **清洁借鉴边界**：参考 `Mindwtr`、`OpenTodo`、`organice` 时仅借鉴设计思路，不复制 `AGPL-3.0` 源码以保持 `MIT` 纯净。

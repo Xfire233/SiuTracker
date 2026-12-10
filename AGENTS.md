@@ -11,9 +11,16 @@ Resolve conflicts in strict descending order:
 5. Continuity snapshots: `docs/STATUS.md`, `.local/ACTIVE_HANDOFF.md`, external memory.
 
 ## Stack & Commands
-- Stage: pre-scaffold documentation baseline (no build/test manifest yet).
-- Planned package manager: **pnpm** (monorepo workspace).
-- Add a file-scoped command table here as soon as `package.json` is introduced.
+- Monorepo: **pnpm 10.26.1** workspace (`packages/core` zero-dep TS, `apps/web` Svelte 5 + Vite 8 + `@m3e/web@2.14.1` + Dexie + `vite-plugin-pwa`).
+
+| Need | Command |
+|------|---------|
+| Dev server (`apps/web`) | `pnpm dev` |
+| Core unit tests | `pnpm test` (single run: `pnpm --filter @siutracker/core exec vitest run <file>`) |
+| Typecheck (`core` / `web`) | `pnpm --filter @siutracker/core typecheck` / `pnpm --filter @siutracker/web typecheck` |
+| Lint | `pnpm lint` (scoped: `pnpm exec eslint <path>`) |
+| Production PWA build | `pnpm build` |
+| Preview built bundle | `pnpm preview` |
 
 ## External References
 | Need | File |

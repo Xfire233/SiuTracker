@@ -1,0 +1,31 @@
+import type { EffectivePriority, ExplicitPriority, SortField } from '@siutracker/core';
+import type { IconName } from './icons';
+
+export interface PriorityMeta {
+  label: string;
+  shortLabel: string;
+  icon: IconName;
+}
+
+export const EFFECTIVE_PRIORITY_META: Record<EffectivePriority, PriorityMeta> = {
+  urgent: { label: '紧急', shortLabel: 'P1', icon: 'error' },
+  high: { label: '高', shortLabel: 'P2', icon: 'stat3' },
+  medium: { label: '中', shortLabel: 'P3', icon: 'stat2' },
+  low: { label: '低', shortLabel: 'P4', icon: 'stat1' },
+  none: { label: '无', shortLabel: '无', icon: 'remove' },
+};
+
+export const EXPLICIT_PRIORITY_OPTIONS: readonly { value: ExplicitPriority; label: string; icon: IconName }[] = [
+  { value: 'inherit', label: '继承父级（默认）', icon: 'subdirectory' },
+  { value: 'urgent', label: '紧急 (P1)', icon: 'error' },
+  { value: 'high', label: '高 (P2)', icon: 'stat3' },
+  { value: 'medium', label: '中 (P3)', icon: 'stat2' },
+  { value: 'low', label: '低 (P4)', icon: 'stat1' },
+  { value: 'none', label: '显式无优先级', icon: 'remove' },
+];
+
+export const SORT_LABELS: Record<SortField, string> = {
+  manual: '手动排序',
+  priority: '优先级',
+  due: '截止日期',
+};

@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- 交付 **M1（核心树与轻量 GTD）**：
+  - 初始化 Git 仓库与 `pnpm` Monorepo（`MIT` `LICENSE`、`.gitattributes`、严格 `tsconfig.base.json`、ESLint 扁平配置及 `packages/core` 零外部依赖隔离）。
+  - `packages/core`：实现单一递归 `Task` 树、防环移动与缩进升级、`Effective Priority` 继承与显式 `none` 阻断、`Scheduled Time` 默认作截止与内部 `clearDue`、纯日期本地口径、逐层排序与单节点覆写（自动排序禁普通同层手挪、置顶项可随时手排且完成保留恢复）、跨天 `Daily Focus` 与延期待办清理、扁平 `Tag` 管理与多标签分组、可见行投影（折叠分支零节点输出、隐藏已完成时保留活跃后代上下文父行且不重复计数）、`Inbox` 整支归类（不重开已完成子项）与最近目标记录、软删除/同批次恢复与孤儿升根/彻底删除、缩进多行粘贴拆树解析、按 `rev` 检冲突的撤销与 `v1` JSON 快照导出/预览/恢复。
+  - `apps/web`：基于 Svelte 5 + Vite 8 + `@m3e/web@2.14.1`（按组件子路径导入，离线内联 Material Symbols SVG 路径，零 CDN / 零原生 `<button>`）+ Dexie IndexedDB + `vite-plugin-pwa` 离线预缓存，交付极简待办首页双区（可选折叠「今日焦点」+ 无限嵌套树）、行内编辑与连续录入（含属性锁定与多行粘贴拆树弹窗）、尾项完成 Snackbar 一键「完成父项」、拖拽与全套行菜单替代、可显式进出的键盘大纲态、`Zoom-in View` 面包屑、收集箱双模式（列表原地建子项 + 逐条整理与最近常用目标芯片）、标签分组页、回收站、主题/整行优先级底纹/默认新建落点与带计数预览和版本校验的 JSON 备份恢复。
 - 完成开源待办/日程/大纲项目调研（`docs/research/oss-candidates.md`）与 Web 端 MD3 / Material 3 Expressive 轻量栈调研（`docs/research/ui-stack.md`）。
 - 完成 4 轮需求与架构 grilling，确立 `docs/SPEC.md`、`docs/ARCHITECTURE.md`、`GLOSSARY.md`、`AGENTS.md`、`docs/STATUS.md`、`.gitignore` 与 `.local/ACTIVE_HANDOFF.md`。
 - 新增 `docs/adr/0001–0007` 记录核心架构决策（自建 `pnpm` Monorepo、单一递归 `Task` 树、优先级继承与显式 `none`、WebDAV 同步边界、Android 日历读多写单、多通道 LLM 与 `Proposal`、Svelte 5 + `@m3e/web` + Go `embed.FS` 单二进制）。
