@@ -1,9 +1,10 @@
 import type { IdGenerator } from './ports';
+import { computeNextOccurrence } from './recurrence';
+import { formatLocalYmd } from './time';
 import type {
   AppState,
   BreadcrumbItem,
   CreateTaskInput,
-  M1ViewPrefs,
   MoveTaskOptions,
   MoveTaskResult,
   OutlineNode,
@@ -12,28 +13,18 @@ import type {
   Task,
   TaskPatch,
   ToggleDoneResult,
+  ViewConfig,
 } from './types';
+import { createDefaultViewConfig } from './viewConfig';
 
 const ORDER_STEP = 1000;
 const MAX_RECENT_TARGETS = 5;
-
-export function createEmptyPrefs(): M1ViewPrefs {
-  return {
-    defaultSort: 'manual',
-    showCompleted: true,
-    priorityTint: false,
-    createDefaults: {
-      defaultDestination: 'inbox',
-    },
-    recentTargets: [],
-  };
-}
 
 export function createEmptyState(): AppState {
   return {
     tasks: {},
     tags: {},
-    prefs: createEmptyPrefs(),
+    viewConfig: createDefaultViewConfig(),
   };
 }
 
@@ -193,7 +184,7 @@ export function createTask(
       ? isInInboxScope(state.tasks, parentId)
         ? 'inbox'
         : 'active'
-      : state.prefs.createDefaults.defaultDestination);
+      : state.viewConfig.createDefaults.defaultDestination);
 
   const isPinned = input.isPinned ?? false;
   const isFocused = input.isFocused ?? false;
@@ -217,6 +208,8 @@ export function createTask(
     dueAt: input.dueAt ?? null,
     dueHasTime: input.dueHasTime ?? false,
     ...(input.clearDue ? { clearDue: true } : {}),
+    recurrence: input.recurrence ? { ...input.recurrence } : null,
+    ...(input.reminderTime ? { reminderTime: input.reminderTime } : {}),
     tagIds: uniqueValidTagIds(state, input.tagIds),
     childSortOverride: null,
     createdAt: now,
@@ -340,6 +333,12 @@ export function updateTask(
     scheduledHasTime: nextScheduledHasTime,
     dueAt: nextDueAt,
     dueHasTime: nextDueHasTime,
+    recurrence:
+      patch.recurrence !== undefined
+        ? patch.recurrence
+          ? { ...patch.recurrence }
+          : null
+        : existing.recurrence,
     tagIds: patch.tagIds !== undefined ? uniqueValidTagIds(state, patch.tagIds) : existing.tagIds,
     childSortOverride:
       patch.childSortOverride !== undefined ? patch.childSortOverride : existing.childSortOverride,
@@ -353,26 +352,78 @@ export function updateTask(
     delete updated.clearDue;
   }
 
+  if (patch.reminderTime !== undefined) {
+    if (patch.reminderTime) updated.reminderTime = patch.reminderTime;
+    else delete updated.reminderTime;
+  }
+
   return {
     ...state,
     tasks: { ...state.tasks, [id]: updated },
   };
 }
 
-export function toggleTaskDone(state: AppState, id: string, now: string): ToggleDoneResult {
+export function toggleTaskDone(
+  state: AppState,
+  id: string,
+  now: string,
+  todayYmd = formatLocalYmd(new Date(now)),
+  options?: { stopRecurrence?: boolean },
+): ToggleDoneResult {
   const existing = state.tasks[id];
   if (!existing || existing.deletedAt !== null) {
-    return { state, allSiblingsDoneParentId: null };
+    return { state, allSiblingsDoneParentId: null, repeatedNextDate: null };
   }
 
   const markingDone = existing.status !== 'done';
   const reopenedStatus =
     existing.parentId !== null && isInInboxScope(state.tasks, existing.parentId) ? 'inbox' : 'active';
 
+  if (markingDone && existing.recurrence !== null && !options?.stopRecurrence) {
+    const nextOcc = computeNextOccurrence(existing, existing.recurrence, todayYmd);
+    const updatedRule =
+      nextOcc.anchorDay !== undefined
+        ? { ...existing.recurrence, anchorDay: nextOcc.anchorDay }
+        : existing.recurrence;
+    const advanced: Task = {
+      ...existing,
+      scheduledAt: nextOcc.scheduledAt,
+      scheduledEndAt: nextOcc.scheduledEndAt,
+      dueAt: nextOcc.dueAt,
+      recurrence: updatedRule,
+      completedAt: null,
+      updatedAt: now,
+      rev: existing.rev + 1,
+    };
+    const nextTasks: Record<string, Task> = { ...state.tasks, [id]: advanced };
+    if (existing.recurrence.resetChildrenOnRepeat) {
+      const descIds = getSubtreeIds(state.tasks, id);
+      for (const did of descIds) {
+        if (did === id) continue;
+        const child = nextTasks[did];
+        if (child && child.status === 'done') {
+          nextTasks[did] = {
+            ...child,
+            status: existing.status,
+            completedAt: null,
+            updatedAt: now,
+            rev: child.rev + 1,
+          };
+        }
+      }
+    }
+    return {
+      state: { ...state, tasks: nextTasks },
+      allSiblingsDoneParentId: null,
+      repeatedNextDate: nextOcc.primaryNextYmd,
+    };
+  }
+
   const updated: Task = {
     ...existing,
     status: markingDone ? 'done' : reopenedStatus,
     completedAt: markingDone ? now : null,
+    recurrence: options?.stopRecurrence ? null : existing.recurrence,
     // Keep isPinned & pinnedOrder intact when completed so reopening restores top placement.
     updatedAt: now,
     rev: existing.rev + 1,
@@ -396,6 +447,7 @@ export function toggleTaskDone(state: AppState, id: string, now: string): Toggle
   return {
     state: { ...state, tasks: nextTasks },
     allSiblingsDoneParentId,
+    repeatedNextDate: null,
   };
 }
 
@@ -486,7 +538,7 @@ export function moveTask(
   const reorderingPinned = sameParentAndScope && task.isPinned && task.status !== 'done';
 
   if (sameParentAndScope && !task.isPinned && task.status !== 'done') {
-    const effectiveSort = getEffectiveSort(newParentId, state.tasks, state.prefs.defaultSort);
+    const effectiveSort = getEffectiveSort(newParentId, state.tasks, state.viewConfig.defaultSort);
     if (effectiveSort !== 'manual') {
       return { ok: false, reason: 'AUTO_SORT_ACTIVE' };
     }
@@ -586,14 +638,14 @@ export function moveTask(
 }
 
 export function recordRecentTarget(state: AppState, target: RecentTarget): AppState {
-  const deduped = state.prefs.recentTargets.filter(
+  const deduped = state.viewConfig.recentTargets.filter(
     (item) => !(item.kind === target.kind && item.id === target.id),
   );
   deduped.unshift(target);
   return {
     ...state,
-    prefs: {
-      ...state.prefs,
+    viewConfig: {
+      ...state.viewConfig,
       recentTargets: deduped.slice(0, MAX_RECENT_TARGETS),
     },
   };
@@ -687,11 +739,11 @@ export function softDeleteTask(state: AppState, id: string, now: string): AppSta
       rev: item.rev + 1,
     };
   }
-  const nextRecent = state.prefs.recentTargets.filter((r) => !(r.kind === 'parent' && idSet.has(r.id)));
+  const nextRecent = state.viewConfig.recentTargets.filter((r) => !(r.kind === 'parent' && idSet.has(r.id)));
   return {
     ...state,
     tasks: nextTasks,
-    prefs: { ...state.prefs, recentTargets: nextRecent },
+    viewConfig: { ...state.viewConfig, recentTargets: nextRecent },
   };
 }
 
@@ -749,15 +801,31 @@ export function emptyTrash(state: AppState): AppState {
   return changed ? { ...state, tasks: nextTasks } : state;
 }
 
-export function updatePrefs(state: AppState, patch: Partial<M1ViewPrefs>): AppState {
+export function updateViewConfig(
+  state: AppState,
+  patch: Partial<ViewConfig>,
+): AppState {
   return {
     ...state,
-    prefs: {
-      ...state.prefs,
+    viewConfig: {
+      ...state.viewConfig,
       ...patch,
+      rowDisplay: patch.rowDisplay
+        ? {
+            ...state.viewConfig.rowDisplay,
+            ...patch.rowDisplay,
+            visibleFields: patch.rowDisplay.visibleFields
+              ? { ...state.viewConfig.rowDisplay.visibleFields, ...patch.rowDisplay.visibleFields }
+              : state.viewConfig.rowDisplay.visibleFields,
+          }
+        : state.viewConfig.rowDisplay,
       createDefaults: patch.createDefaults
-        ? { ...state.prefs.createDefaults, ...patch.createDefaults }
-        : state.prefs.createDefaults,
+        ? { ...state.viewConfig.createDefaults, ...patch.createDefaults }
+        : state.viewConfig.createDefaults,
     },
   };
+}
+
+export function replaceViewConfig(state: AppState, viewConfig: ViewConfig): AppState {
+  return { ...state, viewConfig };
 }

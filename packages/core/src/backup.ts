@@ -1,4 +1,4 @@
-import { createEmptyPrefs } from './tree';
+import { isPlainObject, normalizeViewConfig } from './viewConfig';
 import {
   CURRENT_SCHEMA_VERSION,
   type AppSnapshot,
@@ -6,7 +6,9 @@ import {
   type BackupParseResult,
   type BackupPreviewResult,
   type ExplicitPriority,
-  type M1ViewPrefs,
+  type RecurrenceBasis,
+  type RecurrenceFreq,
+  type RecurrenceRule,
   type SortField,
   type Tag,
   type Task,
@@ -23,9 +25,44 @@ const VALID_PRIORITY: Record<ExplicitPriority, true> = {
   urgent: true,
 };
 const VALID_SORT: Record<SortField, true> = { manual: true, priority: true, due: true };
+const VALID_FREQ: Record<RecurrenceFreq, true> = {
+  daily: true,
+  weekly: true,
+  monthly: true,
+  interval_days: true,
+};
+const VALID_BASIS: Record<RecurrenceBasis, true> = { scheduled: true, completion: true };
+const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function sanitizeRecurrence(raw: unknown): RecurrenceRule | null {
+  if (!isPlainObject(raw)) return null;
+  if (!VALID_FREQ[raw.freq as RecurrenceFreq]) return null;
+  const interval =
+    typeof raw.interval === 'number' && Number.isInteger(raw.interval) && raw.interval >= 1 && raw.interval <= 365
+      ? raw.interval
+      : 1;
+  const basis: RecurrenceBasis = VALID_BASIS[raw.basis as RecurrenceBasis]
+    ? (raw.basis as RecurrenceBasis)
+    : 'scheduled';
+  const weekdays = Array.isArray(raw.weekdays)
+    ? [
+        ...new Set(
+          raw.weekdays.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6),
+        ),
+      ]
+    : undefined;
+  const anchorDay =
+    typeof raw.anchorDay === 'number' && Number.isInteger(raw.anchorDay) && raw.anchorDay >= 1 && raw.anchorDay <= 31
+      ? raw.anchorDay
+      : undefined;
+  return {
+    freq: raw.freq as RecurrenceFreq,
+    interval,
+    ...(weekdays && weekdays.length > 0 ? { weekdays } : {}),
+    ...(anchorDay !== undefined ? { anchorDay } : {}),
+    basis,
+    resetChildrenOnRepeat: Boolean(raw.resetChildrenOnRepeat),
+  };
 }
 
 function sanitizeTask(raw: unknown): Task | null {
@@ -43,6 +80,8 @@ function sanitizeTask(raw: unknown): Task | null {
         ? (raw.childSortOverride as SortField)
         : null;
   const nowFallback = typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString();
+  const reminderTime =
+    typeof raw.reminderTime === 'string' && HHMM_RE.test(raw.reminderTime) ? raw.reminderTime : null;
   const task: Task = {
     id: raw.id,
     parentId: typeof raw.parentId === 'string' ? raw.parentId : null,
@@ -64,6 +103,8 @@ function sanitizeTask(raw: unknown): Task | null {
     scheduledHasTime: Boolean(raw.scheduledHasTime),
     dueAt: typeof raw.dueAt === 'string' ? raw.dueAt : null,
     dueHasTime: Boolean(raw.dueHasTime),
+    recurrence: sanitizeRecurrence(raw.recurrence),
+    ...(reminderTime !== null ? { reminderTime } : {}),
     tagIds: Array.isArray(raw.tagIds) ? raw.tagIds.filter((x): x is string => typeof x === 'string') : [],
     childSortOverride,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowFallback,
@@ -94,35 +135,6 @@ function sanitizeTag(raw: unknown): Tag | null {
   };
 }
 
-function sanitizePrefs(raw: unknown): M1ViewPrefs {
-  const defaults = createEmptyPrefs();
-  if (!isPlainObject(raw)) return defaults;
-  const defaultSort = VALID_SORT[raw.defaultSort as SortField]
-    ? (raw.defaultSort as SortField)
-    : defaults.defaultSort;
-  const dest =
-    isPlainObject(raw.createDefaults) &&
-    (raw.createDefaults.defaultDestination === 'inbox' ||
-      raw.createDefaults.defaultDestination === 'active')
-      ? raw.createDefaults.defaultDestination
-      : defaults.createDefaults.defaultDestination;
-  const recentTargets = Array.isArray(raw.recentTargets)
-    ? raw.recentTargets
-        .filter(
-          (r): r is { kind: 'parent' | 'tag'; id: string } =>
-            isPlainObject(r) && (r.kind === 'parent' || r.kind === 'tag') && typeof r.id === 'string',
-        )
-        .slice(0, 5)
-    : [];
-  return {
-    defaultSort,
-    showCompleted: typeof raw.showCompleted === 'boolean' ? raw.showCompleted : defaults.showCompleted,
-    priorityTint: typeof raw.priorityTint === 'boolean' ? raw.priorityTint : defaults.priorityTint,
-    createDefaults: { defaultDestination: dest },
-    recentTargets,
-  };
-}
-
 function decodeSnapshot(
   rawJson: string,
 ): { ok: true; snapshot: AppSnapshot } | Extract<BackupPreviewResult, { ok: false }> {
@@ -139,7 +151,7 @@ function decodeSnapshot(
     return {
       ok: false,
       reason: 'UNSUPPORTED_VERSION',
-      message: `不支持的备份版本 v${parsed.schemaVersion}（当前仅支持 v${CURRENT_SCHEMA_VERSION}）。`,
+      message: `不支持的备份版本 v${parsed.schemaVersion}（当前仅支持 v1–v${CURRENT_SCHEMA_VERSION}）。`,
     };
   }
   if (!Array.isArray(parsed.tasks) || !Array.isArray(parsed.tags)) {
@@ -164,6 +176,9 @@ function decodeSnapshot(
     tags.push(clean);
   }
 
+  // Accept both v2 `viewConfig` and v1 `prefs`.
+  const rawConfig = 'viewConfig' in parsed ? parsed.viewConfig : parsed.prefs;
+
   return {
     ok: true,
     snapshot: {
@@ -171,7 +186,7 @@ function decodeSnapshot(
       exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : '',
       tasks,
       tags,
-      prefs: sanitizePrefs(parsed.prefs),
+      viewConfig: normalizeViewConfig(rawConfig),
     },
   };
 }
@@ -180,9 +195,18 @@ export function exportSnapshot(state: AppState, exportedAt: string): string {
   const snapshot: AppSnapshot = {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     exportedAt,
-    tasks: Object.values(state.tasks).map((t) => ({ ...t, tagIds: [...t.tagIds] })),
+    tasks: Object.values(state.tasks).map((t) => ({
+      ...t,
+      recurrence: t.recurrence
+        ? {
+            ...t.recurrence,
+            ...(t.recurrence.weekdays ? { weekdays: [...t.recurrence.weekdays] } : {}),
+          }
+        : null,
+      tagIds: [...t.tagIds],
+    })),
     tags: Object.values(state.tags).map((t) => ({ ...t })),
-    prefs: sanitizePrefs(state.prefs),
+    viewConfig: normalizeViewConfig(state.viewConfig),
   };
   return JSON.stringify(snapshot, null, 2);
 }
@@ -205,7 +229,14 @@ export function previewSnapshot(rawJson: string): BackupPreviewResult {
     ok: true,
     schemaVersion: decoded.snapshot.schemaVersion,
     exportedAt: decoded.snapshot.exportedAt,
-    counts: { active, inbox, done, trash, tags },
+    counts: {
+      active,
+      inbox,
+      done,
+      trash,
+      tags,
+      customPages: decoded.snapshot.viewConfig.customPages.length,
+    },
   };
 }
 
@@ -228,7 +259,7 @@ export function parseSnapshotToState(rawJson: string): BackupParseResult {
     state: {
       tasks,
       tags,
-      prefs: decoded.snapshot.prefs,
+      viewConfig: decoded.snapshot.viewConfig,
     },
   };
 }

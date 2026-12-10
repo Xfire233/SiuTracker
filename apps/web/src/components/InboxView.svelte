@@ -29,7 +29,7 @@
 
   let recentChips = $derived.by(() => {
     const chips: Array<{ key: string; kind: 'parent' | 'tag'; id: string; label: string }> = [];
-    for (const target of store.state.prefs.recentTargets) {
+    for (const target of store.state.viewConfig.recentTargets) {
       if (target.kind === 'parent') {
         const p = store.state.tasks[target.id];
         if (p && p.deletedAt === null && p.status !== 'inbox' && p.id !== currentItem?.id) {
@@ -132,6 +132,11 @@
           <m3e-assist-chip onclick={() => store.toggleFocus(currentItem.id)}>
             <Icon slot="icon" name={currentItem.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={16} />
             {currentItem.isFocused ? '已设焦点' : '今日焦点'}
+          </m3e-assist-chip>
+
+          <m3e-assist-chip onclick={() => (store.detailTaskId = currentItem.id)}>
+            <Icon slot="icon" name="notes" size={16} />
+            详情 / 计划
           </m3e-assist-chip>
         </m3e-chip-set>
 

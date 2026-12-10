@@ -1,12 +1,20 @@
 import Dexie, { type EntityTable } from 'dexie';
-import { createEmptyPrefs, type AppState, type M1ViewPrefs, type StoragePort, type Tag, type Task } from '@siutracker/core';
-
-export type ThemeScheme = 'auto' | 'light' | 'dark';
+import {
+  normalizeViewConfig,
+  type AppState,
+  type StoragePort,
+  type Tag,
+  type Task,
+  type ThemePreference,
+  type ViewConfig,
+} from '@siutracker/core';
 
 export interface LocalUiPrefs {
   expandedIds: string[];
   expandedDoneGroupKeys: string[];
-  themeScheme: ThemeScheme;
+  /** Device-local theme override; null follows synced viewConfig.theme. */
+  localThemeOverride: ThemePreference | null;
+  notificationsEnabled: boolean;
 }
 
 interface MetaRow {
@@ -31,47 +39,42 @@ class SiuTrackerDB extends Dexie {
 
 export const db = new SiuTrackerDB();
 
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export const dexieStorage: StoragePort = {
   async load(): Promise<AppState | null> {
-    const [taskRows, tagRows, prefsRow] = await Promise.all([
+    const [taskRows, tagRows, configRow, legacyPrefsRow] = await Promise.all([
       db.tasks.toArray(),
       db.tags.toArray(),
+      db.meta.get('viewConfig'),
       db.meta.get('prefs'),
     ]);
-    if (taskRows.length === 0 && tagRows.length === 0 && !prefsRow) {
+    if (taskRows.length === 0 && tagRows.length === 0 && !configRow && !legacyPrefsRow) {
       return null;
     }
     const tasks: Record<string, Task> = {};
-    for (const row of taskRows) tasks[row.id] = row;
+    for (const row of taskRows) {
+      tasks[row.id] = {
+        ...row,
+        recurrence: row.recurrence ?? null,
+      };
+    }
     const tags: Record<string, Tag> = {};
     for (const row of tagRows) tags[row.id] = row;
-    const storedPrefs = prefsRow?.value as Partial<M1ViewPrefs> | undefined;
-    const base = createEmptyPrefs();
+    const rawConfig = configRow?.value ?? legacyPrefsRow?.value;
     return {
       tasks,
       tags,
-      prefs: {
-        ...base,
-        ...storedPrefs,
-        createDefaults: {
-          ...base.createDefaults,
-          ...storedPrefs?.createDefaults,
-        },
-        recentTargets: Array.isArray(storedPrefs?.recentTargets) ? storedPrefs.recentTargets : [],
-      },
+      viewConfig: normalizeViewConfig(rawConfig),
     };
   },
 
   async save(state: AppState): Promise<void> {
-    const plainTasks = Object.values(state.tasks).map((t) => ({ ...t, tagIds: [...t.tagIds] }));
-    const plainTags = Object.values(state.tags).map((t) => ({ ...t }));
-    const plainPrefs: M1ViewPrefs = {
-      defaultSort: state.prefs.defaultSort,
-      showCompleted: state.prefs.showCompleted,
-      priorityTint: state.prefs.priorityTint,
-      createDefaults: { ...state.prefs.createDefaults },
-      recentTargets: state.prefs.recentTargets.map((r) => ({ ...r })),
-    };
+    const plainTasks = Object.values(state.tasks).map((t) => clonePlain(t));
+    const plainTags = Object.values(state.tags).map((t) => clonePlain(t));
+    const plainConfig: ViewConfig = clonePlain(state.viewConfig);
 
     await db.transaction('rw', db.tasks, db.tags, db.meta, async () => {
       const existingTaskIds = await db.tasks.toCollection().primaryKeys();
@@ -84,7 +87,7 @@ export const dexieStorage: StoragePort = {
       if (removedTagIds.length > 0) await db.tags.bulkDelete(removedTagIds);
       if (plainTags.length > 0) await db.tags.bulkPut(plainTags);
 
-      await db.meta.put({ key: 'prefs', value: plainPrefs });
+      await db.meta.put({ key: 'viewConfig', value: plainConfig });
     });
   },
 };
@@ -92,17 +95,31 @@ export const dexieStorage: StoragePort = {
 const DEFAULT_UI_PREFS: LocalUiPrefs = {
   expandedIds: [],
   expandedDoneGroupKeys: [],
-  themeScheme: 'auto',
+  localThemeOverride: null,
+  notificationsEnabled: false,
 };
 
 export async function loadLocalUiPrefs(): Promise<LocalUiPrefs> {
   const row = await db.meta.get('ui');
   if (!row || typeof row.value !== 'object' || row.value === null) return DEFAULT_UI_PREFS;
-  const val = row.value as Partial<LocalUiPrefs>;
+  const val = row.value as Partial<LocalUiPrefs & { themeScheme?: string }>;
+  const legacyTheme: ThemePreference | null =
+    val.themeScheme === 'light' || val.themeScheme === 'dark'
+      ? val.themeScheme
+      : val.themeScheme === 'auto'
+        ? 'system'
+        : null;
+  const localThemeOverride: ThemePreference | null =
+    val.localThemeOverride === 'light' ||
+    val.localThemeOverride === 'dark' ||
+    val.localThemeOverride === 'system'
+      ? val.localThemeOverride
+      : legacyTheme;
   return {
     expandedIds: Array.isArray(val.expandedIds) ? val.expandedIds : [],
     expandedDoneGroupKeys: Array.isArray(val.expandedDoneGroupKeys) ? val.expandedDoneGroupKeys : [],
-    themeScheme: val.themeScheme === 'light' || val.themeScheme === 'dark' ? val.themeScheme : 'auto',
+    localThemeOverride,
+    notificationsEnabled: Boolean(val.notificationsEnabled),
   };
 }
 
@@ -112,7 +129,8 @@ export async function saveLocalUiPrefs(prefs: LocalUiPrefs): Promise<void> {
     value: {
       expandedIds: [...prefs.expandedIds],
       expandedDoneGroupKeys: [...prefs.expandedDoneGroupKeys],
-      themeScheme: prefs.themeScheme,
+      localThemeOverride: prefs.localThemeOverride,
+      notificationsEnabled: prefs.notificationsEnabled,
     },
   });
 }

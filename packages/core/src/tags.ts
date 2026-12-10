@@ -94,7 +94,7 @@ export function deleteTag(state: AppState, tagId: string, now: string): AppState
     }
   }
 
-  const nextRecent = state.prefs.recentTargets.filter((r) => !(r.kind === 'tag' && r.id === tagId));
+  const nextRecent = state.viewConfig.recentTargets.filter((r) => !(r.kind === 'tag' && r.id === tagId));
 
   return {
     tasks: tasksChanged ? nextTasks : state.tasks,
@@ -107,8 +107,8 @@ export function deleteTag(state: AppState, tagId: string, now: string): AppState
         rev: tag.rev + 1,
       },
     },
-    prefs: {
-      ...state.prefs,
+    viewConfig: {
+      ...state.viewConfig,
       recentTargets: nextRecent,
     },
   };

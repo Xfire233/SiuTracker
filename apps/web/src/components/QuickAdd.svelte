@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     parseOutlineText,
+    parseQuickCapture,
     type ExplicitPriority,
     type TaskStatus,
   } from '@siutracker/core';
@@ -14,6 +15,9 @@
     parentId?: string | null;
     status?: TaskStatus;
     tagIds?: string[];
+    defaultPriority?: ExplicitPriority;
+    defaultScheduledAt?: string | null;
+    defaultDueAt?: string | null;
     defaultFocused?: boolean;
     expandParentKey?: string;
     compact?: boolean;
@@ -23,10 +27,13 @@
   }
 
   let {
-    placeholder = '添加待办，回车连续录入…',
+    placeholder = '添加待办，支持 @明天 @15:00 !高 #标签…',
     parentId = null,
     status,
     tagIds = [],
+    defaultPriority = 'inherit',
+    defaultScheduledAt = null,
+    defaultDueAt = null,
     defaultFocused = false,
     expandParentKey,
     compact = false,
@@ -38,8 +45,9 @@
   let title = $state('');
   let focused = $state(false);
   let lockAttrs = $state(false);
-  let priority = $state<ExplicitPriority>('inherit');
-  let dueYmd = $state<string | null>(null);
+  let priority = $derived<ExplicitPriority>(defaultPriority);
+  let scheduledYmd = $derived<string | null>(defaultScheduledAt);
+  let dueYmd = $derived<string | null>(defaultDueAt);
   let isFocusedFlag = $derived(defaultFocused);
   let inputEl = $state<HTMLInputElement | null>(null);
 
@@ -50,8 +58,17 @@
   });
 
   const PRIO_CYCLE: readonly ExplicitPriority[] = ['inherit', 'urgent', 'high', 'medium', 'low', 'none'];
-  let presets = $derived(getQuickDatePresets(store.todayYmd));
-  let showBar = $derived(focused || title.trim().length > 0 || priority !== 'inherit' || dueYmd !== null || isFocusedFlag || lockAttrs);
+  let presets = $derived(getQuickDatePresets(store.todayYmd, store.createDefaults.quickDateDays));
+  let parsed = $derived(parseQuickCapture(title, store.todayYmd));
+  let showBar = $derived(
+    focused ||
+      title.trim().length > 0 ||
+      priority !== defaultPriority ||
+      scheduledYmd !== defaultScheduledAt ||
+      dueYmd !== defaultDueAt ||
+      isFocusedFlag !== defaultFocused ||
+      lockAttrs,
+  );
 
   function cyclePriority(): void {
     const idx = PRIO_CYCLE.indexOf(priority);
@@ -59,11 +76,14 @@
     inputEl?.focus();
   }
 
-  function cycleQuickDue(): void {
-    if (dueYmd === null) dueYmd = presets[0]?.ymd ?? null;
-    else if (dueYmd === presets[0]?.ymd) dueYmd = presets[1]?.ymd ?? null;
-    else if (dueYmd === presets[1]?.ymd) dueYmd = presets[3]?.ymd ?? null;
-    else dueYmd = null;
+  function cycleQuickSchedule(): void {
+    if (presets.length === 0) return;
+    if (scheduledYmd === null) {
+      scheduledYmd = presets[0]!.ymd;
+    } else {
+      const idx = presets.findIndex((p) => p.ymd === scheduledYmd?.slice(0, 10));
+      scheduledYmd = idx === -1 || idx === presets.length - 1 ? null : presets[idx + 1]!.ymd;
+    }
     inputEl?.focus();
   }
 
@@ -74,25 +94,39 @@
   }
 
   function submit(): void {
-    const trimmed = title.trim();
-    if (!trimmed) return;
+    const raw = title.trim();
+    if (!raw) return;
+    const tokenResult = parseQuickCapture(raw, store.todayYmd);
+    const parsedTagIds =
+      tokenResult.tagNames.length > 0 ? store.ensureTagsByNames(tokenResult.tagNames) : [];
+    const mergedTagIds = [...new Set([...tagIds, ...parsedTagIds])];
+
+    const finalScheduledAt = tokenResult.scheduledAt ?? scheduledYmd;
+    const finalScheduledHasTime = tokenResult.scheduledAt
+      ? tokenResult.scheduledHasTime
+      : Boolean(scheduledYmd && scheduledYmd.length >= 16);
+    const finalPriority = tokenResult.priority ?? priority;
+
     store.addTask(
       {
-        title: trimmed,
+        title: tokenResult.title,
         parentId,
         status,
-        tagIds,
-        priority,
+        tagIds: mergedTagIds,
+        priority: finalPriority,
+        scheduledAt: finalScheduledAt,
+        scheduledHasTime: finalScheduledHasTime,
         dueAt: dueYmd,
-        dueHasTime: false,
+        dueHasTime: Boolean(dueYmd && dueYmd.length >= 16),
         isFocused: isFocusedFlag,
       },
       expandParentKey,
     );
     title = '';
     if (!lockAttrs) {
-      priority = 'inherit';
-      dueYmd = null;
+      priority = defaultPriority;
+      scheduledYmd = defaultScheduledAt;
+      dueYmd = defaultDueAt;
       isFocusedFlag = defaultFocused;
     }
     onDone?.();
@@ -129,6 +163,8 @@
         status,
         tagIds,
         priority,
+        scheduledAt: scheduledYmd,
+        scheduledHasTime: Boolean(scheduledYmd && scheduledYmd.length >= 16),
         dueAt: dueYmd,
         dueHasTime: false,
         isFocused: isFocusedFlag,
@@ -177,18 +213,55 @@
     {/if}
   </div>
 
+  {#if parsed.tokens.length > 0}
+    <div class="token-preview-strip" aria-live="polite">
+      {#if parsed.scheduledAt}
+        <span class="meta-pill token-chip">
+          <Icon name="schedule" size={12} />
+          计划 {formatShortDate(parsed.scheduledAt.slice(0, 10), store.todayYmd)}{parsed.scheduledHasTime
+            ? ` ${parsed.scheduledAt.slice(11, 16)}`
+            : ''}
+        </span>
+      {/if}
+      {#if parsed.priority}
+        <span class="meta-pill prio-pill" data-prio={parsed.priority === 'inherit' ? 'none' : parsed.priority}>
+          <Icon name={EFFECTIVE_PRIORITY_META[parsed.priority === 'inherit' ? 'none' : parsed.priority].icon} size={12} />
+          {parsed.priority === 'none' ? '显式无' : EFFECTIVE_PRIORITY_META[parsed.priority === 'inherit' ? 'none' : parsed.priority].label}
+        </span>
+      {/if}
+      {#each parsed.tagNames as tagName (tagName)}
+        <span class="meta-pill tag-pill">#{tagName}</span>
+      {/each}
+    </div>
+  {/if}
+
   {#if showBar}
     <div class="quick-add-bar">
       <div class="quick-add-meta">
         <m3e-button
-          variant={dueYmd ? 'tonal' : 'text'}
+          variant={scheduledYmd ? 'tonal' : 'text'}
           size="extra-small"
           onpointerdown={(e: PointerEvent) => e.preventDefault()}
-          onclick={cycleQuickDue}
+          onclick={cycleQuickSchedule}
         >
-          <Icon slot="icon" name="event" size={16} />
-          {dueYmd ? formatShortDate(dueYmd, store.todayYmd) : '截止日期'}
+          <Icon slot="icon" name="schedule" size={16} />
+          {scheduledYmd ? formatShortDate(scheduledYmd.slice(0, 10), store.todayYmd) : '计划日期'}
         </m3e-button>
+
+        {#if dueYmd}
+          <m3e-button
+            variant="tonal"
+            size="extra-small"
+            onpointerdown={(e: PointerEvent) => e.preventDefault()}
+            onclick={() => {
+              dueYmd = null;
+              inputEl?.focus();
+            }}
+          >
+            <Icon slot="icon" name="event" size={16} />
+            截止 {formatShortDate(dueYmd.slice(0, 10), store.todayYmd)} ×
+          </m3e-button>
+        {/if}
 
         <m3e-button
           variant={priority !== 'inherit' ? 'tonal' : 'text'}

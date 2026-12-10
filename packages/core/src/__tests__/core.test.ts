@@ -30,7 +30,7 @@ import {
   softDeleteTask,
   toggleTaskDone,
   triageInboxTask,
-  updatePrefs,
+  updateViewConfig,
   updateTask,
   type AppState,
   type ProjectedTaskRow,
@@ -95,7 +95,7 @@ describe('priority inheritance & strict priority sorting', () => {
 
   it('sorts strictly by effective priority without leaking due dates', () => {
     const id = makeIdGen();
-    let s = updatePrefs(createEmptyState(), { defaultSort: 'priority' });
+    let s = updateViewConfig(createEmptyState(), { defaultSort: 'priority' });
     const highToday = addTask(s, id, {
       title: 'High due today',
       status: 'active',
@@ -229,7 +229,7 @@ describe('tree completion, pin persistence, auto-sort boundary, and inbox triage
     ).toEqual([a.id, b.id, c.id, d.id]);
 
     // Enable priority sort: regular same-level move rejected, pinned reorder allowed, reparenting allowed
-    s = updatePrefs(s, { defaultSort: 'priority' });
+    s = updateViewConfig(s, { defaultSort: 'priority' });
     expect(moveTask(s, d.id, null, { beforeId: c.id }, NOW)).toEqual({
       ok: false,
       reason: 'AUTO_SORT_ACTIVE',
@@ -278,7 +278,7 @@ describe('tree completion, pin persistence, auto-sort boundary, and inbox triage
     expect(moved.state.tasks[openChild.id]!.status).toBe('active');
     expect(moved.state.tasks[doneChild.id]!.status).toBe('done');
     expect(moved.state.tasks[doneChild.id]!.completedAt).toBe('2026-12-09T10:00:00.000Z');
-    expect(moved.state.prefs.recentTargets).toEqual([{ kind: 'parent', id: target.id }]);
+    expect(moved.state.viewConfig.recentTargets).toEqual([{ kind: 'parent', id: target.id }]);
   });
 });
 
@@ -446,9 +446,9 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
     const preview = previewSnapshot(raw);
     expect(preview).toEqual({
       ok: true,
-      schemaVersion: 1,
+      schemaVersion: 2,
       exportedAt: NOW,
-      counts: { active: 1, inbox: 1, done: 0, trash: 0, tags: 1 },
+      counts: { active: 1, inbox: 1, done: 0, trash: 0, tags: 1, customPages: 0 },
     });
 
     const restored = parseSnapshotToState(raw);

@@ -1,6 +1,12 @@
 <script lang="ts">
-  import type { ProjectedTaskRow } from '@siutracker/core';
-  import { formatDueLabel } from '../lib/dateFormat';
+  import {
+    formatRecurrenceLabel,
+    resolveEffectiveRowDisplay,
+    stripMarkdownSummary,
+    type ProjectedTaskRow,
+    type RowDisplayOverride,
+  } from '@siutracker/core';
+  import { formatDueLabel, formatScheduleLabel } from '../lib/dateFormat';
   import { EFFECTIVE_PRIORITY_META, SORT_LABELS } from '../lib/priorityMeta';
   import { store, type DropPosition } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
@@ -9,19 +15,32 @@
     row: ProjectedTaskRow;
     context: string;
     keyPrefix?: string;
+    boardColumnId?: string;
+    rowDisplayOverride?: RowDisplayOverride;
+    onOpenBoardMove?: (taskId: string, anchor: HTMLElement) => void;
   }
 
-  let { row, context, keyPrefix = '' }: Props = $props();
+  let {
+    row,
+    context,
+    keyPrefix = '',
+    boardColumnId,
+    rowDisplayOverride,
+    onOpenBoardMove,
+  }: Props = $props();
 
   let draftTitle = $state('');
   let editInput = $state<HTMLInputElement | null>(null);
 
+  let display = $derived(resolveEffectiveRowDisplay(store.rowDisplay, rowDisplayOverride));
   let isEditing = $derived(store.editingRowKey === row.rowKey);
   let isActive = $derived(store.outlineMode && store.activeRowKey === row.rowKey);
   let isDone = $derived(row.task.status === 'done');
   let expandKey = $derived(`${keyPrefix}${row.task.id}`);
   let prioMeta = $derived(EFFECTIVE_PRIORITY_META[row.effectivePriority]);
   let showPrioPill = $derived(row.effectivePriority !== 'none' || row.task.priority === 'none');
+  let noteSummary = $derived(row.task.note ? stripMarkdownSummary(row.task.note, 56) : '');
+  let recurrenceLabel = $derived(row.task.recurrence ? formatRecurrenceLabel(row.task.recurrence) : '');
   let isDragging = $derived(store.draggingTaskId === row.task.id && store.draggingContext === context);
   let dropPos = $derived(
     store.dropTarget?.rowKey === row.rowKey && store.dropTarget.context === context
@@ -68,6 +87,12 @@
     const wantDone = Boolean(target.checked);
     if (wantDone !== isDone) {
       store.toggleDone(row.task.id);
+      // Recurring tasks advance in place and remain active; snap checkbox back visually.
+      if (row.task.recurrence !== null && wantDone) {
+        queueMicrotask(() => {
+          target.checked = false;
+        });
+      }
     }
   }
 
@@ -78,13 +103,16 @@
     }
     store.draggingTaskId = row.task.id;
     store.draggingContext = context;
+    store.draggingBoardColId = boardColumnId ?? null;
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', row.task.id);
+      e.dataTransfer.setData('application/x-siutracker-task', row.task.id);
     }
   }
 
   function handleDragOver(e: DragEvent): void {
+    if (boardColumnId) return;
     if (!store.draggingTaskId || store.draggingTaskId === row.task.id) return;
     if (context === 'focus' && store.draggingContext !== 'focus') return;
     if (context === 'focus' && row.depth > 0) return;
@@ -106,6 +134,7 @@
   }
 
   function handleDrop(e: DragEvent): void {
+    if (boardColumnId) return;
     e.preventDefault();
     const draggedId = store.draggingTaskId;
     const target = store.dropTarget;
@@ -139,11 +168,12 @@
   class:is-done={isDone}
   class:is-context-done={row.isContextOnlyDone}
   class:is-active={isActive}
-  class:tinted={store.state.prefs.priorityTint && !isDone}
+  class:tinted={display.priorityTint && !isDone}
   class:is-dragging={isDragging}
   class:drop-before={dropPos === 'before'}
   class:drop-inside={dropPos === 'inside'}
   class:drop-after={dropPos === 'after'}
+  data-density={display.density}
   style={`--depth: ${row.depth};`}
   data-row-key={row.rowKey}
   data-task-id={row.task.id}
@@ -185,7 +215,7 @@
   ></m3e-checkbox>
 
   <div class="row-body">
-    {#if row.breadcrumb.length > 0}
+    {#if display.showBreadcrumb && row.breadcrumb.length > 0}
       <div class="row-breadcrumb">
         {row.breadcrumb.map((b) => b.title).join(' / ')}
       </div>
@@ -229,47 +259,71 @@
       {/if}
 
       <span class="row-meta-inline">
-        {#if row.task.isPinned && !isDone}
-          <span class="meta-pill pin-mark" title="已置顶" aria-label="已置顶">
-            <Icon name="keep" size={14} />
-          </span>
-        {/if}
-
-        {#if row.childTotal > 0}
-          <span
-            class="meta-pill"
-            class:progress-full={row.childDone === row.childTotal}
-            title={`子项进度 ${row.childDone}/${row.childTotal}`}
-          >
-            {row.childDone}/{row.childTotal}
-          </span>
-        {/if}
-
-        {#if showPrioPill && !isDone}
-          <span
-            class="meta-pill prio-pill"
-            data-prio={row.effectivePriority}
-            data-inherited={row.priorityInherited ? 'true' : 'false'}
-            title={row.priorityInherited
-              ? `继承优先级：${prioMeta.label}`
-              : row.task.priority === 'none'
-                ? '显式无优先级（已阻断继承）'
-                : `优先级：${prioMeta.label}`}
-          >
-            <Icon name={prioMeta.icon} size={13} />
-            {row.task.priority === 'none' ? '无' : prioMeta.label}
-          </span>
-        {/if}
-
-        {#if row.effectiveDue}
-          <span class="meta-pill" class:due-overdue={row.overdue}>
-            <Icon name="event" size={12} />
-            {formatDueLabel(row.effectiveDue, store.todayYmd)}
-          </span>
-        {/if}
+        {#each display.fieldOrder as field (field)}
+          {#if display.visibleFields[field]}
+            {#if field === 'pin' && row.task.isPinned && !isDone}
+              <span class="meta-pill pin-mark" title="已置顶" aria-label="已置顶">
+                <Icon name="keep" size={14} />
+              </span>
+            {:else if field === 'progress' && row.childTotal > 0}
+              <span
+                class="meta-pill"
+                class:progress-full={row.childDone === row.childTotal}
+                title={`子项进度 ${row.childDone}/${row.childTotal}`}
+              >
+                {row.childDone}/{row.childTotal}
+              </span>
+            {:else if field === 'priority' && showPrioPill && !isDone}
+              <span
+                class="meta-pill prio-pill"
+                data-prio={row.effectivePriority}
+                data-inherited={row.priorityInherited ? 'true' : 'false'}
+                title={row.priorityInherited
+                  ? `继承优先级：${prioMeta.label}`
+                  : row.task.priority === 'none'
+                    ? '显式无优先级（已阻断继承）'
+                    : `优先级：${prioMeta.label}`}
+              >
+                <Icon name={prioMeta.icon} size={13} />
+                {row.task.priority === 'none' ? '无' : prioMeta.label}
+              </span>
+            {:else if field === 'scheduled' && row.task.scheduledAt}
+              <span class="meta-pill sched-pill" title="计划时间">
+                <Icon name="schedule" size={12} />
+                {formatScheduleLabel(
+                  row.task.scheduledAt,
+                  row.task.scheduledEndAt,
+                  row.task.scheduledHasTime,
+                  store.todayYmd,
+                )}
+              </span>
+            {:else if field === 'due' && row.effectiveDue}
+              <span
+                class="meta-pill"
+                class:due-overdue={row.overdue}
+                title={row.effectiveDue.fromSchedule ? '计划 / 截止时间' : '截止时间'}
+              >
+                <Icon name={row.effectiveDue.fromSchedule ? 'schedule' : 'event'} size={12} />
+                {formatDueLabel(row.effectiveDue, store.todayYmd)}
+              </span>
+            {:else if field === 'recurrence' && recurrenceLabel}
+              <span class="meta-pill" title={`重复：${recurrenceLabel}`}>
+                <Icon name="repeat" size={12} />
+                {recurrenceLabel}
+              </span>
+            {:else if field === 'tags'}
+              {#each taskTags as tag (tag.id)}
+                <span class="meta-pill tag-pill" style={tag.color ? `--tag-color: ${tag.color};` : undefined}>
+                  <span class="tag-dot"></span>
+                  {tag.name}
+                </span>
+              {/each}
+            {/if}
+          {/if}
+        {/each}
 
         {#if row.isCarriedFocus && context === 'focus'}
-          <span class="meta-pill carried">延期</span>
+          <span class="meta-pill carried">延续</span>
         {/if}
 
         {#if row.task.childSortOverride !== null}
@@ -278,58 +332,78 @@
             {SORT_LABELS[row.task.childSortOverride]}
           </span>
         {/if}
-
-        {#each taskTags as tag (tag.id)}
-          <span class="meta-pill tag-pill" style={tag.color ? `--tag-color: ${tag.color};` : undefined}>
-            <span class="tag-dot"></span>
-            {tag.name}
-          </span>
-        {/each}
       </span>
     </div>
+
+    {#if display.visibleFields.note && noteSummary}
+      <div
+        class="row-note-summary"
+        onclick={(e) => {
+          e.stopPropagation();
+          store.detailTaskId = row.task.id;
+        }}
+        role="presentation"
+      >
+        <Icon name="notes" size={13} />
+        <span>{noteSummary}</span>
+      </div>
+    {/if}
   </div>
 
   <div class="row-actions" onclick={(e) => e.stopPropagation()} role="presentation">
-    <m3e-icon-button
-      class="row-action-secondary"
-      size="extra-small"
-      aria-label="添加子项"
-      title="添加子项"
-      onclick={() => store.startAddChild(row.task.id, context)}
-    >
-      <Icon name="subdirectory" size={17} />
-    </m3e-icon-button>
+    {#if onOpenBoardMove && row.depth === 0}
+      <m3e-icon-button
+        size="extra-small"
+        aria-label="移至其他列"
+        title="移至其他列"
+        onclick={(e: MouseEvent) => onOpenBoardMove(row.task.id, e.currentTarget as HTMLElement)}
+      >
+        <Icon name="driveFileMove" size={17} />
+      </m3e-icon-button>
+    {/if}
 
-    {#if !isDone}
+    {#if display.showQuickActions && !boardColumnId}
       <m3e-icon-button
         class="row-action-secondary"
         size="extra-small"
-        aria-label={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
-        title={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
-        onclick={() => store.toggleFocus(row.task.id)}
+        aria-label="添加子项"
+        title="添加子项"
+        onclick={() => store.startAddChild(row.task.id, context)}
       >
-        <Icon name={row.task.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={17} />
+        <Icon name="subdirectory" size={17} />
       </m3e-icon-button>
 
-      <m3e-icon-button
-        class="row-action-secondary"
-        size="extra-small"
-        aria-label="设置优先级"
-        title="设置优先级"
-        onclick={(e: MouseEvent) => store.openPriorityMenu(row.task.id, e.currentTarget as HTMLElement)}
-      >
-        <Icon name="flag" size={17} />
-      </m3e-icon-button>
+      {#if !isDone}
+        <m3e-icon-button
+          class="row-action-secondary"
+          size="extra-small"
+          aria-label={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
+          title={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
+          onclick={() => store.toggleFocus(row.task.id)}
+        >
+          <Icon name={row.task.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={17} />
+        </m3e-icon-button>
 
-      <m3e-icon-button
-        class="row-action-secondary"
-        size="extra-small"
-        aria-label="设置截止日期"
-        title="设置截止日期"
-        onclick={() => (store.dueDialogTaskId = row.task.id)}
-      >
-        <Icon name="event" size={17} />
-      </m3e-icon-button>
+        <m3e-icon-button
+          class="row-action-secondary"
+          size="extra-small"
+          aria-label="设置优先级"
+          title="设置优先级"
+          onclick={(e: MouseEvent) => store.openPriorityMenu(row.task.id, e.currentTarget as HTMLElement)}
+        >
+          <Icon name="flag" size={17} />
+        </m3e-icon-button>
+
+        <m3e-icon-button
+          class="row-action-secondary"
+          size="extra-small"
+          aria-label="设置时间与详情"
+          title="详情、计划与重复"
+          onclick={() => (store.detailTaskId = row.task.id)}
+        >
+          <Icon name="event" size={17} />
+        </m3e-icon-button>
+      {/if}
     {/if}
 
     <m3e-icon-button

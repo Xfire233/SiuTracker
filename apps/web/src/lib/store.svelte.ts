@@ -1,10 +1,18 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { M3eSnackbar } from '@m3e/web/snackbar';
 import {
+  addMenuItem,
+  addNavEntry,
+  applyBoardDrop,
   applyUndo,
   clearFocus,
+  clearNavEntries,
   completeAllChildren,
   countTasksByStatus,
+  createDefaultMenu,
+  createDefaultNav,
+  createDefaultRowDisplay,
+  createDefaultViewConfig,
   createEmptyState,
   createTag,
   createTask,
@@ -18,6 +26,9 @@ import {
   getBreadcrumb,
   getEffectiveSort,
   listActiveTags,
+  moveMenuItem,
+  moveNavEntry,
+  moveRowField,
   moveTask,
   parseSnapshotToState,
   projectFocusRows,
@@ -28,29 +39,59 @@ import {
   purgeTask,
   renameTag,
   reorderFocusTask,
+  replaceViewConfig,
+  rescheduleCalendarEntry,
+  resolveNavEntryTarget,
   restoreTask,
+  removeMenuItem,
+  removeNavEntry,
   softDeleteTask,
   toggleTaskDone,
   triageInboxTask,
-  updatePrefs,
   updateTask,
+  updateViewConfig,
   type AppState,
+  type BoardDimension,
+  type BoardDropInput,
+  type BuiltinViewId,
+  type CalendarEntryKind,
+  type CalendarMode,
   type CreateTaskInput,
+  type CustomPageConfig,
+  type DueBucketId,
   type ExplicitPriority,
-  type M1ViewPrefs,
   type MoveTaskOptions,
+  type NavEntryRef,
+  type NavSurface,
   type OutlineNode,
+  type PageSectionConfig,
   type ProjectedRow,
+  type RowFieldKey,
   type SortField,
+  type TaskFilterSpec,
   type TaskPatch,
+  type ThemePreference,
   type UndoEntry,
+  type ViewConfig,
 } from '@siutracker/core';
-import { dexieStorage, loadLocalUiPrefs, saveLocalUiPrefs, type ThemeScheme } from './db';
+import { formatShortDate } from './dateFormat';
+import { dexieStorage, loadLocalUiPrefs, saveLocalUiPrefs } from './db';
 import { SORT_LABELS } from './priorityMeta';
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  WebReminderScheduler,
+  type NotificationPermissionState,
+} from './reminders';
 
-export type AppRoute = 'tasks' | 'inbox' | 'tags' | 'trash' | 'settings';
 export type InboxMode = 'list' | 'process';
 export type DropPosition = 'before' | 'inside' | 'after';
+
+export type ActiveDestination =
+  | { kind: 'builtin-view'; view: BuiltinViewId }
+  | { kind: 'custom-page'; pageId: string; entryRef?: { surface?: NavSurface; groupId?: string; entryId: string }; label?: string }
+  | { kind: 'tag'; tagId: string; entryRef?: { surface?: NavSurface; groupId?: string; entryId: string }; label?: string }
+  | { kind: 'task'; taskId: string; entryRef?: { surface?: NavSurface; groupId?: string; entryId: string }; label?: string };
 
 export interface MenuRequest {
   taskId: string;
@@ -65,6 +106,12 @@ export interface PendingOutlinePaste {
   onPasteSingle: (singleLine: string) => void;
 }
 
+export interface PendingBoardDateDrop {
+  drop: BoardDropInput;
+  suggestedYmd: string;
+  bucket: DueBucketId;
+}
+
 export interface ConfirmRequest {
   title: string;
   message: string;
@@ -74,7 +121,7 @@ export interface ConfirmRequest {
 
 const MAX_UNDO_DEPTH = 30;
 
-function generateId(): string {
+export function generateId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -84,14 +131,26 @@ function generateId(): string {
 class AppStore {
   state = $state<AppState>(createEmptyState());
   ready = $state(false);
-  route = $state<AppRoute>('tasks');
+  activeDest = $state<ActiveDestination>({ kind: 'builtin-view', view: 'tasks' });
   zoomTaskId = $state<string | null>(null);
   inboxMode = $state<InboxMode>('list');
   inboxSkippedIds = $state<string[]>([]);
   focusCollapsed = $state(false);
   outlineMode = $state(false);
   activeRowKey = $state<string | null>(null);
-  themeScheme = $state<ThemeScheme>('auto');
+
+  localThemeOverride = $state<ThemePreference | null>(null);
+  notificationsEnabled = $state(false);
+  notificationPermission = $state<NotificationPermissionState>(getNotificationPermission());
+
+  // Ephemeral view parameters for secondary M2 views
+  boardDimension = $state<BoardDimension>('priority');
+  boardParentId = $state<string | null>(null);
+  boardTagFilter = $state<string[]>([]);
+  calendarMode = $state<CalendarMode>('month');
+  calendarAnchorYmd = $state(formatLocalYmd(new Date()));
+  calendarSidebarOpen = $state(false);
+  searchFilter = $state<TaskFilterSpec>({});
 
   expandedIds = new SvelteSet<string>();
   expandedDoneGroupKeys = new SvelteSet<string>();
@@ -103,8 +162,17 @@ class AppStore {
 
   draggingTaskId = $state<string | null>(null);
   draggingContext = $state<string | null>(null);
+  draggingBoardColId = $state<string | null>(null);
+  draggingCalendarKind = $state<CalendarEntryKind | null>(null);
   dropTarget = $state<{ rowKey: string; taskId: string; position: DropPosition; context: string } | null>(null);
+  navDropSurface = $state<NavSurface | null>(null);
 
+  // Overlays & modals
+  persistentMenuOpen = $state(false);
+  navEditorOpen = $state(false);
+  globalQuickAddOpen = $state(false);
+  editingCustomPageId = $state<string | null>(null);
+  detailTaskId = $state<string | null>(null);
   taskMenu = $state<MenuRequest | null>(null);
   priorityMenu = $state<MenuRequest | null>(null);
   dueDialogTaskId = $state<string | null>(null);
@@ -112,6 +180,7 @@ class AppStore {
   moveDialogTaskId = $state<string | null>(null);
   renameTagId = $state<string | null>(null);
   pendingOutlinePaste = $state<PendingOutlinePaste | null>(null);
+  pendingBoardDateDrop = $state<PendingBoardDateDrop | null>(null);
   confirmDialog = $state<ConfirmRequest | null>(null);
 
   todayYmd = $state(formatLocalYmd(new Date()));
@@ -122,26 +191,97 @@ class AppStore {
   private persistChain: Promise<void> = Promise.resolve();
   private midnightTimer: number | null = null;
   private initialized = false;
+  private reminderScheduler = new WebReminderScheduler((items) => {
+    for (const item of items) {
+      if (getNotificationPermission() === 'granted' && typeof Notification !== 'undefined') {
+        try {
+          new Notification(item.title, {
+            body: `到期提醒 · ${item.dueLabel.replace('T', ' ')}`,
+            tag: `siutracker-${item.taskId}`,
+          });
+        } catch {
+          // Ignore browser restriction when firing outside worker context.
+        }
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        M3eSnackbar.open(`提醒：${item.title}`, '查看', {
+          duration: 6000,
+          actionCallback: () => (this.detailTaskId = item.taskId),
+        });
+      }
+    }
+  });
+
+  viewConfig = $derived(this.state.viewConfig);
+  rowDisplay = $derived(this.state.viewConfig.rowDisplay);
+  createDefaults = $derived(this.state.viewConfig.createDefaults);
+
+  effectiveTheme = $derived<ThemePreference>(
+    this.localThemeOverride ?? this.state.viewConfig.theme,
+  );
+  m3eScheme = $derived<'auto' | 'light' | 'dark'>(
+    this.effectiveTheme === 'system' ? 'auto' : this.effectiveTheme,
+  );
 
   counts = $derived(countTasksByStatus(this.state.tasks));
   carriedFocusCount = $derived(this.counts.carriedFocus(this.todayYmd));
   tags = $derived(listActiveTags(this.state.tags));
 
-  zoomTask = $derived(
-    this.zoomTaskId && this.state.tasks[this.zoomTaskId]?.deletedAt === null
-      ? this.state.tasks[this.zoomTaskId]!
+  builtinRoute = $derived<BuiltinViewId | null>(
+    this.activeDest.kind === 'builtin-view' ? this.activeDest.view : null,
+  );
+
+  pinnedTargetStatus = $derived.by(() => {
+    const dest = this.activeDest;
+    if (dest.kind === 'builtin-view') return { status: 'ok' as const };
+    if (dest.kind === 'custom-page') {
+      const page = this.state.viewConfig.customPages.find((p) => p.id === dest.pageId);
+      return page
+        ? { status: 'ok' as const }
+        : { status: 'deleted' as const, fallbackKind: 'custom-page' as const, label: dest.label ?? '已删除页面' };
+    }
+    if (dest.kind === 'tag') {
+      const tag = this.state.tags[dest.tagId];
+      return tag && tag.deletedAt === null
+        ? { status: 'ok' as const }
+        : { status: 'deleted' as const, fallbackKind: 'tag' as const, label: dest.label ?? '目标已删除' };
+    }
+    const task = this.state.tasks[dest.taskId];
+    return task && task.deletedAt === null
+      ? { status: 'ok' as const }
+      : { status: 'deleted' as const, fallbackKind: 'task' as const, label: dest.label ?? '目标已删除' };
+  });
+
+  activeCustomPage = $derived.by<CustomPageConfig | null>(() => {
+    const dest = this.activeDest;
+    if (dest.kind !== 'custom-page') return null;
+    return this.state.viewConfig.customPages.find((p) => p.id === dest.pageId) ?? null;
+  });
+
+  activePinnedTag = $derived(
+    this.activeDest.kind === 'tag'
+      ? (this.state.tags[this.activeDest.tagId]?.deletedAt === null
+          ? this.state.tags[this.activeDest.tagId]!
+          : null)
       : null,
   );
+
+  zoomTask = $derived.by(() => {
+    const id = this.zoomTaskId ?? (this.activeDest.kind === 'task' ? this.activeDest.taskId : null);
+    if (!id) return null;
+    const task = this.state.tasks[id];
+    return task && task.deletedAt === null ? task : null;
+  });
 
   zoomBreadcrumb = $derived(this.zoomTask ? getBreadcrumb(this.state.tasks, this.zoomTask.id) : []);
 
   focusRows = $derived(
-    this.route === 'tasks' && this.zoomTask === null
+    this.builtinRoute === 'tasks' && this.zoomTask === null
       ? projectFocusRows(
           this.state,
           this.expandedIds,
           this.expandedDoneGroupKeys,
-          this.state.prefs.showCompleted,
+          this.state.viewConfig.showCompleted,
           this.todayYmd,
           this.nowLocalIso,
         )
@@ -154,7 +294,7 @@ class AppStore {
       rootId: this.zoomTask?.id ?? null,
       expandedIds: this.expandedIds,
       expandedDoneGroupKeys: this.expandedDoneGroupKeys,
-      showCompleted: this.state.prefs.showCompleted,
+      showCompleted: this.state.viewConfig.showCompleted,
       todayYmd: this.todayYmd,
       nowLocalIso: this.nowLocalIso,
     }),
@@ -165,7 +305,7 @@ class AppStore {
       scope: 'inbox',
       expandedIds: this.expandedIds,
       expandedDoneGroupKeys: this.expandedDoneGroupKeys,
-      showCompleted: this.state.prefs.showCompleted,
+      showCompleted: this.state.viewConfig.showCompleted,
       todayYmd: this.todayYmd,
       nowLocalIso: this.nowLocalIso,
       keyPrefix: 'inbox:',
@@ -176,38 +316,36 @@ class AppStore {
     const queue = projectInboxQueue(this.state);
     if (this.inboxSkippedIds.length === 0) return queue;
     const skipped = new Set(this.inboxSkippedIds);
-    const front = queue.filter((t) => !skipped.has(t.id));
-    const back = queue.filter((t) => skipped.has(t.id));
-    return [...front, ...back];
+    return [...queue.filter((t) => !skipped.has(t.id)), ...queue.filter((t) => skipped.has(t.id))];
   });
 
   tagGroups = $derived(
-    this.route === 'tags'
+    this.builtinRoute === 'tags'
       ? projectTagGroups(
           this.state,
           this.expandedIds,
           this.expandedDoneGroupKeys,
-          this.state.prefs.showCompleted,
+          this.state.viewConfig.showCompleted,
           this.todayYmd,
           this.nowLocalIso,
         )
       : [],
   );
 
-  trashItems = $derived(this.route === 'trash' ? projectTrashItems(this.state) : []);
+  trashItems = $derived(this.builtinRoute === 'trash' ? projectTrashItems(this.state) : []);
 
   visibleOutlineRows = $derived<ProjectedRow[]>(
     this.zoomTask !== null
       ? this.mainRows
-      : this.route === 'tasks'
+      : this.builtinRoute === 'tasks'
         ? this.mainRows
-        : this.route === 'inbox' && this.inboxMode === 'list'
+        : this.builtinRoute === 'inbox' && this.inboxMode === 'list'
           ? this.inboxRows
           : [],
   );
 
   currentLevelSort = $derived<SortField>(
-    getEffectiveSort(this.zoomTask?.id ?? null, this.state.tasks, this.state.prefs.defaultSort),
+    getEffectiveSort(this.zoomTask?.id ?? null, this.state.tasks, this.state.viewConfig.defaultSort),
   );
 
   async init(): Promise<void> {
@@ -219,9 +357,13 @@ class AppStore {
     for (const id of ui.expandedIds) this.expandedIds.add(id);
     this.expandedDoneGroupKeys.clear();
     for (const key of ui.expandedDoneGroupKeys) this.expandedDoneGroupKeys.add(key);
-    this.themeScheme = ui.themeScheme;
+    this.localThemeOverride = ui.localThemeOverride;
+    this.notificationsEnabled = ui.notificationsEnabled;
+    this.notificationPermission = getNotificationPermission();
+    this.openNavEntry(this.state.viewConfig.defaultHomeTarget);
     this.ready = true;
     this.scheduleMidnightRollover();
+    this.syncReminders();
   }
 
   dispose(): void {
@@ -229,13 +371,43 @@ class AppStore {
       window.clearTimeout(this.midnightTimer);
       this.midnightTimer = null;
     }
+    this.reminderScheduler.clear();
   }
 
   refreshClock(): void {
     const now = new Date();
     this.todayYmd = formatLocalYmd(now);
     this.nowLocalIso = formatLocalIso(now);
+    this.notificationPermission = getNotificationPermission();
     this.scheduleMidnightRollover();
+    this.syncReminders();
+  }
+
+  private syncReminders(): void {
+    this.reminderScheduler.sync(
+      this.state.tasks,
+      this.state.viewConfig.createDefaults.defaultDateReminderTime,
+      this.notificationsEnabled,
+    );
+  }
+
+  async setNotificationsEnabled(enabled: boolean): Promise<void> {
+    if (enabled) {
+      const perm = await requestNotificationPermission();
+      this.notificationPermission = perm;
+      if (perm === 'denied') {
+        M3eSnackbar.open('浏览器通知权限已被拒绝，请在站点设置中开启。', { duration: 4000 });
+        this.notificationsEnabled = false;
+        this.persistUi();
+        return;
+      }
+      if (perm === 'unsupported') {
+        M3eSnackbar.open('当前浏览器不支持系统通知，将在页面打开时通过底部提示提醒。', { duration: 4000 });
+      }
+    }
+    this.notificationsEnabled = enabled;
+    this.persistUi();
+    this.syncReminders();
   }
 
   private scheduleMidnightRollover(): void {
@@ -264,7 +436,8 @@ class AppStore {
     void saveLocalUiPrefs({
       expandedIds: [...this.expandedIds],
       expandedDoneGroupKeys: [...this.expandedDoneGroupKeys],
-      themeScheme: this.themeScheme,
+      localThemeOverride: this.localThemeOverride,
+      notificationsEnabled: this.notificationsEnabled,
     });
   }
 
@@ -273,6 +446,7 @@ class AppStore {
     if (next === prev) return;
     this.state = next;
     this.persistState(next);
+    this.syncReminders();
 
     if (undoLabel) {
       const entry = createUndoEntry(undoLabel, prev, next, generateId);
@@ -306,29 +480,97 @@ class AppStore {
     }
     this.state = result.state;
     this.persistState(result.state);
-    if (this.zoomTaskId && (!this.state.tasks[this.zoomTaskId] || this.state.tasks[this.zoomTaskId]!.deletedAt !== null)) {
+    this.syncReminders();
+    if (
+      this.zoomTaskId &&
+      (!this.state.tasks[this.zoomTaskId] || this.state.tasks[this.zoomTaskId]!.deletedAt !== null)
+    ) {
       this.zoomTaskId = null;
     }
     M3eSnackbar.open(`已撤销：${entry.label}`, { duration: 2400 });
   }
 
-  navigate(route: AppRoute): void {
-    this.route = route;
+  navigate(view: BuiltinViewId): void {
+    this.activeDest = { kind: 'builtin-view', view };
     this.zoomTaskId = null;
     this.addingChildTarget = null;
     this.editingRowKey = null;
     this.activeRowKey = null;
-    if (route === 'inbox') this.inboxSkippedIds = [];
+    this.persistentMenuOpen = false;
+    if (view === 'inbox') this.inboxSkippedIds = [];
+  }
+
+  openNavEntry(
+    entry: NavEntryRef,
+    origin?: { surface?: NavSurface; groupId?: string; entryId: string },
+  ): void {
+    if (entry.kind === 'persistent-menu') {
+      this.persistentMenuOpen = !this.persistentMenuOpen;
+      return;
+    }
+    if (entry.kind === 'action') {
+      this.persistentMenuOpen = false;
+      if (entry.action === 'quick-add') this.globalQuickAddOpen = true;
+      return;
+    }
+    this.persistentMenuOpen = false;
+    this.zoomTaskId = null;
+    this.addingChildTarget = null;
+    this.editingRowKey = null;
+    this.activeRowKey = null;
+
+    if (entry.kind === 'builtin-view') {
+      this.activeDest = { kind: 'builtin-view', view: entry.view };
+      if (entry.view === 'inbox') this.inboxSkippedIds = [];
+      return;
+    }
+    if (entry.kind === 'custom-page') {
+      this.activeDest = { kind: 'custom-page', pageId: entry.pageId, entryRef: origin, label: entry.label };
+      return;
+    }
+    if (entry.kind === 'tag') {
+      this.activeDest = { kind: 'tag', tagId: entry.tagId, entryRef: origin, label: entry.label };
+      return;
+    }
+    const resolved = resolveNavEntryTarget(entry, this.state);
+    this.activeDest = { kind: 'task', taskId: entry.taskId, entryRef: origin, label: entry.label };
+    if (resolved.status === 'ok' && resolved.isLeafTask) {
+      this.detailTaskId = entry.taskId;
+    }
+  }
+
+  isNavEntrySelected(entry: NavEntryRef): boolean {
+    if (entry.kind === 'persistent-menu') return this.persistentMenuOpen;
+    if (entry.kind === 'action') return false;
+    if (entry.kind !== this.activeDest.kind) return false;
+    if (entry.kind === 'builtin-view' && this.activeDest.kind === 'builtin-view') {
+      return entry.view === this.activeDest.view;
+    }
+    if (entry.kind === 'custom-page' && this.activeDest.kind === 'custom-page') {
+      return entry.pageId === this.activeDest.pageId;
+    }
+    if (entry.kind === 'tag' && this.activeDest.kind === 'tag') {
+      return entry.tagId === this.activeDest.tagId;
+    }
+    if (entry.kind === 'task' && this.activeDest.kind === 'task') {
+      return entry.taskId === this.activeDest.taskId;
+    }
+    return false;
   }
 
   zoomInto(taskId: string | null): void {
-    if (taskId !== null && (!this.state.tasks[taskId] || this.state.tasks[taskId]!.deletedAt !== null)) {
+    if (taskId === null) {
+      this.zoomTaskId = null;
+      if (this.activeDest.kind === 'task') {
+        this.activeDest = { kind: 'builtin-view', view: 'tasks' };
+      }
       return;
     }
-    this.zoomTaskId = taskId;
-    if (taskId !== null && this.route !== 'tasks' && this.route !== 'inbox') {
-      this.route = 'tasks';
+    if (!this.state.tasks[taskId] || this.state.tasks[taskId]!.deletedAt !== null) return;
+    if (this.activeDest.kind !== 'builtin-view' || (this.activeDest.view !== 'tasks' && this.activeDest.view !== 'inbox')) {
+      this.activeDest = { kind: 'builtin-view', view: 'tasks' };
     }
+    this.zoomTaskId = taskId;
     this.addingChildTarget = null;
     this.editingRowKey = null;
     this.activeRowKey = null;
@@ -373,22 +615,200 @@ class AppStore {
     else this.collapsedTagKeys.add(groupKey);
   }
 
-  setThemeScheme(scheme: ThemeScheme): void {
-    this.themeScheme = scheme;
+  setTheme(theme: ThemePreference): void {
+    this.localThemeOverride = theme;
     this.persistUi();
+    this.patchViewConfig({ theme });
   }
 
-  setPrefs(patch: Partial<M1ViewPrefs>): void {
-    const next = updatePrefs(this.state, patch);
-    this.commit(next);
+  patchViewConfig(patch: Partial<ViewConfig>): void {
+    this.commit(updateViewConfig(this.state, patch));
+  }
+
+  setViewConfig(next: ViewConfig): void {
+    this.commit(replaceViewConfig(this.state, next));
+  }
+
+  pinEntryToNav(surface: NavSurface, entry: NavEntryRef): void {
+    const next = addNavEntry(this.state.viewConfig, surface, entry);
+    if (next === this.state.viewConfig) {
+      M3eSnackbar.open('该入口已在导航栏中。', { duration: 2200 });
+      return;
+    }
+    this.setViewConfig(next);
+    const label = resolveNavEntryTarget(entry, this.state).label;
+    M3eSnackbar.open(`已固定「${label}」到${surface === 'desktop' ? '桌面侧栏' : '移动底栏'}`, {
+      duration: 2600,
+    });
+  }
+
+  removeEntryFromNav(surface: NavSurface, entryId: string): void {
+    this.setViewConfig(removeNavEntry(this.state.viewConfig, surface, entryId));
+  }
+
+  clearNavSurface(surface: NavSurface): void {
+    this.setViewConfig(clearNavEntries(this.state.viewConfig, surface));
+    M3eSnackbar.open('已清空可移除槽位，仍保留「更多」菜单入口。', { duration: 2800 });
+  }
+
+  moveNavSlot(surface: NavSurface, entryId: string, dir: -1 | 1): void {
+    this.setViewConfig(moveNavEntry(this.state.viewConfig, surface, entryId, dir));
+  }
+
+  resetNavSurface(surface: NavSurface): void {
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      nav: { ...this.state.viewConfig.nav, [surface]: createDefaultNav() },
+    });
+    M3eSnackbar.open(`已恢复默认${surface === 'desktop' ? '桌面侧栏' : '移动底栏'}。`, { duration: 2400 });
+  }
+
+  pinEntryToMenu(groupId: string, entry: NavEntryRef): void {
+    const next = addMenuItem(this.state.viewConfig, groupId, entry);
+    if (next === this.state.viewConfig) {
+      M3eSnackbar.open('该入口已在二级菜单中。', { duration: 2200 });
+      return;
+    }
+    this.setViewConfig(next);
+    const label = resolveNavEntryTarget(entry, this.state).label;
+    M3eSnackbar.open(`已固定「${label}」到二级菜单`, { duration: 2600 });
+  }
+
+  removeEntryFromMenu(groupId: string, entryId: string): void {
+    this.setViewConfig(removeMenuItem(this.state.viewConfig, groupId, entryId));
+  }
+
+  moveMenuEntry(groupId: string, entryId: string, dir: -1 | 1): void {
+    this.setViewConfig(moveMenuItem(this.state.viewConfig, groupId, entryId, dir));
+  }
+
+  addMenuGroup(title: string): void {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      menu: [...this.state.viewConfig.menu, { id: generateId(), title: trimmed, items: [] }],
+    });
+  }
+
+  renameMenuGroup(groupId: string, title: string): void {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      menu: this.state.viewConfig.menu.map((g) => (g.id === groupId ? { ...g, title: trimmed } : g)),
+    });
+  }
+
+  deleteMenuGroup(groupId: string): void {
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      menu: this.state.viewConfig.menu.filter((g) => g.id !== groupId),
+    });
+  }
+
+  resetMenuGroups(): void {
+    this.setViewConfig({ ...this.state.viewConfig, menu: createDefaultMenu() });
+    M3eSnackbar.open('已恢复默认二级菜单。', { duration: 2400 });
+  }
+
+  resetRowDisplay(): void {
+    this.setViewConfig({ ...this.state.viewConfig, rowDisplay: createDefaultRowDisplay() });
+  }
+
+  toggleRowField(field: RowFieldKey, visible: boolean): void {
+    this.patchViewConfig({
+      rowDisplay: {
+        ...this.state.viewConfig.rowDisplay,
+        visibleFields: { ...this.state.viewConfig.rowDisplay.visibleFields, [field]: visible },
+      },
+    });
+  }
+
+  reorderRowField(field: RowFieldKey, dir: -1 | 1): void {
+    this.setViewConfig(moveRowField(this.state.viewConfig, field, dir));
+  }
+
+  resetAllViewConfig(): void {
+    const preservedRecent = this.state.viewConfig.recentTargets;
+    const preservedPages = this.state.viewConfig.customPages;
+    this.setViewConfig({
+      ...createDefaultViewConfig(),
+      recentTargets: preservedRecent,
+      customPages: preservedPages,
+    });
+    this.localThemeOverride = null;
+    this.persistUi();
+    this.persistentMenuOpen = false;
+    M3eSnackbar.open('已恢复默认导航、菜单与显示设置（自定义页面已保留）。', { duration: 3200 });
+  }
+
+  createCustomPage(title: string): string | null {
+    const trimmed = title.trim();
+    if (!trimmed) return null;
+    const page: CustomPageConfig = {
+      id: generateId(),
+      title: trimmed,
+      icon: 'dashboard',
+      sections: [
+        {
+          id: generateId(),
+          title: '全部活跃待办',
+          source: { kind: 'all-active' },
+          filter: {},
+          presentation: 'list',
+          sort: 'manual',
+        },
+      ],
+    };
+    const nextCfg: ViewConfig = addMenuItem(
+      { ...this.state.viewConfig, customPages: [...this.state.viewConfig.customPages, page] },
+      this.state.viewConfig.menu[0]?.id ?? 'group-views',
+      { id: generateId(), kind: 'custom-page', pageId: page.id, label: page.title },
+    );
+    this.setViewConfig(nextCfg);
+    this.activeDest = { kind: 'custom-page', pageId: page.id, label: page.title };
+    this.editingCustomPageId = page.id;
+    this.persistentMenuOpen = false;
+    return page.id;
+  }
+
+  updateCustomPage(pageId: string, updater: (page: CustomPageConfig) => CustomPageConfig): void {
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      customPages: this.state.viewConfig.customPages.map((p) => (p.id === pageId ? updater(p) : p)),
+    });
+  }
+
+  addSectionToPage(pageId: string, section: PageSectionConfig): void {
+    this.updateCustomPage(pageId, (p) => ({ ...p, sections: [...p.sections, section] }));
+  }
+
+  deleteCustomPage(pageId: string): void {
+    this.setViewConfig({
+      ...this.state.viewConfig,
+      customPages: this.state.viewConfig.customPages.filter((p) => p.id !== pageId),
+    });
+    if (this.editingCustomPageId === pageId) this.editingCustomPageId = null;
+  }
+
+  detachDeletedActiveDestination(): void {
+    const dest = this.activeDest;
+    if (dest.kind === 'builtin-view') return;
+    if (dest.entryRef?.surface) {
+      this.removeEntryFromNav(dest.entryRef.surface, dest.entryRef.entryId);
+    } else if (dest.entryRef?.groupId) {
+      this.removeEntryFromMenu(dest.entryRef.groupId, dest.entryRef.entryId);
+    }
+    this.navigate('tasks');
   }
 
   setCurrentLevelSort(sortField: SortField): void {
     if (this.zoomTask) {
-      const override = sortField === this.state.prefs.defaultSort ? null : sortField;
+      const override = sortField === this.state.viewConfig.defaultSort ? null : sortField;
       this.patchTask(this.zoomTask.id, { childSortOverride: override });
     } else {
-      this.setPrefs({ defaultSort: sortField });
+      this.patchViewConfig({ defaultSort: sortField });
     }
   }
 
@@ -400,6 +820,15 @@ class AppStore {
     }
     this.commit(res.state, `添加「${res.task.title}」`);
     return res.task.id;
+  }
+
+  ensureTagsByNames(names: readonly string[]): string[] {
+    const ids: string[] = [];
+    for (const name of names) {
+      const id = this.addTag(name);
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
   }
 
   confirmOutlinePaste(): void {
@@ -419,7 +848,7 @@ class AppStore {
     for (const cid of createdIds) {
       if (Object.values(state.tasks).some((t) => t.parentId === cid)) {
         this.expandedIds.add(cid);
-        if (this.route === 'inbox') this.expandedIds.add(`inbox:${cid}`);
+        if (this.builtinRoute === 'inbox') this.expandedIds.add(`inbox:${cid}`);
       }
     }
     this.persistUi();
@@ -473,12 +902,24 @@ class AppStore {
     this.commit(next, '调整焦点顺序');
   }
 
-  toggleDone(id: string): void {
+  toggleDone(id: string, options?: { stopRecurrence?: boolean }): void {
     const task = this.state.tasks[id];
     if (!task) return;
     const prev = this.state;
-    const result = toggleTaskDone(prev, id, this.nowIso());
-    const label = task.status !== 'done' ? `已完成「${task.title}」` : `已重新打开「${task.title}」`;
+    const now = this.nowIso();
+    const result = toggleTaskDone(prev, id, now, this.todayYmd, options);
+
+    if (result.repeatedNextDate) {
+      const label = `「${task.title}」已推进至 ${formatShortDate(result.repeatedNextDate, this.todayYmd)}`;
+      this.commit(result.state, label, true);
+      return;
+    }
+
+    const label = options?.stopRecurrence
+      ? `已停止重复并完成「${task.title}」`
+      : task.status !== 'done'
+        ? `已完成「${task.title}」`
+        : `已重新打开「${task.title}」`;
 
     if (result.allSiblingsDoneParentId) {
       const parentId = result.allSiblingsDoneParentId;
@@ -509,7 +950,7 @@ class AppStore {
     const res = moveTask(this.state, id, newParentId, options, this.nowIso());
     if (!res.ok) {
       if (res.reason === 'AUTO_SORT_ACTIVE') {
-        const sort = getEffectiveSort(newParentId, this.state.tasks, this.state.prefs.defaultSort);
+        const sort = getEffectiveSort(newParentId, this.state.tasks, this.state.viewConfig.defaultSort);
         M3eSnackbar.open(
           `当前层级按${SORT_LABELS[sort]}自动排序，切换为手动排序后可手排（置顶项除外）。`,
           { duration: 3600 },
@@ -524,6 +965,38 @@ class AppStore {
     }
     this.commit(res.state, `移动「${task.title}」`, task.parentId !== newParentId);
     return true;
+  }
+
+  dropOnBoard(drop: BoardDropInput): void {
+    const res = applyBoardDrop(this.state, drop, this.nowIso(), this.todayYmd);
+    if (!res.ok) {
+      if (res.reason === 'NEEDS_DATE_PICK') {
+        this.pendingBoardDateDrop = { drop, suggestedYmd: res.suggestedYmd, bucket: res.bucket };
+      } else if (res.reason === 'CYCLE') {
+        M3eSnackbar.open('不能将待办移动到自身或其子项列下。', { duration: 3000 });
+      }
+      return;
+    }
+    this.commit(res.state, res.label, true);
+  }
+
+  confirmPendingBoardDateDrop(explicitDateYmd: string): void {
+    const pending = this.pendingBoardDateDrop;
+    this.pendingBoardDateDrop = null;
+    if (!pending) return;
+    this.dropOnBoard({ ...pending.drop, explicitDateYmd });
+  }
+
+  rescheduleOnCalendar(taskId: string, entryKind: CalendarEntryKind, targetYmd: string): void {
+    const task = this.state.tasks[taskId];
+    if (!task) return;
+    const next = rescheduleCalendarEntry(this.state, taskId, entryKind, targetYmd, this.nowIso(), this.todayYmd);
+    if (next === this.state) return;
+    const label =
+      entryKind === 'due-marker'
+        ? `已将「${task.title}」截止改至 ${formatShortDate(targetYmd, this.todayYmd)}`
+        : `已将「${task.title}」计划改至 ${formatShortDate(targetYmd, this.todayYmd)}`;
+    this.commit(next, label, true);
   }
 
   triage(id: string, destination: { parentId: string | null; addTagId?: string }, label: string): void {
@@ -584,6 +1057,7 @@ class AppStore {
     if (this.zoomTaskId === id || (this.zoomTaskId && next.tasks[this.zoomTaskId]?.deletedAt !== null)) {
       this.zoomTaskId = null;
     }
+    if (this.detailTaskId === id) this.detailTaskId = null;
     this.commit(next, `已移入回收站「${task.title}」`, true);
   }
 
@@ -604,6 +1078,7 @@ class AppStore {
       onConfirm: () => {
         this.state = purgeTask(this.state, id);
         this.persistState(this.state);
+        this.syncReminders();
         M3eSnackbar.open('已彻底删除。', { duration: 2400 });
       },
     };
@@ -618,6 +1093,7 @@ class AppStore {
       onConfirm: () => {
         this.state = emptyTrash(this.state);
         this.persistState(this.state);
+        this.syncReminders();
         M3eSnackbar.open('回收站已清空。', { duration: 2400 });
       },
     };
@@ -662,9 +1138,11 @@ class AppStore {
     this.undoStack = [];
     this.state = parsed.state;
     this.zoomTaskId = null;
+    this.detailTaskId = null;
     this.addingChildTarget = null;
     this.editingRowKey = null;
     this.persistState(parsed.state);
+    this.syncReminders();
     M3eSnackbar.open('已从备份恢复全部数据。', { duration: 3500 });
     return { ok: true };
   }
@@ -686,7 +1164,10 @@ class AppStore {
   endDrag(): void {
     this.draggingTaskId = null;
     this.draggingContext = null;
+    this.draggingBoardColId = null;
+    this.draggingCalendarKind = null;
     this.dropTarget = null;
+    this.navDropSurface = null;
   }
 }
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { ProjectedRow } from '@siutracker/core';
+  import type { ProjectedRow, RowDisplayOverride } from '@siutracker/core';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
   import QuickAdd from './QuickAdd.svelte';
@@ -9,9 +9,19 @@
     rows: readonly ProjectedRow[];
     context: string;
     keyPrefix?: string;
+    boardColumnId?: string;
+    rowDisplayOverride?: RowDisplayOverride;
+    onOpenBoardMove?: (taskId: string, anchor: HTMLElement) => void;
   }
 
-  let { rows, context, keyPrefix = '' }: Props = $props();
+  let {
+    rows,
+    context,
+    keyPrefix = '',
+    boardColumnId,
+    rowDisplayOverride,
+    onOpenBoardMove,
+  }: Props = $props();
 </script>
 
 <div class="tree-list" role="list">
@@ -28,7 +38,7 @@
         </m3e-button>
       </div>
     {:else}
-      <TaskRow {row} {context} {keyPrefix} />
+      <TaskRow {row} {context} {keyPrefix} {boardColumnId} {rowDisplayOverride} {onOpenBoardMove} />
       {#if store.addingChildTarget?.parentId === row.task.id && store.addingChildTarget.context === context}
         <div class="inline-child-wrap" style={`--depth: ${row.depth};`}>
           <QuickAdd

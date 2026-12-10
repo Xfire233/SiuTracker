@@ -12,12 +12,12 @@ import type {
   TrashRootItem,
 } from './types';
 
-interface TreeIndex {
+export interface TreeIndex {
   childrenByParent: Map<string | null, Task[]>;
   undoneDescendantMemo: Map<string, boolean>;
 }
 
-function buildTreeIndex(tasks: Readonly<Record<string, Task>>): TreeIndex {
+export function buildTreeIndex(tasks: Readonly<Record<string, Task>>): TreeIndex {
   const childrenByParent = new Map<string | null, Task[]>();
   for (const task of Object.values(tasks)) {
     if (task.deletedAt !== null) continue;
@@ -90,7 +90,7 @@ function sortDoneSiblings(items: readonly Task[]): Task[] {
   });
 }
 
-function makeTaskRow(
+export function makeTaskRow(
   task: Task,
   rowKeyPrefix: string,
   depth: number,
@@ -141,7 +141,7 @@ export interface ProjectTreeOptions {
   keyPrefix?: string;
 }
 
-function appendChildren(
+export function appendChildren(
   out: ProjectedRow[],
   parentId: string | null,
   siblings: readonly Task[],
@@ -155,7 +155,7 @@ function appendChildren(
   todayYmd: string,
   nowLocalIso: string,
 ): void {
-  const effectiveSort = getEffectiveSort(parentId, state.tasks, state.prefs.defaultSort);
+  const effectiveSort = getEffectiveSort(parentId, state.tasks, state.viewConfig.defaultSort);
   const activeOrContext: Task[] = [];
   const pureDone: Task[] = [];
 
@@ -366,7 +366,7 @@ export function projectTagGroups(
   const groups: ProjectedTagGroup[] = [];
 
   const buildGroupRows = (matched: Task[], keyPrefix: string): ProjectedRow[] => {
-    const sorted = sortUndoneSiblings(matched, state.prefs.defaultSort, state.tasks);
+    const sorted = sortUndoneSiblings(matched, state.viewConfig.defaultSort, state.tasks);
     const out: ProjectedRow[] = [];
     for (const item of sorted) {
       const children = index.childrenByParent.get(item.id) ?? [];
@@ -379,7 +379,7 @@ export function projectTagGroups(
           isExpanded && children.length > 0,
           false,
           true,
-          state.prefs.defaultSort,
+          state.viewConfig.defaultSort,
           index,
           state.tasks,
           todayYmd,

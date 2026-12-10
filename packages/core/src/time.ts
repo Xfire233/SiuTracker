@@ -10,6 +10,80 @@ export function formatLocalIso(date: Date): string {
   return `${formatLocalYmd(date)}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
+export function parseYmd(ymd: string): { year: number; month: number; day: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.slice(0, 10));
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12) return null;
+  const maxDay = daysInMonth(year, month);
+  if (day < 1 || day > maxDay) return null;
+  return { year, month, day };
+}
+
+export function buildYmd(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+}
+
+export function daysInMonth(year: number, month: number): number {
+  return new Date(year, month, 0).getDate();
+}
+
+export function addDaysYmd(baseYmd: string, deltaDays: number): string {
+  const parts = parseYmd(baseYmd);
+  if (!parts) return baseYmd.slice(0, 10);
+  const d = new Date(parts.year, parts.month - 1, parts.day + deltaDays);
+  return formatLocalYmd(d);
+}
+
+export function diffDaysYmd(fromYmd: string, toYmd: string): number {
+  const a = parseYmd(fromYmd);
+  const b = parseYmd(toYmd);
+  if (!a || !b) return 0;
+  const utcA = Date.UTC(a.year, a.month - 1, a.day);
+  const utcB = Date.UTC(b.year, b.month - 1, b.day);
+  return Math.round((utcB - utcA) / 86_400_000);
+}
+
+/** 0 = Sunday .. 6 = Saturday in local calendar semantics. */
+export function weekdayOfYmd(ymd: string): number {
+  const p = parseYmd(ymd);
+  if (!p) return 0;
+  return new Date(p.year, p.month - 1, p.day).getDay();
+}
+
+/** Monday-start week anchor YYYY-MM-DD containing `ymd`. */
+export function startOfWeekYmd(ymd: string): string {
+  const dow = weekdayOfYmd(ymd);
+  const offset = dow === 0 ? -6 : 1 - dow;
+  return addDaysYmd(ymd, offset);
+}
+
+export function extractTimeHm(value: string | null, hasTime: boolean): string | null {
+  if (!value || !hasTime || value.length < 16) return null;
+  const hm = value.slice(11, 16);
+  return /^\d{2}:\d{2}$/.test(hm) ? hm : null;
+}
+
+export function combineDateAndTime(ymd: string, timeHm: string | null): string {
+  return timeHm ? `${ymd.slice(0, 10)}T${timeHm}` : ymd.slice(0, 10);
+}
+
+export function addMinutesToLocalIso(startIso: string, minutes: number): string {
+  const parts = parseYmd(startIso);
+  if (!parts) return startIso;
+  const hm = extractTimeHm(startIso, startIso.length >= 16) ?? '00:00';
+  const [h, min] = hm.split(':').map(Number);
+  const d = new Date(parts.year, parts.month - 1, parts.day, h!, min! + minutes, 0, 0);
+  return `${formatLocalYmd(d)}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function shiftLocalValueByDays(value: string, hasTime: boolean, deltaDays: number): string {
+  const nextYmd = addDaysYmd(value.slice(0, 10), deltaDays);
+  return combineDateAndTime(nextYmd, extractTimeHm(value, hasTime));
+}
+
 export function resolveDue(
   task: Pick<Task, 'dueAt' | 'dueHasTime' | 'clearDue' | 'scheduledAt' | 'scheduledEndAt' | 'scheduledHasTime'>,
 ): ResolvedDue | null {

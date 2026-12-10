@@ -1,4 +1,12 @@
-import type { EffectivePriority, ExplicitPriority, SortField } from '@siutracker/core';
+import type {
+  BoardDimension,
+  CalendarMode,
+  EffectivePriority,
+  ExplicitPriority,
+  ListDensity,
+  RowFieldKey,
+  SortField,
+} from '@siutracker/core';
 import type { IconName } from './icons';
 
 export interface PriorityMeta {
@@ -28,4 +36,35 @@ export const SORT_LABELS: Record<SortField, string> = {
   manual: '手动排序',
   priority: '优先级',
   due: '截止日期',
+};
+
+export const ROW_FIELD_LABELS: Record<RowFieldKey, string> = {
+  pin: '置顶图标',
+  progress: '子项进度',
+  priority: '优先级标签',
+  scheduled: '计划时间',
+  due: '截止时间',
+  recurrence: '重复周期',
+  tags: '标签',
+  note: '备注摘要',
+};
+
+export const DENSITY_LABELS: Record<ListDensity, string> = {
+  compact: '紧凑',
+  standard: '标准',
+  comfortable: '宽松',
+};
+
+export const BOARD_DIMENSION_LABELS: Record<BoardDimension, string> = {
+  priority: '优先级',
+  tag: '标签',
+  'due-bucket': '截止日期',
+  parent: '父项子列',
+};
+
+export const CALENDAR_MODE_LABELS: Record<CalendarMode, string> = {
+  month: '月',
+  week: '周',
+  day: '日',
+  agenda: '议程',
 };

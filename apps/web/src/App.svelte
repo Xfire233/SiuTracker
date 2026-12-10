@@ -1,7 +1,14 @@
 <script lang="ts">
-  import type { SortField } from '@siutracker/core';
+  import {
+    BUILTIN_VIEW_META,
+    projectFilteredTasks,
+    resolveNavEntryTarget,
+    type NavSurface,
+    type SortField,
+  } from '@siutracker/core';
   import type { M3eMenuElement } from '@m3e/web/menu';
   import { onMount } from 'svelte';
+  import DeletedTargetView from './components/DeletedTargetView.svelte';
   import Icon from './components/Icon.svelte';
   import InboxView from './components/InboxView.svelte';
   import Overlays from './components/Overlays.svelte';
@@ -10,33 +17,65 @@
   import TagsView from './components/TagsView.svelte';
   import TrashView from './components/TrashView.svelte';
   import TreeList from './components/TreeList.svelte';
-  import type { IconName } from './lib/icons';
+  import { asIconName } from './lib/icons';
   import { SORT_LABELS } from './lib/priorityMeta';
-  import { store, type AppRoute } from './lib/store.svelte';
+  import { generateId, store } from './lib/store.svelte';
+
+  // Cached lazy chunks for secondary M2 views so default home transfer stays minimal.
+  let boardModulePromise: Promise<typeof import('./components/BoardView.svelte')> | null = null;
+  let calendarModulePromise: Promise<typeof import('./components/CalendarView.svelte')> | null = null;
+  let searchModulePromise: Promise<typeof import('./components/SearchView.svelte')> | null = null;
+  let customPageModulePromise: Promise<typeof import('./components/CustomPageView.svelte')> | null = null;
+
+  const loadBoard = () => (boardModulePromise ??= import('./components/BoardView.svelte'));
+  const loadCalendar = () => (calendarModulePromise ??= import('./components/CalendarView.svelte'));
+  const loadSearch = () => (searchModulePromise ??= import('./components/SearchView.svelte'));
+  const loadCustomPage = () => (customPageModulePromise ??= import('./components/CustomPageView.svelte'));
 
   let sortMenuEl = $state<M3eMenuElement | null>(null);
 
-  const NAV_ITEMS: readonly { route: AppRoute; label: string; icon: IconName }[] = [
-    { route: 'tasks', label: '待办', icon: 'checklist' },
-    { route: 'inbox', label: '收集箱', icon: 'inbox' },
-    { route: 'tags', label: '标签', icon: 'label' },
-    { route: 'trash', label: '回收站', icon: 'delete' },
-    { route: 'settings', label: '设置', icon: 'settings' },
-  ];
-
-  const ROUTE_TITLES: Record<AppRoute, string> = {
-    tasks: '待办',
-    inbox: '收集箱',
-    tags: '标签',
-    trash: '回收站',
-    settings: '设置',
-  };
-
   let supportsTreeToolbar = $derived(
-    store.zoomTask !== null ||
-      store.route === 'tasks' ||
-      (store.route === 'inbox' && store.inboxMode === 'list'),
+    store.pinnedTargetStatus.status === 'ok' &&
+      (store.zoomTask !== null ||
+        store.builtinRoute === 'tasks' ||
+        (store.builtinRoute === 'inbox' && store.inboxMode === 'list')),
   );
+
+  let isWideView = $derived(
+    store.pinnedTargetStatus.status === 'ok' &&
+      (store.builtinRoute === 'board' ||
+        store.builtinRoute === 'calendar' ||
+        store.activeCustomPage !== null),
+  );
+
+  let pinnedTagProjection = $derived(
+    store.activePinnedTag
+      ? projectFilteredTasks(store.state, {
+          source: { kind: 'tag', tagId: store.activePinnedTag.id },
+          filter: {},
+          sortField: store.viewConfig.defaultSort,
+          expandedIds: store.expandedIds,
+          expandedDoneGroupKeys: store.expandedDoneGroupKeys,
+          showCompleted: store.viewConfig.showCompleted,
+          todayYmd: store.todayYmd,
+          nowLocalIso: store.nowLocalIso,
+          keyPrefix: `pinned-tag:${store.activePinnedTag.id}:`,
+        })
+      : null,
+  );
+
+  let mobileItemWidth = $derived(
+    Math.max(48, Math.min(88, Math.floor(360 / Math.max(1, store.viewConfig.nav.mobile.length)))),
+  );
+
+  let headerTitle = $derived.by(() => {
+    if (store.pinnedTargetStatus.status === 'deleted') return store.pinnedTargetStatus.label;
+    if (store.zoomTask) return store.zoomTask.title;
+    if (store.activeCustomPage) return store.activeCustomPage.title;
+    if (store.activePinnedTag) return `#${store.activePinnedTag.name}`;
+    if (store.builtinRoute) return BUILTIN_VIEW_META[store.builtinRoute].label;
+    return '待办';
+  });
 
   function isEditableElement(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
@@ -46,13 +85,46 @@
 
   function hasOpenDialog(): boolean {
     return (
+      store.persistentMenuOpen ||
+      store.navEditorOpen ||
+      store.globalQuickAddOpen ||
+      store.editingCustomPageId !== null ||
+      store.detailTaskId !== null ||
       store.dueDialogTaskId !== null ||
       store.tagDialogTaskId !== null ||
       store.moveDialogTaskId !== null ||
       store.renameTagId !== null ||
       store.pendingOutlinePaste !== null ||
+      store.pendingBoardDateDrop !== null ||
       store.confirmDialog !== null
     );
+  }
+
+  function handleNavDragOver(e: DragEvent, surface: NavSurface): void {
+    const taskId = store.draggingTaskId || e.dataTransfer?.getData('application/x-siutracker-task');
+    if (!taskId && !e.dataTransfer?.types.includes('application/x-siutracker-task')) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'link';
+    store.navDropSurface = surface;
+  }
+
+  function handleNavDrop(e: DragEvent, surface: NavSurface): void {
+    const taskId =
+      store.draggingTaskId ||
+      e.dataTransfer?.getData('application/x-siutracker-task') ||
+      e.dataTransfer?.getData('text/plain');
+    store.navDropSurface = null;
+    if (!taskId) return;
+    const task = store.state.tasks[taskId];
+    if (!task || task.deletedAt !== null) return;
+    e.preventDefault();
+    store.endDrag();
+    store.pinEntryToNav(surface, {
+      id: generateId(),
+      kind: 'task',
+      taskId: task.id,
+      label: task.title,
+    });
   }
 
   function handleGlobalKeydown(e: KeyboardEvent): void {
@@ -79,7 +151,7 @@
     let idx = taskRows.findIndex((r) => r.rowKey === store.activeRowKey);
     if (idx === -1) idx = 0;
     const active = taskRows[idx]!;
-    const keyPrefix = store.route === 'inbox' && store.zoomTask === null ? 'inbox:' : '';
+    const keyPrefix = store.builtinRoute === 'inbox' && store.zoomTask === null ? 'inbox:' : '';
 
     if (e.key === 'ArrowDown' && !e.altKey) {
       e.preventDefault();
@@ -132,7 +204,7 @@
   }
 
   $effect(() => {
-    document.documentElement.dataset.scheme = store.themeScheme;
+    document.documentElement.dataset.scheme = store.m3eScheme;
   });
 
   onMount(() => {
@@ -152,31 +224,47 @@
 
 <m3e-theme
   class="theme-root"
-  data-scheme={store.themeScheme}
+  data-scheme={store.m3eScheme}
   color="#2A6558"
-  scheme={store.themeScheme}
+  scheme={store.m3eScheme}
   variant="tonal-spot"
   motion="expressive"
 >
   <div class="app-shell">
-    <!-- Desktop navigation rail -->
-    <aside class="rail-wrap" aria-label="主导航">
+    <!-- Desktop navigation rail (drop any task to pin) -->
+    <aside
+      class="rail-wrap"
+      class:nav-drop-active={store.navDropSurface === 'desktop'}
+      aria-label="主导航"
+      ondragover={(e) => handleNavDragOver(e, 'desktop')}
+      ondragleave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null) && store.navDropSurface === 'desktop') {
+          store.navDropSurface = null;
+        }
+      }}
+      ondrop={(e) => handleNavDrop(e, 'desktop')}
+    >
       <div class="brand-mark" title="SiuTracker">
         <img src="/icon.svg" alt="SiuTracker" width="36" height="36" />
       </div>
       <m3e-nav-rail class="rail-nav" mode="compact">
-        {#each NAV_ITEMS as item (item.route)}
+        {#each store.viewConfig.nav.desktop as entry (entry.id)}
+          {@const resolved = resolveNavEntryTarget(entry, store.state)}
           <m3e-nav-item
-            use:syncSelected={store.route === item.route}
-            onclick={() => store.navigate(item.route)}
+            use:syncSelected={store.isNavEntrySelected(entry)}
+            data-nav-entry={entry.id}
+            data-nav-kind={entry.kind}
+            onclick={() => store.openNavEntry(entry, { surface: 'desktop', entryId: entry.id })}
           >
             <span slot="icon" class="nav-icon-box">
-              <Icon name={item.icon} size={22} />
-              {#if item.route === 'inbox' && store.counts.inboxRoots > 0}
+              <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
+              {#if entry.kind === 'builtin-view' && entry.view === 'inbox' && store.counts.inboxRoots > 0}
                 <m3e-badge class="nav-count-badge" size="medium">{store.counts.inboxRoots}</m3e-badge>
               {/if}
             </span>
-            {item.label}
+            <span class="nav-label-clip">
+              {resolved.status === 'deleted' ? '已删除' : resolved.label}
+            </span>
           </m3e-nav-item>
         {/each}
       </m3e-nav-rail>
@@ -199,7 +287,7 @@
             {#if store.zoomTask}
               <nav class="breadcrumb-line" aria-label="路径">
                 <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(null)}>
-                  {store.route === 'inbox' ? '收集箱' : '待办'}
+                  {store.builtinRoute === 'inbox' ? '收集箱' : '待办'}
                 </m3e-button>
                 {#each store.zoomBreadcrumb as crumb (crumb.id)}
                   <span class="crumb-sep">/</span>
@@ -208,27 +296,46 @@
                   </m3e-button>
                 {/each}
               </nav>
-              <h1 class="page-title">{store.zoomTask.title}</h1>
-            {:else}
-              <h1 class="page-title">
-                {ROUTE_TITLES[store.route]}
-                {#if store.route === 'tasks' && store.counts.active > 0}
-                  <span class="title-count">{store.counts.active}</span>
-                {:else if store.route === 'inbox' && store.counts.inboxRoots > 0}
-                  <span class="title-count">{store.counts.inboxRoots}</span>
-                {/if}
-              </h1>
             {/if}
+            <h1 class="page-title">
+              {headerTitle}
+              {#if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0}
+                <span class="title-count">{store.counts.active}</span>
+              {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0}
+                <span class="title-count">{store.counts.inboxRoots}</span>
+              {/if}
+            </h1>
           </div>
         </div>
 
         <div class="header-actions">
-          {#if store.route === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && store.inboxMode === 'list'}
-            <m3e-button
-              variant="filled"
-              size="small"
-              onclick={() => store.setInboxMode('process')}
+          {#if store.zoomTask}
+            <m3e-icon-button
+              aria-label="查看待办详情与备注"
+              title="详情、计划与重复"
+              onclick={() => {
+                if (store.zoomTask) store.detailTaskId = store.zoomTask.id;
+              }}
             >
+              <Icon name="notes" size={20} />
+            </m3e-icon-button>
+          {/if}
+
+          {#if store.activeCustomPage}
+            <m3e-button
+              variant="outlined"
+              size="small"
+              onclick={() => {
+                if (store.activeCustomPage) store.editingCustomPageId = store.activeCustomPage.id;
+              }}
+            >
+              <Icon slot="icon" name="tune" size={18} />
+              编辑页面
+            </m3e-button>
+          {/if}
+
+          {#if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && store.inboxMode === 'list'}
+            <m3e-button variant="filled" size="small" onclick={() => store.setInboxMode('process')}>
               <Icon slot="icon" name="playArrow" size={18} />
               开始整理 ({store.counts.inboxRoots})
             </m3e-button>
@@ -254,15 +361,15 @@
             </m3e-icon-button>
 
             <m3e-icon-button
-              aria-label={store.state.prefs.showCompleted ? '隐藏已完成' : '显示已完成'}
-              title={store.state.prefs.showCompleted ? '隐藏已完成' : '显示已完成'}
-              onclick={() => store.setPrefs({ showCompleted: !store.state.prefs.showCompleted })}
+              aria-label={store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
+              title={store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
+              onclick={() => store.patchViewConfig({ showCompleted: !store.viewConfig.showCompleted })}
             >
-              <Icon name={store.state.prefs.showCompleted ? 'visibility' : 'visibilityOff'} size={20} />
+              <Icon name={store.viewConfig.showCompleted ? 'visibility' : 'visibilityOff'} size={20} />
             </m3e-icon-button>
           {/if}
 
-          {#if store.route === 'trash' && store.trashItems.length > 0}
+          {#if store.builtinRoute === 'trash' && store.trashItems.length > 0}
             <m3e-button variant="outlined" size="small" onclick={() => store.requestEmptyTrash()}>
               <Icon slot="icon" name="deleteForever" size={18} />
               清空回收站
@@ -272,11 +379,18 @@
       </header>
 
       <div class="scroll-body">
-        <div class="content-column">
+        <div class="content-column" class:wide={isWideView}>
           {#if !store.ready}
             <div class="empty-state" aria-busy="true">
               <p class="empty-hint">正在读取本地待办…</p>
             </div>
+          {:else if store.pinnedTargetStatus.status === 'deleted'}
+            <DeletedTargetView
+              label={store.pinnedTargetStatus.label}
+              fallbackKind={store.pinnedTargetStatus.fallbackKind}
+              canDetach={store.activeDest.kind !== 'builtin-view' && Boolean(store.activeDest.entryRef)}
+              onDetach={() => store.detachDeletedActiveDestination()}
+            />
           {:else}
             {#if store.outlineMode && supportsTreeToolbar}
               <div class="outline-bar" role="status">
@@ -309,8 +423,33 @@
                   <p class="empty-hint">直接输入即可在此项下无限拆分。</p>
                 </div>
               {/if}
-            {:else if store.route === 'tasks'}
-              <QuickAdd status="active" placeholder="添加待办，回车连续录入…" />
+            {:else if store.activeCustomPage}
+              {@const currentPage = store.activeCustomPage}
+              {#await loadCustomPage()}
+                <div class="empty-state"><p class="empty-hint">加载中…</p></div>
+              {:then mod}
+                <mod.default page={currentPage} />
+              {/await}
+            {:else if store.activePinnedTag && pinnedTagProjection}
+              <QuickAdd
+                status="active"
+                tagIds={[store.activePinnedTag.id]}
+                placeholder={`添加带 #${store.activePinnedTag.name} 的待办…`}
+              />
+              {#if pinnedTagProjection.rows.length > 0}
+                <TreeList
+                  rows={pinnedTagProjection.rows}
+                  context={`pinned-tag:${store.activePinnedTag.id}`}
+                  keyPrefix={`pinned-tag:${store.activePinnedTag.id}:`}
+                />
+              {:else}
+                <div class="empty-state">
+                  <Icon name="label" size={32} />
+                  <p class="empty-title">暂无待办</p>
+                </div>
+              {/if}
+            {:else if store.builtinRoute === 'tasks'}
+              <QuickAdd status="active" />
 
               {#if store.focusRows.length > 0}
                 <section class="focus-band" aria-label="今日焦点">
@@ -334,7 +473,7 @@
                           size="extra-small"
                           onclick={() => store.clearFocusItems('carried')}
                         >
-                          清理延期 ({store.carriedFocusCount})
+                          清理延续 ({store.carriedFocusCount})
                         </m3e-button>
                       {/if}
                       <m3e-button
@@ -358,16 +497,34 @@
                 <div class="empty-state">
                   <Icon name="checklist" size={32} />
                   <p class="empty-title">待办列表为空</p>
-                  <p class="empty-hint">在上方输入第一条任务，或按缩进粘贴多行清单自动拆树。</p>
+                  <p class="empty-hint">直接输入任务（支持 @明天 !高 #标签），或粘贴多行大纲自动拆树。</p>
                 </div>
               {/if}
-            {:else if store.route === 'inbox'}
+            {:else if store.builtinRoute === 'inbox'}
               <InboxView />
-            {:else if store.route === 'tags'}
+            {:else if store.builtinRoute === 'tags'}
               <TagsView />
-            {:else if store.route === 'trash'}
+            {:else if store.builtinRoute === 'board'}
+              {#await loadBoard()}
+                <div class="empty-state"><p class="empty-hint">加载看板…</p></div>
+              {:then mod}
+                <mod.default />
+              {/await}
+            {:else if store.builtinRoute === 'calendar'}
+              {#await loadCalendar()}
+                <div class="empty-state"><p class="empty-hint">加载日历…</p></div>
+              {:then mod}
+                <mod.default />
+              {/await}
+            {:else if store.builtinRoute === 'search'}
+              {#await loadSearch()}
+                <div class="empty-state"><p class="empty-hint">加载搜索…</p></div>
+              {:then mod}
+                <mod.default />
+              {/await}
+            {:else if store.builtinRoute === 'trash'}
               <TrashView />
-            {:else if store.route === 'settings'}
+            {:else if store.builtinRoute === 'settings'}
               <SettingsView />
             {/if}
           {/if}
@@ -375,21 +532,41 @@
       </div>
     </main>
 
-    <!-- Mobile bottom navigation bar -->
-    <nav class="bottom-nav-wrap" aria-label="底部导航">
-      <m3e-nav-bar class="bottom-nav" mode="compact">
-        {#each NAV_ITEMS as item (item.route)}
+    <!-- Mobile bottom navigation bar (drop any task to pin) -->
+    <nav
+      class="bottom-nav-wrap"
+      class:nav-drop-active={store.navDropSurface === 'mobile'}
+      aria-label="底部导航"
+      ondragover={(e) => handleNavDragOver(e, 'mobile')}
+      ondragleave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null) && store.navDropSurface === 'mobile') {
+          store.navDropSurface = null;
+        }
+      }}
+      ondrop={(e) => handleNavDrop(e, 'mobile')}
+    >
+      <m3e-nav-bar
+        class="bottom-nav"
+        style={`--m3e-nav-bar-vertical-item-width: ${mobileItemWidth}px;`}
+        mode="compact"
+      >
+        {#each store.viewConfig.nav.mobile as entry (entry.id)}
+          {@const resolved = resolveNavEntryTarget(entry, store.state)}
           <m3e-nav-item
-            use:syncSelected={store.route === item.route}
-            onclick={() => store.navigate(item.route)}
+            use:syncSelected={store.isNavEntrySelected(entry)}
+            data-nav-entry={entry.id}
+            data-nav-kind={entry.kind}
+            onclick={() => store.openNavEntry(entry, { surface: 'mobile', entryId: entry.id })}
           >
             <span slot="icon" class="nav-icon-box">
-              <Icon name={item.icon} size={22} />
-              {#if item.route === 'inbox' && store.counts.inboxRoots > 0}
+              <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
+              {#if entry.kind === 'builtin-view' && entry.view === 'inbox' && store.counts.inboxRoots > 0}
                 <m3e-badge class="nav-count-badge" size="medium">{store.counts.inboxRoots}</m3e-badge>
               {/if}
             </span>
-            {item.label}
+            <span class="nav-label-clip">
+              {resolved.status === 'deleted' ? '已删除' : resolved.label}
+            </span>
           </m3e-nav-item>
         {/each}
       </m3e-nav-bar>

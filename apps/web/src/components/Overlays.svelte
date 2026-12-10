@@ -10,8 +10,12 @@
   import type { M3eMenuElement } from '@m3e/web/menu';
   import { getQuickDatePresets } from '../lib/dateFormat';
   import { EXPLICIT_PRIORITY_OPTIONS, SORT_LABELS } from '../lib/priorityMeta';
-  import { store } from '../lib/store.svelte';
+  import { generateId, store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import NavEditorDialog from './NavEditorDialog.svelte';
+  import PersistentMenuDialog from './PersistentMenuDialog.svelte';
+  import QuickAdd from './QuickAdd.svelte';
+  import TaskDetailDialog from './TaskDetailDialog.svelte';
 
   let taskMenuEl = $state<M3eMenuElement | null>(null);
   let prioMenuEl = $state<M3eMenuElement | null>(null);
@@ -91,7 +95,14 @@
     menuTask ? isInInboxScope(store.state.tasks, menuTask.id) : false,
   );
 
-  let datePresets = $derived(getQuickDatePresets(store.todayYmd));
+  let datePresets = $derived(getQuickDatePresets(store.todayYmd, store.createDefaults.quickDateDays));
+  let boardDropDateDraft = $state('');
+
+  $effect(() => {
+    if (store.pendingBoardDateDrop) {
+      boardDropDateDraft = store.pendingBoardDateDrop.suggestedYmd;
+    }
+  });
 
   let moveCandidates = $derived.by(() => {
     if (!moveTaskItem) return [];
@@ -177,21 +188,31 @@
   }
 
   function currentActiveRows() {
-    return store.route === 'inbox' && store.zoomTask === null ? store.inboxRows : store.mainRows;
+    return store.builtinRoute === 'inbox' && store.zoomTask === null ? store.inboxRows : store.mainRows;
   }
 
   function currentKeyPrefix() {
-    return store.route === 'inbox' && store.zoomTask === null ? 'inbox:' : '';
+    return store.builtinRoute === 'inbox' && store.zoomTask === null ? 'inbox:' : '';
   }
 
   function currentContext() {
-    return store.route === 'inbox' && store.zoomTask === null ? 'inbox' : 'main';
+    return store.builtinRoute === 'inbox' && store.zoomTask === null ? 'inbox' : 'main';
   }
 </script>
 
 <!-- Shared row action menu -->
 <m3e-menu bind:this={taskMenuEl} position-x="before" position-y="below">
   {#if menuTask}
+    <m3e-menu-item
+      onclick={() => {
+        store.detailTaskId = menuTask.id;
+        taskMenuEl?.hide();
+      }}
+    >
+      <Icon slot="icon" name="notes" size={18} />
+      详情 / 计划 / 备注…
+    </m3e-menu-item>
+
     <m3e-menu-item
       onclick={() => {
         store.startAddChild(menuTask.id, currentContext());
@@ -274,6 +295,48 @@
     >
       <Icon slot="icon" name="label" size={18} />
       标签…
+    </m3e-menu-item>
+
+    {#if menuTask.recurrence !== null && menuTask.status !== 'done'}
+      <m3e-menu-item
+        onclick={() => {
+          store.toggleDone(menuTask.id, { stopRecurrence: true });
+          taskMenuEl?.hide();
+        }}
+      >
+        <Icon slot="icon" name="stopCircle" size={18} />
+        停止重复并完成
+      </m3e-menu-item>
+    {/if}
+
+    <m3e-menu-item
+      onclick={() => {
+        store.pinEntryToNav('desktop', {
+          id: generateId(),
+          kind: 'task',
+          taskId: menuTask.id,
+          label: menuTask.title,
+        });
+        taskMenuEl?.hide();
+      }}
+    >
+      <Icon slot="icon" name="keep" size={18} />
+      固定到桌面侧栏
+    </m3e-menu-item>
+
+    <m3e-menu-item
+      onclick={() => {
+        store.pinEntryToNav('mobile', {
+          id: generateId(),
+          kind: 'task',
+          taskId: menuTask.id,
+          label: menuTask.title,
+        });
+        taskMenuEl?.hide();
+      }}
+    >
+      <Icon slot="icon" name="keep" size={18} />
+      固定到移动底栏
     </m3e-menu-item>
 
     <m3e-divider></m3e-divider>
@@ -621,3 +684,56 @@
     </m3e-button>
   </div>
 </m3e-dialog>
+
+<!-- Ambiguous due-bucket board drop date prompt -->
+<m3e-dialog
+  open={store.pendingBoardDateDrop !== null}
+  onclosed={() => (store.pendingBoardDateDrop = null)}
+>
+  <span slot="header">选择具体截止日期</span>
+  <div class="dialog-stack">
+    <p class="empty-hint">
+      目标列（{store.pendingBoardDateDrop?.bucket ?? ''}）涵盖多天，请选择明确截止日期：
+    </p>
+    <input class="native-input" type="date" bind:value={boardDropDateDraft} />
+  </div>
+  <div slot="actions">
+    <m3e-button variant="text" onclick={() => (store.pendingBoardDateDrop = null)}>取消</m3e-button>
+    <m3e-button
+      variant="filled"
+      disabled={!boardDropDateDraft}
+      onclick={() => {
+        if (boardDropDateDraft) store.confirmPendingBoardDateDrop(boardDropDateDraft);
+      }}
+    >
+      确认
+    </m3e-button>
+  </div>
+</m3e-dialog>
+
+<!-- Global quick add dialog (triggered from persistent menu / nav) -->
+<m3e-dialog
+  open={store.globalQuickAddOpen}
+  onclosed={() => (store.globalQuickAddOpen = false)}
+>
+  <span slot="header">
+    快速添加（默认写入{store.createDefaults.defaultDestination === 'inbox' ? '收集箱' : '待办主树'}）
+  </span>
+  {#if store.globalQuickAddOpen}
+    <div class="dialog-stack">
+      <QuickAdd
+        status={store.createDefaults.defaultDestination}
+        autofocus
+        placeholder="输入待办（支持 @明天 !高 #标签）…"
+        onCancel={() => (store.globalQuickAddOpen = false)}
+      />
+    </div>
+  {/if}
+  <div slot="actions">
+    <m3e-button variant="text" onclick={() => (store.globalQuickAddOpen = false)}>关闭</m3e-button>
+  </div>
+</m3e-dialog>
+
+<TaskDetailDialog />
+<PersistentMenuDialog />
+<NavEditorDialog />
