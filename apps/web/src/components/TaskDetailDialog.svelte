@@ -43,6 +43,7 @@
   let dueTime = $state('');
   let clearDueFlag = $state(false);
   let reminderTime = $state('');
+  let syncToDeviceCalendar = $state(false);
 
   let recEnabled = $state(false);
   let recFreq = $state<RecurrenceFreq>('daily');
@@ -66,6 +67,7 @@
     dueTime = extractTimeHm(task.dueAt, task.dueHasTime) ?? '';
     clearDueFlag = Boolean(task.clearDue);
     reminderTime = task.reminderTime ?? '';
+    syncToDeviceCalendar = Boolean(task.syncToDeviceCalendar);
 
     if (task.recurrence) {
       recEnabled = true;
@@ -168,6 +170,7 @@
         clearDue: dueAt !== null ? false : clearDueFlag,
         recurrence,
         reminderTime: reminderTime.trim() || null,
+        syncToDeviceCalendar,
       },
       `更新「${trimmed}」`,
     );
@@ -333,6 +336,27 @@
           </label>
         </div>
       </div>
+
+      {#if store.android.isNative}
+        <div class="setting-row">
+          <div class="setting-copy">
+            <span class="setting-label">推送到设备日历</span>
+            <span class="setting-desc">
+              {schedDate
+                ? '已设计划时间，开启系统日历写入时会自动单向推送。'
+                : '仅设截止时间时，开启此项也会单向推送到系统日历。'}
+            </span>
+          </div>
+          <m3e-switch
+            checked={syncToDeviceCalendar}
+            aria-label="推送到设备日历"
+            onchange={(e: Event) => {
+              const el = e.currentTarget as HTMLElement & { checked?: boolean };
+              syncToDeviceCalendar = Boolean(el.checked);
+            }}
+          ></m3e-switch>
+        </div>
+      {/if}
 
       <m3e-divider></m3e-divider>
 

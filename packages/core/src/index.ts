@@ -22,3 +22,4 @@ export * from './webdavXml';
 export * from './syncCrypto';
 export * from './webdavSync';
 export * from './interop';
+export * from './calendarPush';

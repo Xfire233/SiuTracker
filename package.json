@@ -15,7 +15,8 @@
     "preview": "pnpm --filter @siutracker/web preview",
     "test": "pnpm --filter @siutracker/core test",
     "typecheck": "pnpm --filter @siutracker/core typecheck && pnpm --filter @siutracker/web typecheck",
-    "lint": "eslint packages apps"
+    "lint": "eslint packages apps",
+    "android:sync": "pnpm --filter @siutracker/core build && pnpm --filter @siutracker/web build && pnpm --filter @siutracker/web exec cap sync android"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

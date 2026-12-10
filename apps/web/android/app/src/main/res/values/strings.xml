@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SiuTracker</string>
+    <string name="title_activity_main">SiuTracker</string>
+    <string name="package_name">app.siutracker.android</string>
+    <string name="custom_url_scheme">app.siutracker.android</string>
+    <string name="share_capture_label">保存到 SiuTracker 收集箱</string>
+    <string name="widget_description">查看今日焦点与待办，并一键快录到收集箱</string>
+    <string name="widget_counts_default">点击打开或按 + 快录</string>
+    <string name="widget_empty">暂无待办，点右上角 + 快速记录</string>
+    <string name="widget_quick_add">快录到收集箱</string>
+</resources>

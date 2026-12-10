@@ -11,6 +11,7 @@
   } from '@siutracker/core';
   import { DENSITY_LABELS, ROW_FIELD_LABELS } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
+  import AndroidNativeSettingsSection from './AndroidNativeSettingsSection.svelte';
   import Icon from './Icon.svelte';
   import SyncSettingsSection from './SyncSettingsSection.svelte';
 
@@ -458,12 +459,18 @@
 
     <div class="setting-row">
       <div class="setting-copy">
-        <span class="setting-label">Web 本地到期提醒</span>
-        <span class="setting-desc">{PERM_TEXT[store.notificationPermission]}</span>
+        <span class="setting-label">{store.android.isNative ? 'Android 本地到期提醒' : 'Web 本地到期提醒'}</span>
+        <span class="setting-desc">
+          {store.android.isNative
+            ? store.android.reminderStatus?.notificationsGranted
+              ? '已授权系统通知，将通过 AlarmManager 调度'
+              : '开启时将请求 Android 通知权限'
+            : PERM_TEXT[store.notificationPermission]}
+        </span>
       </div>
       <m3e-switch
         checked={store.notificationsEnabled}
-        aria-label="启用 Web 本地到期提醒"
+        aria-label={store.android.isNative ? '启用 Android 本地到期提醒' : '启用 Web 本地到期提醒'}
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
           void store.setNotificationsEnabled(Boolean(el.checked));
@@ -472,6 +479,8 @@
     </div>
   </div>
 </m3e-card>
+
+<AndroidNativeSettingsSection />
 
 <SyncSettingsSection onExportJsonBackup={downloadBackup} />
 

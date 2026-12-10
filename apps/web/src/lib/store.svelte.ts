@@ -8,6 +8,7 @@ import {
   applyUndo,
   clearFocus,
   clearNavEntries,
+  combineDateAndTime,
   completeAllChildren,
   countTasksByStatus,
   createDefaultMenu,
@@ -80,6 +81,8 @@ import {
   type UndoEntry,
   type ViewConfig,
 } from '@siutracker/core';
+import type { ExternalCalendarEvent, PendingCaptureItem } from './androidBridge';
+import { AndroidController } from './androidController.svelte';
 import { formatShortDate } from './dateFormat';
 import { dexieStorage, loadLocalUiPrefs, saveLocalUiPrefs } from './db';
 import { SORT_LABELS } from './priorityMeta';
@@ -224,6 +227,26 @@ class AppStore {
     applySyncedState: (next) => this.applyExternalState(next),
     nowIso: () => this.nowIso(),
     nextId: () => generateId(),
+  });
+
+  readonly android = new AndroidController({
+    getState: () => this.state,
+    getTodayYmd: () => this.todayYmd,
+    importCapturedItems: (items) => this.importCapturedItems(items),
+    openTask: (taskId) => {
+      const target = this.state.tasks[taskId];
+      if (target && target.deletedAt === null) {
+        this.detailTaskId = taskId;
+      }
+    },
+    onResume: () => {
+      this.refreshClock();
+      this.sync.handleForegroundResume();
+    },
+    onPause: () => {
+      this.sync.handleBackgroundHide();
+    },
+    handleBack: () => this.handleNativeBack(),
   });
 
   viewConfig = $derived(this.state.viewConfig);
@@ -379,6 +402,7 @@ class AppStore {
     this.scheduleMidnightRollover();
     this.syncReminders();
     void this.sync.init(this.state);
+    void this.android.init();
   }
 
   dispose(): void {
@@ -388,6 +412,7 @@ class AppStore {
     }
     this.reminderScheduler.clear();
     this.sync.dispose();
+    this.android.dispose();
   }
 
   refreshClock(): void {
@@ -400,30 +425,167 @@ class AppStore {
   }
 
   private syncReminders(): void {
-    this.reminderScheduler.sync(
-      this.state.tasks,
-      this.state.viewConfig.createDefaults.defaultDateReminderTime,
-      this.notificationsEnabled,
-    );
+    const defaultTime = this.state.viewConfig.createDefaults.defaultDateReminderTime;
+    if (this.android.isNative) {
+      this.android.syncReminders(this.state.tasks, defaultTime, this.notificationsEnabled);
+      return;
+    }
+    this.reminderScheduler.sync(this.state.tasks, defaultTime, this.notificationsEnabled);
   }
 
   async setNotificationsEnabled(enabled: boolean): Promise<void> {
     if (enabled) {
-      const perm = await requestNotificationPermission();
-      this.notificationPermission = perm;
-      if (perm === 'denied') {
-        M3eSnackbar.open('浏览器通知权限已被拒绝，请在站点设置中开启。', { duration: 4000 });
-        this.notificationsEnabled = false;
-        this.persistUi();
-        return;
-      }
-      if (perm === 'unsupported') {
-        M3eSnackbar.open('当前浏览器不支持系统通知，将在页面打开时通过底部提示提醒。', { duration: 4000 });
+      if (this.android.isNative) {
+        const status = await this.android.requestReminderPermission();
+        this.notificationPermission = status?.notificationsGranted ? 'granted' : 'denied';
+        if (!status?.notificationsGranted) {
+          M3eSnackbar.open('通知权限已被拒绝，请在系统应用设置中开启。', { duration: 4000 });
+          this.notificationsEnabled = false;
+          this.persistUi();
+          return;
+        }
+        if (!status.canScheduleExactAlarms && status.sdkInt >= 31) {
+          M3eSnackbar.open('已开启提醒（当前为近似时刻，可在下方开启精确闹钟权限）。', { duration: 4500 });
+        }
+      } else {
+        const perm = await requestNotificationPermission();
+        this.notificationPermission = perm;
+        if (perm === 'denied') {
+          M3eSnackbar.open('浏览器通知权限已被拒绝，请在站点设置中开启。', { duration: 4000 });
+          this.notificationsEnabled = false;
+          this.persistUi();
+          return;
+        }
+        if (perm === 'unsupported') {
+          M3eSnackbar.open('当前浏览器不支持系统通知，将在页面打开时通过底部提示提醒。', { duration: 4000 });
+        }
       }
     }
     this.notificationsEnabled = enabled;
     this.persistUi();
     this.syncReminders();
+  }
+
+  private async importCapturedItems(items: PendingCaptureItem[]): Promise<void> {
+    let next = this.state;
+    let added = 0;
+    const fallbackIso = this.nowIso();
+    for (const item of items) {
+      if (next.tasks[item.id]) continue;
+      const res = createTask(
+        next,
+        { title: item.title, note: item.note, status: 'inbox' },
+        item.createdAtIso || fallbackIso,
+        this.todayYmd,
+        () => item.id,
+      );
+      if (res.task) {
+        next = res.state;
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      this.commit(next);
+      await this.persistChain;
+      M3eSnackbar.open(`已合入 ${added} 条快捷记录到收集箱`, { duration: 3500 });
+    }
+  }
+
+  private handleNativeBack(): boolean {
+    if (this.confirmDialog) {
+      this.confirmDialog = null;
+      return true;
+    }
+    if (this.pendingOutlinePaste) {
+      this.pendingOutlinePaste = null;
+      return true;
+    }
+    if (this.pendingBoardDateDrop) {
+      this.pendingBoardDateDrop = null;
+      return true;
+    }
+    if (this.taskMenu) {
+      this.taskMenu = null;
+      return true;
+    }
+    if (this.priorityMenu) {
+      this.priorityMenu = null;
+      return true;
+    }
+    if (this.dueDialogTaskId) {
+      this.dueDialogTaskId = null;
+      return true;
+    }
+    if (this.tagDialogTaskId) {
+      this.tagDialogTaskId = null;
+      return true;
+    }
+    if (this.moveDialogTaskId) {
+      this.moveDialogTaskId = null;
+      return true;
+    }
+    if (this.renameTagId) {
+      this.renameTagId = null;
+      return true;
+    }
+    if (this.globalQuickAddOpen) {
+      this.globalQuickAddOpen = false;
+      return true;
+    }
+    if (this.editingCustomPageId) {
+      this.editingCustomPageId = null;
+      return true;
+    }
+    if (this.navEditorOpen) {
+      this.navEditorOpen = false;
+      return true;
+    }
+    if (this.persistentMenuOpen) {
+      this.persistentMenuOpen = false;
+      return true;
+    }
+    if (this.detailTaskId) {
+      this.detailTaskId = null;
+      return true;
+    }
+    if (this.zoomTaskId) {
+      this.zoomTaskId = null;
+      return true;
+    }
+    return false;
+  }
+
+  copyExternalCalendarEventToTask(ev: ExternalCalendarEvent): void {
+    const now = this.nowIso();
+    const scheduledHasTime = !ev.allDay && ev.startTimeHm !== null;
+    const scheduledAt = combineDateAndTime(ev.startYmd, scheduledHasTime ? ev.startTimeHm : null);
+    const hasDistinctEnd = scheduledHasTime
+      ? ev.endTimeHm !== null && (ev.endYmd !== ev.startYmd || ev.endTimeHm !== ev.startTimeHm)
+      : ev.endYmd > ev.startYmd;
+    const scheduledEndAt = hasDistinctEnd
+      ? combineDateAndTime(ev.endYmd, scheduledHasTime ? ev.endTimeHm : null)
+      : null;
+    const res = createTask(
+      this.state,
+      {
+        title: ev.title,
+        note: ev.description,
+        status: 'active',
+        scheduledAt,
+        scheduledEndAt,
+        scheduledHasTime,
+      },
+      now,
+      this.todayYmd,
+      generateId,
+    );
+    if (!res.task) return;
+    const createdId = res.task.id;
+    this.commit(res.state, `复制日程「${ev.title}」`);
+    M3eSnackbar.open(`已复制「${ev.title}」为待办`, '查看', {
+      duration: 4000,
+      actionCallback: () => (this.detailTaskId = createdId),
+    });
   }
 
   private scheduleMidnightRollover(): void {
@@ -464,6 +626,7 @@ class AppStore {
     this.persistState(next);
     this.syncReminders();
     this.sync.recordLocalCommit(prev, next);
+    this.android.onTasksMutated();
 
     if (undoLabel) {
       const entry = createUndoEntry(undoLabel, prev, next, generateId);
@@ -483,6 +646,7 @@ class AppStore {
     this.state = next;
     this.persistState(next);
     this.syncReminders();
+    this.android.onTasksMutated();
   }
 
   undoLast(): void {
@@ -1188,6 +1352,7 @@ class AppStore {
     this.persistState(parsed.state);
     this.syncReminders();
     void this.sync.disconnect(parsed.state);
+    this.android.onTasksMutated();
     M3eSnackbar.open(
       wasBound ? '已从备份恢复全部数据，并已自动断开原有 WebDAV 同步绑定。' : '已从备份恢复全部数据。',
       { duration: 4200 },

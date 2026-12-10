@@ -252,6 +252,7 @@ export interface TaskPatch {
   clearDue?: boolean;
   recurrence?: RecurrenceRule | null;
   reminderTime?: string | null;
+  syncToDeviceCalendar?: boolean;
   tagIds?: string[];
   childSortOverride?: SortField | null;
 }

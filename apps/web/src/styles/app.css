@@ -988,8 +988,8 @@ m3e-snackbar {
   }
 
   .top-header {
-    padding: 14px 16px 8px;
-    min-height: 58px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 8px calc(16px + env(safe-area-inset-left, 0px));
+    min-height: calc(58px + env(safe-area-inset-top, 0px));
   }
 
   .scroll-body {
@@ -998,8 +998,13 @@ m3e-snackbar {
 
   .bottom-nav-wrap {
     display: block;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant, #bfc9c4) 60%, transparent);
     background: var(--md-sys-color-surface-container, #ebf0ec);
+  }
+
+  m3e-snackbar {
+    --m3e-snackbar-margin: calc(88px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -1694,4 +1699,26 @@ m3e-snackbar {
   margin: 4px 0 0;
   padding-inline-start: 18px;
   font-size: 0.8rem;
+}
+
+/* M3b Android device calendar overlay */
+.cal-color-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cal-chip-ext {
+  border-inline-start: 3px solid var(--ext-cal-color, var(--md-sys-color-secondary, #4c635b));
+  border-style: solid;
+  border-width: 1px 1px 1px 3px;
+  border-color: color-mix(in srgb, var(--ext-cal-color, #4c635b) 35%, transparent);
+  border-inline-start-color: var(--ext-cal-color, #4c635b);
+  background: color-mix(in srgb, var(--ext-cal-color, #4c635b) 10%, transparent);
+}
+
+.cal-agenda-row-ext {
+  border-inline-start: 3px solid var(--ext-cal-color, var(--md-sys-color-secondary, #4c635b));
+  background: color-mix(in srgb, var(--ext-cal-color, #4c635b) 7%, transparent);
 }

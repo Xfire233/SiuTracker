@@ -357,6 +357,11 @@ export function updateTask(
     else delete updated.reminderTime;
   }
 
+  if (patch.syncToDeviceCalendar !== undefined) {
+    if (patch.syncToDeviceCalendar) updated.syncToDeviceCalendar = true;
+    else delete updated.syncToDeviceCalendar;
+  }
+
   return {
     ...state,
     tasks: { ...state.tasks, [id]: updated },

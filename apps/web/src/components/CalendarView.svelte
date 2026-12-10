@@ -6,6 +6,7 @@
     type CalendarEntryKind,
     type CalendarMode,
   } from '@siutracker/core';
+  import type { ExternalCalendarEvent } from '../lib/androidBridge';
   import { formatWeekdayShort } from '../lib/dateFormat';
   import { CALENDAR_MODE_LABELS, EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
@@ -27,6 +28,24 @@
       showCompleted: store.viewConfig.showCompleted,
     }),
   );
+
+  $effect(() => {
+    if (!store.android.isNative) return;
+    const days = projection.days;
+    if (days.length === 0) return;
+    void store.android.loadExternalEventsForRange(days[0]!.ymd, days[days.length - 1]!.ymd);
+  });
+
+  let externalByDay = $derived.by(() => {
+    const map: Record<string, ExternalCalendarEvent[]> = {};
+    const events = store.android.externalEvents;
+    if (events.length === 0) return map;
+    for (const day of projection.days) {
+      const hits = events.filter((ev) => ev.startYmd <= day.ymd && ev.endYmd >= day.ymd);
+      if (hits.length > 0) map[day.ymd] = hits;
+    }
+    return map;
+  });
 
   function startEntryDrag(e: DragEvent, entry: CalendarEntry): void {
     store.draggingTaskId = entry.task.id;
@@ -198,6 +217,27 @@
                   {/if}
                 </div>
               {/each}
+              {#each externalByDay[day.ymd] ?? [] as ext (ext.instanceId)}
+                <div
+                  class="cal-chip cal-chip-ext"
+                  style={`--ext-cal-color: ${ext.colorHex};`}
+                  title={`${ext.calendarName}（只读，点按复制为待办）`}
+                  onclick={() => store.copyExternalCalendarEventToTask(ext)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      store.copyExternalCalendarEventToTask(ext);
+                    }
+                  }}
+                  role="button"
+                  tabindex="0"
+                >
+                  {#if !ext.allDay && ext.startTimeHm}
+                    <span class="cal-time">{ext.startTimeHm}</span>
+                  {/if}
+                  <span class="cal-chip-title">{ext.title}</span>
+                </div>
+              {/each}
             </div>
           </div>
         {/each}
@@ -206,7 +246,7 @@
       <!-- Day & Agenda stacked list -->
       <div class="cal-agenda-list">
         {#each projection.days as day (day.ymd)}
-          {#if store.calendarMode === 'day' || day.entries.length > 0 || day.isToday || addingDayYmd === day.ymd}
+          {#if store.calendarMode === 'day' || day.entries.length > 0 || (externalByDay[day.ymd]?.length ?? 0) > 0 || day.isToday || addingDayYmd === day.ymd}
             <section
               role="group"
               aria-label={day.ymd}
@@ -246,7 +286,7 @@
                 />
               {/if}
 
-              {#if day.entries.length === 0}
+              {#if day.entries.length === 0 && (externalByDay[day.ymd]?.length ?? 0) === 0}
                 <div class="trash-meta" style="padding: 4px 8px;">暂无排期</div>
               {:else}
                 {#each day.entries as entry (entry.key)}
@@ -284,6 +324,31 @@
                         {EFFECTIVE_PRIORITY_META[entry.effectivePriority].label}
                       </span>
                     {/if}
+                  </div>
+                {/each}
+                {#each externalByDay[day.ymd] ?? [] as ext (ext.instanceId)}
+                  <div
+                    role="listitem"
+                    class="cal-agenda-row cal-agenda-row-ext"
+                    style={`--ext-cal-color: ${ext.colorHex};`}
+                  >
+                    <span class="cal-color-dot" style={`background: ${ext.colorHex};`}></span>
+                    <span class="cal-agenda-time">
+                      {ext.allDay
+                        ? '全天'
+                        : ext.startTimeHm
+                          ? `${ext.startTimeHm}${ext.endTimeHm ? `–${ext.endTimeHm}` : ''}`
+                          : '全天'}
+                    </span>
+                    <span class="row-title">{ext.title}</span>
+                    <span class="meta-pill">{ext.calendarName || '系统日历'}</span>
+                    <m3e-button
+                      variant="text"
+                      size="extra-small"
+                      onclick={() => store.copyExternalCalendarEventToTask(ext)}
+                    >
+                      复制为待办
+                    </m3e-button>
                   </div>
                 {/each}
               {/if}

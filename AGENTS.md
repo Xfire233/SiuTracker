@@ -11,7 +11,7 @@ Resolve conflicts in strict descending order:
 5. Continuity snapshots: `docs/STATUS.md`, `.local/ACTIVE_HANDOFF.md`, external memory.
 
 ## Stack & Commands
-- Monorepo: **pnpm 10.26.1** workspace (`packages/core` zero-dep TS, `apps/web` Svelte 5 + Vite 8 + `@m3e/web@2.14.1` + Dexie + `vite-plugin-pwa`).
+- Monorepo: **pnpm 10.26.1** workspace (`packages/core` zero-dep TS, `apps/web` Svelte 5 + Vite 8 + `@m3e/web@2.14.1` + Dexie + `vite-plugin-pwa` + Capacitor `9.1.1` Android in `apps/web/android`).
 
 | Need | Command |
 |------|---------|
@@ -21,6 +21,8 @@ Resolve conflicts in strict descending order:
 | Lint | `pnpm lint` (scoped: `pnpm exec eslint <path>`) |
 | Production PWA build | `pnpm build` |
 | Preview built bundle | `pnpm preview` |
+| Sync web build into Android | `pnpm android:sync` |
+| Build Android debug APK | `cd apps/web/android && ./gradlew :app:assembleDebug` (requires JDK 21+ & `ANDROID_HOME` or gitignored `local.properties`) |
 
 ## External References
 | Need | File |

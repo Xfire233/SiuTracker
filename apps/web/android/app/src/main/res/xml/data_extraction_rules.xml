@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- API 31+ backup/transfer exclusion: credentials, deviceId/localStorage, calendar mappings, queue, and local alarms stay device-only. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="siutracker_keystore_prefs.xml" />
+        <exclude domain="sharedpref" path="siutracker_calendar_map.xml" />
+        <exclude domain="sharedpref" path="siutracker_reminders.xml" />
+        <exclude domain="file" path="siutracker_capture_queue.json" />
+        <exclude domain="file" path="siutracker_widget_summary.json" />
+        <exclude domain="root" path="app_webview/Default/Local Storage" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="siutracker_keystore_prefs.xml" />
+        <exclude domain="sharedpref" path="siutracker_calendar_map.xml" />
+        <exclude domain="sharedpref" path="siutracker_reminders.xml" />
+        <exclude domain="file" path="siutracker_capture_queue.json" />
+        <exclude domain="file" path="siutracker_widget_summary.json" />
+        <exclude domain="root" path="app_webview/Default/Local Storage" />
+    </device-transfer>
+</data-extraction-rules>

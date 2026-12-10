@@ -58,3 +58,22 @@ export function findDueReminders(
   hits.sort((a, b) => a.fireAtMs - b.fireAtMs || a.taskId.localeCompare(b.taskId));
   return hits;
 }
+
+/** Returns up to `limit` future scheduled reminders ordered earliest-first (single source for Android AlarmManager). */
+export function listUpcomingReminders(
+  tasks: Readonly<Record<string, Task>>,
+  defaultDateReminderTime: string | null,
+  nowMs: number,
+  limit = 64,
+): ScheduledReminder[] {
+  if (limit <= 0) return [];
+  const upcoming: ScheduledReminder[] = [];
+  for (const task of Object.values(tasks)) {
+    const fireAtMs = getTaskReminderMs(task, defaultDateReminderTime);
+    if (fireAtMs === null || fireAtMs <= nowMs) continue;
+    const due = resolveDue(task)!;
+    upcoming.push({ taskId: task.id, title: task.title, fireAtMs, dueLabel: due.value });
+  }
+  upcoming.sort((a, b) => a.fireAtMs - b.fireAtMs || a.taskId.localeCompare(b.taskId));
+  return upcoming.slice(0, limit);
+}

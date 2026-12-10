@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- API 26-30 Auto Backup exclusion mirroring data_extraction_rules.xml. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="siutracker_keystore_prefs.xml" />
+    <exclude domain="sharedpref" path="siutracker_calendar_map.xml" />
+    <exclude domain="sharedpref" path="siutracker_reminders.xml" />
+    <exclude domain="file" path="siutracker_capture_queue.json" />
+    <exclude domain="file" path="siutracker_widget_summary.json" />
+    <exclude domain="root" path="app_webview/Default/Local Storage" />
+</full-backup-content>

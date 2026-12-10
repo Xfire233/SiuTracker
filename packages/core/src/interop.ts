@@ -242,7 +242,7 @@ function parseRrule(raw: string, anchorDate: string | null): RecurrenceRule | nu
   return null;
 }
 
-function formatRrule(rule: RecurrenceRule): string {
+export function formatRrule(rule: RecurrenceRule): string {
   const parts: string[] = [];
   if (rule.freq === 'daily' || rule.freq === 'interval_days') {
     parts.push('FREQ=DAILY');
