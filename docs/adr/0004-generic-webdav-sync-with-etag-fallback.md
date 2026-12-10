@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0008
 ---
 
 # WebDAV 同步延后至 M3 锁定单一协议，禁止弱端静默丢写

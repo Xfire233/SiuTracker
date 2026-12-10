@@ -4,8 +4,8 @@
 
 ## 1. 产品定位与原则
 
-- **定位**：本地优先、高自由度的极简个人待办（GTD）软件。
-- **目标平台**：Web（纯静态可离线运行 / PWA，可打包为极轻单二进制自托管部署）与 Android（离线独立 APK）。
+- **定位**：**Android 本地优先**、高自由度的极简个人待办（GTD）软件（以 Android 离线独立应用为主力端，Web / PWA 作为共享核心与界面的轻量伴侣端）。
+- **目标平台**：Android（主端，离线独立 APK）与 Web（伴侣端，纯静态可离线运行 / PWA，可选打包为极轻单二进制自托管部署）。
 - **许可证**：`MIT`（[ADR-0001](./adr/0001-greenfield-monorepo-over-forking.md)）。
 - **核心原则**：
   1. **离线可用优先**：无需账号、无需必选服务器即可完整读写与组织。
@@ -98,8 +98,8 @@
 - **Android 桌面小组件与系统分享快录**（经轻量原生入口快速写入待合并队列收入 `Inbox`）。
 
 ### 2.10 离线持久化、同步与导入导出
-- **离线可用**：Web 端依托本地持久化与 PWA 离线预缓存，保障**首次在线就绪后断网冷启动可读写**。
-- **WebDAV 同步（M3，[ADR-0004](./adr/0004-generic-webdav-sync-with-etag-fallback.md)）**：面向通用标准 WebDAV（如 Nextcloud、自建 Caddy/Nginx、坚果云），不按厂商名猜测能力；具体同步布局在 M3 实做前定为单一方案，禁止在缺少并发保护时伪称安全自动多写。支持可选客户端端到端加密（**默认关闭**）；远端存在数据但缺口令、错口令或遇未知版本时**只报错阻断，绝不当空库回写覆盖**。
+- **离线可用**：Android 与 Web 端均将本机存储作为权威数据源，离线无条件即时读写（Web 端另依托 PWA 离线预缓存支持首次在线后断网冷启动）。
+- **WebDAV 同步（M3，[ADR-0008](./adr/0008-per-device-webdav-sync-protocol.md)）**：面向通用标准 WebDAV（不按厂商名猜测能力），采用每设备独立状态文件 + 字段组单调 HLC 合并（真并发写入本地 `Conflict Record`、彻底删除经墓碑防复活、移树成环确定性断环）。支持可选客户端端到端加密（**默认关闭**）；高版本、缺口令、错口令、非空无 `vault.json` 目录或任一他端快照校验失败时**整次阻断（fail-closed）**。首次绑定双端非空时弹窗三选一（默认双向合并）；Android 前台原生 HTTP 事件驱动同步（默认 Wi-Fi 与流量均自动同步，提供「仅 Wi-Fi」开关）。
 - **文件导入导出**：
   - **`.json`（M1 起交付）**：版本化无损备份（不含凭据与本机映射；M2 扩展纳入 `View Config`）。恢复旧备份先展示预览，确认后恢复为独立本机数据并**自动断开原有 WebDAV 同步绑定**（M3 生效），避免旧备份误冲远端。
   - **`.ics`（M3）**：RFC 5545 通用互通（非全语义无损备份）；导入支持 `VEVENT` / `VTODO`（按 `UID` 与 `RECURRENCE-ID` 去重、解析 `RELATED-TO` 重建父子，异常或无日期 `VEVENT` 在预览提示而不编造日期）；导出可选 `VTODO` 或 `VEVENT`。
@@ -133,5 +133,5 @@
 | --- | --- | --- |
 | **M1：核心树与轻量 GTD** | `pnpm` Monorepo（`packages/core`、`apps/web`）；Dexie 持久化 + PWA 离线预缓存；版本化 `.json` 备份与预览恢复；可见行组合标准件的无限 `Task` 树（展开/折叠、防环、缩进钳制、`Zoom-in View`、行内零弹窗编辑、独立完成+进度角标+尾项完成 Snackbar 一键完成父项、已完成原地折叠及隐藏已完成时活跃后代父行保留）；`Inbox` 双模式（整支归类仅 `inbox` 转 `active`、整理卡片最近目标快选芯片）；连续录入（含「记住上一条属性」锁定）、多行粘贴拆树、上下文新建带入与基础新建默认预设；5 档 `Explicit/Effective Priority`（含非纯颜色标识与无日期高优一等公民）；逐层排序（完成分区优先于 `Pin`、`Pin` 完成保留、自动排序禁普通同层手挪、单节点覆盖）；跨天延续 `Daily Focus`；扁平 `Tag` 分组；极简默认首页；可退出大纲键盘操作、行菜单替代、Undo 与回收站。 | 首次在线后关页断网冷开可读写；`.json` 导出并在干净浏览器恢复含 ≥8 层树；收集箱建列表（含已完成子项）整支归类正确；粘贴缩进多行可一键拆树；隐藏已完成下活跃后代可达；继承优先级与显式 `none` 通过单测与实测。 |
 | **M2：多视图、完全自定义与常用功能** | `Dynamic Board`（4 维分列 + 菜单替代 + 列内新建带入）；日历视图（月/周/日/议程、优先 `Scheduled Time` 落位、拖拽改期、无日期侧栏、日格新建带入）；三层 `View Config`（双端独立可调槽位 `Navigation Bar` + 任意 `Task` 拖入、不可删 `Persistent Menu` 与系统兜底入口、多区块 `Custom Page`、软删占位不回落全库、恢复默认）；`.json` 备份扩展 `View Config`；`Scheduled Time` 默认作 `Due Time`（`×` 静默清除不动计划）与 `Recurrence`（含短月钳制回弹与可选重置子项）；Markdown 安全预览；全局搜索与正交筛选；快录中文快捷日期 token（`@明天/@下周一/@15:00/@3天后` 等默认写 `Scheduled Time`）；纯日期默认提醒时刻与快捷日期/时长预设；主题；Web 通知提醒。 | 任意 `Task` 可拖入导航栏与二级菜单并正确跳转；清空槽位后可经 `Persistent Menu` 恢复默认；软删固定目标显示占位、恢复自动接回；设 `Scheduled Time` 未填截止时按计划参与截止排序，点 `×` 清除不动计划；看板 4 维与日历落位通过测试与浏览器实测。 |
-| **M3：WebDAV 同步、互通与 Android 端** | 敲定并实现单一极简 WebDAV 同步方案 + 可选 E2EE（错密/高版本 fail-closed）；旧 `.json` 恢复默认断开同步；`apps/server` Go `embed.FS` 单二进制（内嵌静态资源 + 默认关闭的鉴权白名单 CORS 反代）；`.ics` 读写、`.csv`/`.md` 导出；Capacitor Android 离线 APK（原生 HTTP、`AlarmManager` 提醒、`ACTION_SEND` 轻量分享 `Activity` 与小组件写队列待前台合并、`CalendarContract` 读多写单与 Auto Backup 排除）。 | Web + Android 经目标 WebDAV 收敛无静默丢数；Linux 单二进制脱离 Node 运行且反代校验白名单与 `ETag` 暴露；`.ics` 往返去重并保留父子关系；Android 实测系统日历读多写单、提醒与分享快录。 |
+| **M3：WebDAV 同步、互通与 Android 端** | 按 Android 本地优先分三步：**M3a** `packages/core` 每设备 WebDAV 同步（`ADR-0008`）、可选 E2EE、`.ics` 读写、`.csv`/`.md` 导出与通用设置/冲突 UI（旧 `.json` 恢复自动解绑）；**M3b** Capacitor Android 离线 APK（原生 HTTP、Keystore 安全存储、`AlarmManager` 提醒、`ACTION_SEND` 轻量分享 `Activity` 与小组件写队列待前台合并、`CalendarContract` 读多写单与 Auto Backup 排除）；**M3c** `apps/server` Go `embed.FS` 单二进制（内嵌静态资源 + 默认关闭的鉴权白名单 CORS 反代，透传 `PROPFIND`/`MKCOL`/`GET`/`PUT`/`DELETE` 与 `ETag`）。 | Android + Web 经目标 WebDAV 收敛无静默丢数，弱网坏包与错密/高版本 fail-closed，真并发产出可恢复 `Conflict Record`；`.ics` 往返去重并保留父子关系；Android 实测系统日历读多写单、提醒与分享快录；Linux 单二进制脱离 Node 运行且反代校验白名单与 `ETag` 暴露。 |
 | **M4：多通道自定义 LLM 辅助** | `packages/core` 工具契约与 `Proposal` 校验/重算/撤销；应用内自定义端点（OpenAI-compatible / Anthropic / Gemini）与三大场景（确认前不落库）；本机 Key 隔离（Web 支持本机存储明示风险 + 仅会话可选）；`apps/mcp` Server、`apps/cli`（含 `--dry-run`、默认只读、显式开写）与可选本地 HTTP API。 | 应用内提案确认前不落库、过期能阻断重算、确认后可撤销；MCP / CLI 默认拒绝写入且仅连显式本地文件或 WebDAV 仓；同步载荷、普通备份与日志无 API Key。 |

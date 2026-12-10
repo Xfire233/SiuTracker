@@ -56,7 +56,7 @@ SiuTracker/
 - 可选时间：`scheduledAt: string | null`、`scheduledEndAt: string | null`、`scheduledHasTime: boolean`、`dueAt: string | null`、`dueHasTime: boolean`、`clearDue?: boolean`（未另设 `dueAt` 且未置 `clearDue` 时，截止时间由 `core` 辅助函数默认取 `scheduledEndAt ?? scheduledAt`；用户点 `×` 清除截止时置 `clearDue = true` 且不动 `scheduledAt`；设置 `dueAt` 不反推 `scheduledAt`；纯日期存 `YYYY-MM-DD`，不经 UTC 午夜换算，带时刻默认当地墙上时间）。
 - 重复与组织：`recurrence: RecurrenceRule | null`（含周期、锚点、月末原始锚定日与 `resetChildrenOnRepeat: boolean`，默认 `false`）、`tagIds: string[]`、`childSortOverride: SortSpec | null`。
 - 外部日历关联：`syncToDeviceCalendar?: boolean`、`externalIcsUid?: string | null`、`externalIcsRecurrenceId?: string | null`。
-- 同步基础字段：`createdAt`、`updatedAt`、`deletedAt: string | null`、`rev: number`（M3 启动 WebDAV 时再按最终选定的单一协议补充所需最小版本元数据）。
+- 同步基础字段：`createdAt`、`updatedAt`、`deletedAt: string | null`、`rev: number`（本机单调计数，用于 `Undo` 冲突拦截）；M3 按 [ADR-0008](./adr/0008-per-device-webdav-sync-protocol.md) 补充 `fieldClocks`（字段组单调 HLC 映射）及快照级 `vectorClock` / `tombstones`。
 
 ### 3.2 `Tag`
 - `id`、`name`（去重归一化）、`color: string | null`、`order: number` 及通用时间戳 / `deletedAt` / `rev`。
@@ -80,8 +80,8 @@ SiuTracker/
   - 折叠子树不挂载 DOM；`@m3e/web` 一律按组件子路径 ESM 导入（禁止全量 barrel import）。
   - 轻量指标以同一 Vite 生产构建下的默认首页实际压缩传输量与实机/浏览器交互响应为准，不拿 npm 解包体积代替。
 - **Web / PWA（M1 起）**：安全上下文下以 Service Worker 预缓存 App Shell、脚本样式与按需图标（零在线字体/CDN 依赖），支持首次在线后断网冷启动。带内容哈希的静态产物启用预压缩与 `Cache-Control: immutable`，入口 HTML 与 SW 脚本保持可重新验证。
-- **`apps/server` Go 反代安全边界（M3）**：可选 CORS 反代默认关闭；目标白名单仅限制可访问上游，**不代替访问鉴权**（公网部署须配合访问控制）；透传所需 DAV 方法（仅弱端/需列举方案要求 `PROPFIND`）、条件头、`412` 与 `Access-Control-Expose-Headers: ETag`；认证头与请求/响应正文严禁写入日志。
-- **WebDAV 同步（M3，[ADR-0004](./adr/0004-generic-webdav-sync-with-etag-fallback.md)）**：启动 M3 时在「① 强 ETag 条件写单快照 + 弱端诚实降级」与「② 每设备独立状态文件 `device-<id>.json`」之间敲定**单一方案**并补齐合并、断环与可选 E2EE 详细契约；快照携带 `schemaVersion`，遇高版本或错口令一律 fail-closed。
+- **`apps/server` Go 反代安全边界（M3）**：可选 CORS 反代默认关闭；目标白名单仅限制可访问上游，**不代替访问鉴权**（公网部署须配合访问控制）；透传 `PROPFIND`（含 `Depth` 头）、`MKCOL`、`GET`、`PUT`、`DELETE`、条件头、`412` 与 `Access-Control-Expose-Headers: ETag`；认证头与请求/响应正文严禁写入日志。
+- **WebDAV 同步（M3，[ADR-0008](./adr/0008-per-device-webdav-sync-protocol.md)）**：采用 `vault.json` + `devices/device-<deviceId>.json` 单一方案（直接 `PUT`，不走 `tmp+MOVE`），字段组 HLC 合并配合 `vectorClock` 抑制误报 `Conflict Record`、确定性移树断环与墓碑防复活；可选 `AES-256-GCM` + `PBKDF2-SHA256`（600,000 次，默认关闭）；任一高版本、错密、`vaultId` 失配或他端快照校验失败均整次 fail-closed。Android 保持 Dexie + 前台原生 HTTP 事件驱动同步（`8s` 写后防抖、切后台尽力 flush、`60s` 前台拉取冷却、`429`/`503` 退避），不做后台 `WorkManager` 同步。
 - **Android 原生宿主（M3）**：SDK 通过环境变量 `ANDROID_HOME` 或忽略的 `apps/web/android/local.properties` 注入，使用 Gradle Wrapper。前台变更时刷新原生 `AlarmManager` 提醒（并监听重启恢复）；分享 `Activity` 与小组件仅追加轻量队列，下次打开前台合入 Dexie，不在 M0–M3 初版引入嵌入式 JS 引擎（确有强需求时另立 ADR）。
 - **外部 LLM 宿主（M4）**：`apps/mcp` 优先 `stdio`；可选本地 HTTP API 默认关闭，仅绑定 loopback 并校验本地令牌。
 
