@@ -12,6 +12,8 @@ node_modules/
 dist/
 build/
 coverage/
+/apps/server/webassets/static/*
+!/apps/server/webassets/static/.gitkeep
 
 # Secrets & local machine config
 .env
