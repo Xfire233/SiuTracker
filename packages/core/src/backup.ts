@@ -1,3 +1,4 @@
+import { normalizeIconColor } from './colors';
 import { normalizeRecurrenceExclusions } from './recurrence';
 import { parseYmd } from './time';
 import { isPlainObject, normalizeViewConfig } from './viewConfig';
@@ -158,6 +159,7 @@ export function sanitizeTask(raw: unknown): Task | null {
   const reminderTime =
     typeof raw.reminderTime === 'string' && HHMM_RE.test(raw.reminderTime) ? raw.reminderTime : null;
   const reminderOffsets = sanitizeReminderOffsets(raw.reminderOffsets);
+  const iconColor = normalizeIconColor(raw.iconColor);
   const abandonedAt =
     status === 'abandoned' &&
     typeof raw.abandonedAt === 'string' &&
@@ -179,6 +181,7 @@ export function sanitizeTask(raw: unknown): Task | null {
     order: typeof raw.order === 'number' && Number.isFinite(raw.order) ? raw.order : 0,
     title: raw.title,
     note: typeof raw.note === 'string' ? raw.note : '',
+    ...(iconColor !== undefined ? { iconColor } : {}),
     status,
     completedAt: typeof raw.completedAt === 'string' ? raw.completedAt : null,
     abandonedAt,

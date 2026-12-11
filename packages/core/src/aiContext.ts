@@ -36,8 +36,8 @@ const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTr
   "operations": [
     // 如仅回答问题无需改动，返回空数组 []
     // 允许的 op（绝不编造不存在的 taskId；不可彻底删除）：
-    // {"op":"create_task","tempId":"t1","parentId":null,"parentTempId":"t0","title":"...","note":"","status":"active","priority":"inherit","isFocused":false,"isList":false,"nonCompletable":false,"scheduledAt":"YYYY-MM-DD 或 YYYY-MM-DDTHH:mm","dueAt":null,"tagNames":["标签"]}
-    // {"op":"update_task","taskId":"...","patch":{"title":"...","priority":"high","isFocused":true,"isList":false,"nonCompletable":false,"scheduledAt":"...","dueAt":"...","note":"..."},"tagNames":["追加标签"]}
+    // {"op":"create_task","tempId":"t1","parentId":null,"parentTempId":"t0","title":"...","note":"","status":"active","priority":"inherit","isFocused":false,"isList":false,"nonCompletable":false,"iconColor":"#C43C50","scheduledAt":"YYYY-MM-DD 或 YYYY-MM-DDTHH:mm","dueAt":null,"tagNames":["标签"]}
+    // {"op":"update_task","taskId":"...","patch":{"title":"...","priority":"high","isFocused":true,"isList":false,"nonCompletable":false,"iconColor":null,"scheduledAt":"...","dueAt":"...","note":"..."},"tagNames":["追加标签"]}
     // {"op":"move_task","taskId":"...","newParentId":"...|null","targetScope":"active"}
     // {"op":"triage_inbox","taskId":"...","targetParentId":"...|null","addTagNames":["标签"],"priority":"medium","isFocused":false,"scheduledAt":"..."}
     // {"op":"toggle_done","taskId":"...","stopRecurrence":false}
@@ -46,7 +46,7 @@ const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTr
   ]
 }
 仅修改用户请求直接涉及的条目；涉及父子拆解时可用 tempId 与 parentTempId 一次建立层级。
-可选字段：isList(boolean，声明为可容纳子任务的清单；有子任务时自动为 true)；recurrence 可配 skipWeekdays(0=周日..6=周六，最多6天) 与 skipDates(["YYYY-MM-DD"]) 跳过特定星期或日期。`;
+可选字段：isList(boolean，声明为可容纳子任务的清单；有子任务时自动为 true)；iconColor（六位十六进制 #RRGGBB，null 恢复默认，省略则不改）；recurrence 可配 skipWeekdays(0=周日..6=周六，最多6天) 与 skipDates(["YYYY-MM-DD"]) 跳过特定星期或日期。`;
 
 const BOARD_DESIGN_CONTRACT = `【自定义视图 / 看板设计扩展】
 当用户需要创建看板、四象限、流程阶段列或主题聚合页时，可使用 create_custom_page（可先搭配 create_tag 或 create_task）：
@@ -63,6 +63,7 @@ function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso:
     id: task.id,
     parentId: task.parentId,
     title: task.title,
+    ...(task.iconColor ? { iconColor: task.iconColor } : {}),
     status: task.status,
     ...(task.priority !== 'inherit' ? { priority: task.priority } : {}),
     ...(eff !== 'none' ? { effectivePriority: eff } : {}),
@@ -109,7 +110,7 @@ export function buildAiScenarioContext(input: {
     const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
       .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
       .slice(0, 35)
-      .map((t) => ({ id: t.id, title: t.title }));
+      .map((t) => ({ id: t.id, title: t.title, ...(t.iconColor ? { iconColor: t.iconColor } : {}) }));
     sentTaskCount = inbox.length + candidateParents.length;
     payload = {
       scenario: 'inbox-triage',
@@ -146,7 +147,7 @@ export function buildAiScenarioContext(input: {
       const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
         .slice(0, 25)
-        .map((t) => ({ id: t.id, title: t.title }));
+        .map((t) => ({ id: t.id, title: t.title, ...(t.iconColor ? { iconColor: t.iconColor } : {}) }));
       sentTaskCount = candidateParents.length;
       payload = {
         scenario: 'natural-capture',
@@ -170,6 +171,7 @@ export function buildAiScenarioContext(input: {
         id: t.id,
         parentId: t.parentId,
         title: t.title,
+        ...(t.iconColor ? { iconColor: t.iconColor } : {}),
         isList: t.isList === true || t.nonCompletable === true,
         nonCompletable: t.nonCompletable === true,
       }));

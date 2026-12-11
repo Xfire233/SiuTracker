@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import '@m3e/web/bottom-sheet';
   import {
     addDaysYmd,
     combineDateAndTime,
@@ -51,6 +51,11 @@
     onCancel,
   }: Props = $props();
 
+  const id = $props.id();
+  const priorityHeadingId = `${id}-priority`;
+  const pickerTimeId = `${id}-time`;
+  const PRIORITY_SHEET_DETENTS = ['fit'];
+
   let defaultScheduledDate = $derived(defaultScheduledAt ? defaultScheduledAt.slice(0, 10) : null);
   let defaultScheduledHm = $derived(
     defaultScheduledAt && defaultScheduledAt.length >= 16 ? defaultScheduledAt.slice(11, 16) : '',
@@ -76,6 +81,7 @@
   let scheduledTime = $derived<string>(defaultScheduledHm);
   let dueYmd = $derived<string | null>(defaultDueDate);
   let dueTime = $derived<string>(defaultDueHm);
+  let clearDueFlag = $state(false);
   let isFocusedFlag = $derived(defaultFocused);
   let inputEl = $state<HTMLInputElement | null>(null);
   let inputWrapEl = $state<HTMLDivElement | null>(null);
@@ -87,13 +93,8 @@
   let schedTimeDraft = $state('');
   let dueDateDraft = $state('');
   let dueTimeDraft = $state('');
+  let clearDueDraft = $state(false);
   let prioPickerOpen = $state(false);
-
-  let chipPressTimer: number | null = null;
-  let chipPressPointerId: number | null = null;
-  let chipPressStartX = 0;
-  let chipPressStartY = 0;
-  let suppressChipClickUntil = 0;
 
   const QUICK_PRIORITY_OPTIONS: readonly {
     value: ExplicitPriority;
@@ -108,16 +109,6 @@
     { value: 'none', label: '无优先级', hint: '不继承上级', icon: 'remove' },
     { value: 'inherit', label: '跟随上级清单', hint: '默认按上级清单优先级', icon: 'subdirectory' },
   ];
-
-  function clearChipLongPress(): void {
-    if (chipPressTimer !== null) {
-      window.clearTimeout(chipPressTimer);
-      chipPressTimer = null;
-    }
-    chipPressPointerId = null;
-  }
-
-  onDestroy(clearChipLongPress);
 
   $effect(() => {
     if (!autofocus || !inputEl) return;
@@ -148,6 +139,15 @@
   });
 
   $effect(() => {
+    if (!datePickerOpen && !prioPickerOpen) return;
+    return store.registerNativeBackHandler(() => {
+      if (prioPickerOpen) closePrioPicker();
+      else closeDatePicker();
+      return true;
+    });
+  });
+
+  $effect(() => {
     const current = title;
     if (current.trim() === '') {
       if (ignoreAutoDate) ignoreAutoDate = false;
@@ -171,21 +171,23 @@
     }
   });
 
-  const PRIO_CYCLE: readonly ExplicitPriority[] = ['inherit', 'urgent', 'high', 'medium', 'low', 'none'];
-  let presets = $derived(getQuickDatePresets(store.todayYmd, store.createDefaults.quickDateDays));
   let pickerQuickChips = $derived.by(() => {
     const today = store.todayYmd;
-    const daysUntilNextMonday = ((8 - weekdayOfYmd(today)) % 7) || 7;
-    return [
-      { label: '今天', ymd: today },
-      { label: '明天', ymd: addDaysYmd(today, 1) },
-      { label: '后天', ymd: addDaysYmd(today, 2) },
-      { label: '下周一', ymd: addDaysYmd(today, daysUntilNextMonday) },
-    ];
+    const presets = getQuickDatePresets(today, store.createDefaults.quickDateDays);
+    const nextMonday = addDaysYmd(today, ((8 - weekdayOfYmd(today)) % 7) || 7);
+    return presets.some(({ ymd }) => ymd === nextMonday)
+      ? presets
+      : [...presets, { label: '下周一', ymd: nextMonday }];
   });
   let activePickerDate = $derived(datePickerTab === 'scheduled' ? schedDateDraft : dueDateDraft);
   let activePickerTime = $derived(datePickerTab === 'scheduled' ? schedTimeDraft : dueTimeDraft);
-  let parsed = $derived(parseQuickCapture(title, store.todayYmd, { ignoreAutoDate, ignoreAutoRecurrence }));
+  let parsed = $derived(
+    parseQuickCapture(title, store.todayYmd, {
+      ignoreAutoDate,
+      ignoreAutoRecurrence,
+      fuzzyTimes: store.fuzzyTimes,
+    }),
+  );
   let hasAutoDateToken = $derived(parsed.tokens.some((t) => (t.kind === 'date' || t.kind === 'time') && t.auto));
   let hasAutoRecurToken = $derived(parsed.tokens.some((t) => t.kind === 'recurrence' && t.auto));
   let showBar = $derived(
@@ -199,6 +201,7 @@
       scheduledTime !== defaultScheduledHm ||
       dueYmd !== defaultDueDate ||
       dueTime !== defaultDueHm ||
+      clearDueFlag ||
       isFocusedFlag !== defaultFocused ||
       lockAttrs,
   );
@@ -219,64 +222,13 @@
     inputEl?.focus();
   }
 
-  function cyclePriority(): void {
-    const idx = PRIO_CYCLE.indexOf(priority);
-    priority = PRIO_CYCLE[(idx + 1) % PRIO_CYCLE.length] ?? 'inherit';
-    inputEl?.focus();
-  }
-
-  function cycleQuickSchedule(): void {
-    if (presets.length === 0) return;
-    if (scheduledYmd === null) {
-      scheduledYmd = presets[0]!.ymd;
-    } else {
-      const idx = presets.findIndex((p) => p.ymd === scheduledYmd);
-      if (idx === -1 || idx === presets.length - 1) {
-        scheduledYmd = null;
-        scheduledTime = '';
-      } else {
-        scheduledYmd = presets[idx + 1]!.ymd;
-      }
-    }
-    inputEl?.focus();
-  }
-
-  function handleChipPointerDown(e: PointerEvent, onLongPress: () => void): void {
-    e.preventDefault();
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    clearChipLongPress();
-    chipPressPointerId = e.pointerId;
-    chipPressStartX = e.clientX;
-    chipPressStartY = e.clientY;
-    chipPressTimer = window.setTimeout(() => {
-      chipPressTimer = null;
-      chipPressPointerId = null;
-      suppressChipClickUntil = Date.now() + 500;
-      navigator.vibrate?.(15);
-      onLongPress();
-    }, 360);
-  }
-
-  function handleChipPointerMove(e: PointerEvent): void {
-    if (chipPressPointerId !== e.pointerId || chipPressTimer === null) return;
-    if (Math.hypot(e.clientX - chipPressStartX, e.clientY - chipPressStartY) >= 8) {
-      clearChipLongPress();
-    }
-  }
-
-  function handleChipPointerEnd(e: PointerEvent): void {
-    if (chipPressPointerId === e.pointerId) {
-      clearChipLongPress();
-    }
-  }
-
-  function openDatePicker(initialTab: 'scheduled' | 'due' = 'scheduled'): void {
-    clearChipLongPress();
+  function openDatePicker(initialTab: 'scheduled' | 'due'): void {
     datePickerTab = initialTab;
     schedDateDraft = scheduledYmd ?? '';
     schedTimeDraft = scheduledTime;
     dueDateDraft = dueYmd ?? '';
     dueTimeDraft = dueTime;
+    clearDueDraft = clearDueFlag;
     datePickerOpen = true;
   }
 
@@ -290,35 +242,33 @@
     scheduledTime = schedDateDraft ? schedTimeDraft : '';
     dueYmd = dueDateDraft || null;
     dueTime = dueDateDraft ? dueTimeDraft : '';
-    datePickerOpen = false;
-    queueMicrotask(() => inputEl?.focus());
+    clearDueFlag = clearDueDraft;
+    closeDatePicker();
+  }
+
+  function setActivePickerDate(value: string): void {
+    if (datePickerTab === 'scheduled') {
+      schedDateDraft = value;
+      if (!value) schedTimeDraft = '';
+    } else {
+      dueDateDraft = value;
+      clearDueDraft = !value;
+      if (!value) dueTimeDraft = '';
+    }
   }
 
   function clearActivePickerDate(): void {
-    if (datePickerTab === 'scheduled') {
-      schedDateDraft = '';
-      schedTimeDraft = '';
-    } else {
-      dueDateDraft = '';
-      dueTimeDraft = '';
-    }
+    setActivePickerDate('');
     applyDatePicker();
-  }
-
-  function openPrioPicker(): void {
-    clearChipLongPress();
-    prioPickerOpen = true;
   }
 
   function closePrioPicker(): void {
     prioPickerOpen = false;
-    queueMicrotask(() => inputEl?.focus());
   }
 
   function selectPriority(next: ExplicitPriority): void {
     priority = next;
-    prioPickerOpen = false;
-    queueMicrotask(() => inputEl?.focus());
+    closePrioPicker();
   }
 
   function priorityLabel(): string {
@@ -338,7 +288,11 @@
   function submit(): void {
     const raw = title.trim();
     if (!raw) return;
-    const tokenResult = parseQuickCapture(raw, store.todayYmd, { ignoreAutoDate, ignoreAutoRecurrence });
+    const tokenResult = parseQuickCapture(raw, store.todayYmd, {
+      ignoreAutoDate,
+      ignoreAutoRecurrence,
+      fuzzyTimes: store.fuzzyTimes,
+    });
     const parsedTagIds =
       tokenResult.tagNames.length > 0 ? store.ensureTagsByNames(tokenResult.tagNames) : [];
     const mergedTagIds = uniqueStrings([...tagIds, ...parsedTagIds]);
@@ -368,6 +322,7 @@
         scheduledHasTime: finalScheduledHasTime,
         dueAt: finalDueAt,
         dueHasTime: finalDueHasTime,
+        clearDue: clearDueFlag,
         recurrence: tokenResult.recurrence ?? null,
         isFocused: isFocusedFlag,
       },
@@ -384,6 +339,7 @@
       scheduledTime = defaultScheduledHm;
       dueYmd = defaultDueDate;
       dueTime = defaultDueHm;
+      clearDueFlag = false;
       isFocusedFlag = defaultFocused;
     }
     onDone?.();
@@ -425,6 +381,7 @@
         scheduledHasTime: Boolean(scheduledYmd && scheduledTime),
         dueAt: dueYmd ? combineDateAndTime(dueYmd, dueTime || null) : null,
         dueHasTime: Boolean(dueYmd && dueTime),
+        clearDue: clearDueFlag,
         isFocused: isFocusedFlag,
       },
       onPasteSingle: (singleLine: string) => {
@@ -560,20 +517,9 @@
           class="quick-add-chip-btn"
           variant={scheduledYmd ? 'tonal' : 'text'}
           size="extra-small"
-          title="短按切换预设，长按或右键自选具体日期时间"
-          onpointerdown={(e: PointerEvent) => handleChipPointerDown(e, () => openDatePicker('scheduled'))}
-          onpointermove={handleChipPointerMove}
-          onpointerup={handleChipPointerEnd}
-          onpointercancel={handleChipPointerEnd}
-          oncontextmenu={(e: MouseEvent) => {
-            e.preventDefault();
-            clearChipLongPress();
-            if (!datePickerOpen) openDatePicker('scheduled');
-          }}
-          onclick={() => {
-            if (Date.now() < suppressChipClickUntil) return;
-            cycleQuickSchedule();
-          }}
+          aria-label="设置计划时间"
+          aria-haspopup="dialog"
+          onclick={() => openDatePicker('scheduled')}
         >
           <Icon slot="icon" name="schedule" size={16} />
           {scheduledYmd
@@ -588,29 +534,16 @@
             : '日期'}
         </m3e-button>
 
-        {#if dueYmd}
-          <m3e-button
-            class="quick-add-chip-btn"
-            variant="tonal"
-            size="extra-small"
-            title="短按清除截止时间，长按或右键编辑日期时间"
-            onpointerdown={(e: PointerEvent) => handleChipPointerDown(e, () => openDatePicker('due'))}
-            onpointermove={handleChipPointerMove}
-            onpointerup={handleChipPointerEnd}
-            onpointercancel={handleChipPointerEnd}
-            oncontextmenu={(e: MouseEvent) => {
-              e.preventDefault();
-              clearChipLongPress();
-              if (!datePickerOpen) openDatePicker('due');
-            }}
-            onclick={() => {
-              if (Date.now() < suppressChipClickUntil) return;
-              dueYmd = null;
-              dueTime = '';
-              inputEl?.focus();
-            }}
-          >
-            <Icon slot="icon" name="event" size={16} />
+        <m3e-button
+          class="quick-add-chip-btn"
+          variant={dueYmd || clearDueFlag ? 'tonal' : 'text'}
+          size="extra-small"
+          aria-label="设置截止时间"
+          aria-haspopup="dialog"
+          onclick={() => openDatePicker('due')}
+        >
+          <Icon slot="icon" name="event" size={16} />
+          {#if dueYmd}
             截止 {formatDueLabel(
               {
                 value: combineDateAndTime(dueYmd, dueTime || null),
@@ -618,28 +551,20 @@
                 fromSchedule: false,
               },
               store.todayYmd,
-            )} ×
-          </m3e-button>
-        {/if}
+            )}
+          {:else}
+            {clearDueFlag ? '无截止' : '截止'}
+          {/if}
+        </m3e-button>
 
         <m3e-button
           class="quick-add-chip-btn"
           variant={priority !== 'inherit' ? 'tonal' : 'text'}
           size="extra-small"
-          title="短按切换优先级，长按或右键直接选择"
-          onpointerdown={(e: PointerEvent) => handleChipPointerDown(e, openPrioPicker)}
-          onpointermove={handleChipPointerMove}
-          onpointerup={handleChipPointerEnd}
-          onpointercancel={handleChipPointerEnd}
-          oncontextmenu={(e: MouseEvent) => {
-            e.preventDefault();
-            clearChipLongPress();
-            if (!prioPickerOpen) openPrioPicker();
-          }}
-          onclick={() => {
-            if (Date.now() < suppressChipClickUntil) return;
-            cyclePriority();
-          }}
+          aria-label="设置优先级"
+          aria-haspopup="dialog"
+          aria-expanded={prioPickerOpen}
+          onclick={() => (prioPickerOpen = true)}
         >
           <Icon
             slot="icon"
@@ -658,7 +583,7 @@
             inputEl?.focus();
           }}
         >
-          <Icon slot="icon" name={isFocusedFlag ? 'wbSunny' : 'wbSunnyOutline'} size={16} />
+          <Icon slot="icon" name={isFocusedFlag ? 'star' : 'starOutline'} size={16} />
           焦点
         </m3e-button>
 
@@ -703,31 +628,26 @@
   <span slot="header">设置日期与时间</span>
   {#if datePickerOpen}
     <div class="dialog-stack">
-      <m3e-segmented-button aria-label="日期类型">
+      <m3e-segmented-button class="date-picker-tabs" hide-selection-indicator aria-label="日期类型">
         <m3e-button-segment
           value="scheduled"
           checked={datePickerTab === 'scheduled'}
           onclick={() => (datePickerTab = 'scheduled')}
         >
-          计划时间{schedDateDraft ? ' · 已设' : ''}
+          <span>计划时间</span>
         </m3e-button-segment>
         <m3e-button-segment
           value="due"
           checked={datePickerTab === 'due'}
           onclick={() => (datePickerTab = 'due')}
         >
-          截止时间{dueDateDraft ? ' · 已设' : ''}
+          <span>截止时间</span>
         </m3e-button-segment>
       </m3e-segmented-button>
 
       <m3e-chip-set>
         {#each pickerQuickChips as chip (chip.label)}
-          <m3e-assist-chip
-            onclick={() => {
-              if (datePickerTab === 'scheduled') schedDateDraft = chip.ymd;
-              else dueDateDraft = chip.ymd;
-            }}
-          >
+          <m3e-assist-chip onclick={() => setActivePickerDate(chip.ymd)}>
             {chip.label}
           </m3e-assist-chip>
         {/each}
@@ -739,22 +659,24 @@
           class="native-input"
           type="date"
           value={activePickerDate}
-          oninput={(e) => {
-            const v = (e.currentTarget as HTMLInputElement).value;
-            if (datePickerTab === 'scheduled') {
-              schedDateDraft = v;
-              if (!v) schedTimeDraft = '';
-            } else {
-              dueDateDraft = v;
-              if (!v) dueTimeDraft = '';
-            }
-          }}
+          oninput={(e) => setActivePickerDate(e.currentTarget.value)}
         />
       </label>
 
+      {#if datePickerTab === 'due' && !dueDateDraft}
+        <div class="quick-picker-label-row">
+          <span class="setting-desc">{clearDueDraft ? '不设置截止时间' : '未单独设置时，截止时间沿用计划。'}</span>
+          {#if clearDueDraft}
+            <m3e-button variant="text" size="extra-small" onclick={() => (clearDueDraft = false)}>
+              恢复沿用
+            </m3e-button>
+          {/if}
+        </div>
+      {/if}
+
       <div class="field-group">
         <div class="quick-picker-label-row">
-          <span>时刻（可选）</span>
+          <label for={pickerTimeId}>时刻（可选）</label>
           {#if activePickerTime}
             <m3e-button
               variant="text"
@@ -769,6 +691,7 @@
           {/if}
         </div>
         <input
+          id={pickerTimeId}
           class="native-input"
           type="time"
           disabled={!activePickerDate}
@@ -789,44 +712,90 @@
   </div>
 </m3e-dialog>
 
-<m3e-dialog
-  class="compact-dialog"
+<m3e-bottom-sheet
+  class="quick-priority-sheet"
+  modal
+  handle
+  handle-label="收起优先级菜单"
+  hideable
+  detents={PRIORITY_SHEET_DETENTS}
+  aria-labelledby={priorityHeadingId}
   open={prioPickerOpen}
   onclosed={closePrioPicker}
   onkeydown={(e: KeyboardEvent) => {
-    if (e.key === 'Escape') e.stopPropagation();
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closePrioPicker();
   }}
 >
-  <span slot="header">选择优先级</span>
-  {#if prioPickerOpen}
-    <div class="quick-prio-list" role="listbox" aria-label="优先级选项">
-      {#each QUICK_PRIORITY_OPTIONS as opt (opt.value)}
-        <button
-          type="button"
-          class="quick-prio-option"
-          class:selected={priority === opt.value}
-          data-prio={opt.value}
-          role="option"
-          aria-selected={priority === opt.value}
-          onclick={() => selectPriority(opt.value)}
-        >
-          <span class="quick-prio-badge">
-            <Icon name={opt.icon} size={17} />
+  <span slot="header" id={priorityHeadingId}>选择优先级</span>
+  <div class="quick-prio-list" role="group" aria-label="优先级选项">
+    {#each QUICK_PRIORITY_OPTIONS as opt (opt.value)}
+      {#if opt.value === 'none'}
+        <m3e-divider></m3e-divider>
+      {/if}
+      <button
+        type="button"
+        class="quick-prio-option"
+        class:selected={priority === opt.value}
+        data-prio={opt.value}
+        aria-pressed={priority === opt.value}
+        onclick={() => selectPriority(opt.value)}
+      >
+        <span class="quick-prio-badge">
+          <Icon name={opt.icon} size={17} />
+        </span>
+        <span class="quick-prio-copy">
+          <span class="quick-prio-title">{opt.label}</span>
+          <span class="quick-prio-hint">{opt.hint}</span>
+        </span>
+        {#if priority === opt.value}
+          <span class="quick-prio-check">
+            <Icon name="check" size={18} />
           </span>
-          <span class="quick-prio-copy">
-            <span class="quick-prio-title">{opt.label}</span>
-            <span class="quick-prio-hint">{opt.hint}</span>
-          </span>
-          {#if priority === opt.value}
-            <span class="quick-prio-check">
-              <Icon name="check" size={18} />
-            </span>
-          {/if}
-        </button>
-      {/each}
-    </div>
-  {/if}
-  <div slot="actions">
+        {/if}
+      </button>
+    {/each}
+  </div>
+  <div class="quick-priority-footer">
     <m3e-button variant="text" onclick={closePrioPicker}>取消</m3e-button>
   </div>
-</m3e-dialog>
+</m3e-bottom-sheet>
+
+<style>
+  .date-picker-tabs {
+    width: 100%;
+    --m3e-segmented-button-height: max(48px, 3rem);
+    --m3e-segmented-button-padding-start: 8px;
+    --m3e-segmented-button-padding-end: 8px;
+  }
+
+  .date-picker-tabs m3e-button-segment {
+    flex: 1 1 0;
+  }
+
+  .date-picker-tabs span {
+    display: block;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .date-picker-tabs m3e-button-segment[checked] span {
+    font-weight: 700;
+  }
+
+  .quick-priority-sheet {
+    --m3e-bottom-sheet-max-width: 420px;
+  }
+
+  .quick-prio-list m3e-divider {
+    margin-block: 4px;
+  }
+
+  .quick-priority-footer {
+    display: flex;
+    justify-content: flex-end;
+    padding-block: 8px env(safe-area-inset-bottom, 0px);
+  }
+</style>

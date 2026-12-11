@@ -40,6 +40,7 @@ import {
   isTaskClosed,
   isDescendant,
   listActiveTags,
+  matchesTaskFilter,
   moveMenuItem,
   moveNavEntry,
   moveRowField,
@@ -83,6 +84,7 @@ import {
   type DueBucketId,
   type CustomPageTemplateId,
   type ExplicitPriority,
+  type FuzzyTimeConfig,
   type IcsExportMode,
   type IcsImportResult,
   type IcsOverlayEvent,
@@ -192,6 +194,7 @@ class AppStore {
   calendarMode = $state<CalendarMode>('month');
   calendarAnchorYmd = $state(formatLocalYmd(new Date()));
   calendarSidebarOpen = $state(false);
+  taskDisplayFilter = $state<TaskFilterSpec>({});
   searchFilter = $state<TaskFilterSpec>({});
 
   expandedIds = new SvelteSet<string>();
@@ -321,6 +324,10 @@ class AppStore {
   get taskTemplates(): TaskTemplate[] {
     return this.viewConfig.taskTemplates;
   }
+
+  get fuzzyTimes(): FuzzyTimeConfig {
+    return this.viewConfig.fuzzyTimes;
+  }
   effectiveTheme = $derived<ThemePreference>(
     this.localThemeOverride ?? this.state.viewConfig.theme,
   );
@@ -331,6 +338,26 @@ class AppStore {
   counts = $derived(countTasksByStatus(this.state.tasks));
   carriedFocusCount = $derived(this.counts.carriedFocus(this.todayYmd));
   tags = $derived(listActiveTags(this.state.tags));
+
+  taskDisplayFilterCount = $derived(
+    (this.taskDisplayFilter.tagIds?.length ?? 0) +
+    (this.taskDisplayFilter.priorities?.length ?? 0) +
+    (this.taskDisplayFilter.dueState && this.taskDisplayFilter.dueState !== 'any' ? 1 : 0),
+  );
+
+  taskDisplayMatches = $derived.by(() => {
+    if (this.taskDisplayFilterCount === 0) return undefined;
+    const filter = this.taskDisplayFilter;
+    const state = this.state;
+    const todayYmd = this.todayYmd;
+    const nowLocalIso = this.nowLocalIso;
+    return (task: Task) => matchesTaskFilter(task, filter, state, todayYmd, nowLocalIso);
+  });
+
+  setTaskDisplayFilter(filter: TaskFilterSpec): void {
+    this.taskDisplayFilter = filter;
+    if (this.selectionMode) this.clearSelection();
+  }
 
   builtinRoute = $derived<BuiltinViewId | null>(
     this.activeDest.kind === 'builtin-view' ? this.activeDest.view : null,
@@ -401,6 +428,7 @@ class AppStore {
           this.state.viewConfig.showCompleted,
           this.todayYmd,
           this.nowLocalIso,
+          this.taskDisplayMatches,
         )
       : [],
   );
@@ -414,6 +442,7 @@ class AppStore {
       showCompleted: this.state.viewConfig.showCompleted,
       todayYmd: this.todayYmd,
       nowLocalIso: this.nowLocalIso,
+      matchesTask: this.taskDisplayMatches,
     }),
   );
 
@@ -426,6 +455,7 @@ class AppStore {
       todayYmd: this.todayYmd,
       nowLocalIso: this.nowLocalIso,
       keyPrefix: 'inbox:',
+      matchesTask: this.taskDisplayMatches,
     }),
   );
 
@@ -1272,6 +1302,10 @@ class AppStore {
 
   setBoardHideEmpty(hide: boolean): void {
     this.patchViewConfig({ boardHideEmpty: hide });
+  }
+
+  setFuzzyTimes(fuzzyTimes: FuzzyTimeConfig): void {
+    this.patchViewConfig({ fuzzyTimes });
   }
 
   setTrashRetentionDays(days: TrashRetentionDays): void {

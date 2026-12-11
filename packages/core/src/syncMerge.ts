@@ -1,3 +1,4 @@
+import { normalizeIconColor } from './colors';
 import {
   CYCLE_BREAK_AUTHOR,
   createBaselineHlc,
@@ -27,7 +28,7 @@ import type {
   ViewConfig,
   ViewConfigSlot,
 } from './types';
-import { createDefaultViewConfig, normalizeViewConfig } from './viewConfig';
+import { createDefaultViewConfig, DEFAULT_THEME_COLOR, normalizeViewConfig } from './viewConfig';
 
 export const TASK_FIELD_GROUPS: readonly TaskFieldGroup[] = [
   'title',
@@ -109,10 +110,19 @@ export function deepEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+interface TaskTitleContent {
+  title: string;
+  iconColor: string | null;
+}
+
+function readTaskTitle(task: Task): TaskTitleContent {
+  return { title: task.title, iconColor: task.iconColor ?? null };
+}
+
 export function readTaskGroup(task: Task, group: TaskFieldGroup): unknown {
   switch (group) {
     case 'title':
-      return task.title;
+      return task.iconColor ? readTaskTitle(task) : task.title;
     case 'note':
       return task.note;
     case 'status':
@@ -167,9 +177,17 @@ export function readTaskGroup(task: Task, group: TaskFieldGroup): unknown {
 export function writeTaskGroup(task: Task, group: TaskFieldGroup, value: unknown): Task {
   const next: Task = { ...task };
   switch (group) {
-    case 'title':
-      next.title = value as string;
+    case 'title': {
+      if (typeof value === 'string') {
+        next.title = value;
+        delete next.iconColor;
+      } else {
+        const content = value as TaskTitleContent;
+        next.title = content.title;
+        next.iconColor = normalizeIconColor(content.iconColor) ?? null;
+      }
       break;
+    }
     case 'note':
       next.note = value as string;
       break;
@@ -323,7 +341,7 @@ function readViewSlot(vc: ViewConfig, slot: ViewConfigSlot): unknown {
     case 'rowDisplay':
       return cloneValue(vc.rowDisplay);
     case 'theme':
-      return vc.theme;
+      return { theme: vc.theme, themeColor: vc.themeColor ?? DEFAULT_THEME_COLOR };
     case 'defaultSort':
       return vc.defaultSort;
     case 'defaultHomeTarget':
@@ -349,9 +367,16 @@ function writeViewSlot(vc: ViewConfig, slot: ViewConfigSlot, value: unknown): Vi
     case 'rowDisplay':
       next.rowDisplay = cloneValue(value as ViewConfig['rowDisplay']);
       break;
-    case 'theme':
-      next.theme = value as ViewConfig['theme'];
+    case 'theme': {
+      if (typeof value === 'string') {
+        next.theme = value as ViewConfig['theme'];
+      } else {
+        const theme = value as Pick<ViewConfig, 'theme' | 'themeColor'>;
+        next.theme = theme.theme;
+        next.themeColor = theme.themeColor;
+      }
       break;
+    }
     case 'defaultSort':
       next.defaultSort = value as ViewConfig['defaultSort'];
       break;
@@ -882,9 +907,11 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       for (const g of TASK_FIELD_GROUPS) {
         const cA = localClocks[g] ?? fallbackLocalClock;
         const cB = remoteClocks[g] ?? fallbackRemoteClock;
-        const vA = readTaskGroup(localTask, g);
-        const vB = readTaskGroup(remoteTask, g);
         if (cA === cB) continue;
+        // If either side is colored, the neutral side must explicitly clear the color on win or restore.
+        const coloredTitle = g === 'title' && (localTask.iconColor || remoteTask.iconColor);
+        const vA = coloredTitle ? readTaskTitle(localTask) : readTaskGroup(localTask, g);
+        const vB = coloredTitle ? readTaskTitle(remoteTask) : readTaskGroup(remoteTask, g);
         const bWins = cB > cA;
         if (!deepEqual(vA, vB) && isConcurrentWrite(cA, cB, prevVc, peer.vectorClock)) {
           conflicts.push({
@@ -1228,7 +1255,10 @@ export function restoreConflictLoser(
         return { ok: false, message: '恢复原父项会形成循环嵌套，已阻止。' };
       }
     }
-    const updated = writeTaskGroup(task, group, record.loserValue);
+    // A stored title-only conflict did not record an icon color to restore.
+    const updated = group === 'title' && typeof record.loserValue === 'string'
+      ? { ...task, title: record.loserValue }
+      : writeTaskGroup(task, group, record.loserValue);
     updated.updatedAt = nowIso;
     updated.rev = task.rev + 1;
     return { ok: true, state: { ...state, tasks: { ...state.tasks, [task.id]: updated } } };

@@ -52,6 +52,8 @@ export interface Task {
   order: number;
   title: string;
   note: string;
+  /** Custom icon color in #RRGGBB; absent or null uses the neutral icon color. */
+  iconColor?: string | null;
   status: TaskStatus;
   completedAt: string | null;
   abandonedAt?: string | null;
@@ -248,6 +250,7 @@ export interface IcsSubscription {
 export interface TaskTemplateNode {
   title: string;
   note: string;
+  iconColor?: string | null;
   priority: ExplicitPriority;
   isList?: boolean;
   nonCompletable?: boolean;
@@ -310,9 +313,32 @@ export interface BoardTemplateMeta {
   columns: readonly string[];
 }
 
+export type FuzzyTimeSlotKey =
+  | 'dawn'
+  | 'earlyMorning'
+  | 'morning'
+  | 'noon'
+  | 'afternoon'
+  | 'evening'
+  | 'night';
+
+export type FuzzyTimeSlots = Record<FuzzyTimeSlotKey, string | null>;
+
+export interface FuzzyTimeCustomRule {
+  keyword: string;
+  time: string;
+}
+
+export interface FuzzyTimeConfig {
+  enabled: boolean;
+  slots: FuzzyTimeSlots;
+  custom: FuzzyTimeCustomRule[];
+}
+
 export interface ViewConfig {
   rowDisplay: RowDisplayConfig;
   theme: ThemePreference;
+  themeColor: string;
   defaultSort: SortField;
   defaultHomeTarget: NavEntryRef;
   showCompleted: boolean;
@@ -328,6 +354,7 @@ export interface ViewConfig {
   boardHideEmpty: boolean;
   trashRetentionDays: TrashRetentionDays;
   taskTemplates: TaskTemplate[];
+  fuzzyTimes: FuzzyTimeConfig;
 }
 
 export interface AppState {
@@ -367,6 +394,7 @@ export interface CreateTaskInput {
   snoozedUntil?: string | null;
   tagIds?: string[];
   note?: string;
+  iconColor?: string | null;
   isList?: boolean;
   nonCompletable?: boolean;
 }
@@ -374,6 +402,7 @@ export interface CreateTaskInput {
 export interface TaskPatch {
   title?: string;
   note?: string;
+  iconColor?: string | null;
   priority?: ExplicitPriority;
   isPinned?: boolean;
   isFocused?: boolean;
@@ -570,7 +599,7 @@ export type MdBlock =
   | { type: 'hr' };
 
 export type ResolvedTarget =
-  | { status: 'ok'; label: string; icon: string; isLeafTask?: boolean }
+  | { status: 'ok'; label: string; icon: string; iconColor?: string | null; isLeafTask?: boolean }
   | { status: 'deleted'; label: string; fallbackKind: 'task' | 'tag' | 'custom-page' };
 
 export interface ScheduledReminder {

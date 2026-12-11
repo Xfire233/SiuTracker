@@ -1,8 +1,10 @@
 <script lang="ts">
   import {
     CN_HOLIDAY_YEARS,
+    addDaysYmd,
     addMinutesToLocalIso,
     combineDateAndTime,
+    diffDaysYmd,
     extractTimeHm,
     formatRecurrenceLabel,
     getLunarDateParts,
@@ -21,6 +23,15 @@
   import { aiController } from '../lib/aiController.svelte';
   import Icon from './Icon.svelte';
   import MarkdownView from './MarkdownView.svelte';
+
+  const ICON_COLOR_PRESETS = [
+    { label: '灰色', color: '#6B7280' },
+    { label: '红色', color: '#C04F55' },
+    { label: '橙色', color: '#B2672D' },
+    { label: '绿色', color: '#27816D' },
+    { label: '蓝色', color: '#3E74C1' },
+    { label: '紫色', color: '#8362B7' },
+  ] as const;
 
   const WEEKDAYS: readonly { value: number; label: string }[] = [
     { value: 1, label: '一' },
@@ -117,12 +128,19 @@
   let titleDraft = $state('');
   let noteDraft = $state('');
   let notePreview = $state(false);
+  let iconColorDraft = $state<string | null>(null);
   let nonCompletableDraft = $state(false);
   let isListDraft = $state(false);
 
   let schedDate = $state('');
   let schedStart = $state('');
   let schedEnd = $state('');
+  let schedEndDayOffset = $state(0);
+  let schedEndDate = $derived(schedDate && schedEndDayOffset ? addDaysYmd(schedDate, schedEndDayOffset) : schedDate);
+  let invalidScheduleEnd = $derived(Boolean(
+    schedDate &&
+      (schedEndDayOffset < 0 || (schedStart && schedEnd && schedEndDayOffset === 0 && schedEnd <= schedStart)),
+  ));
   let dueDate = $state('');
   let dueTime = $state('');
   let clearDueFlag = $state(false);
@@ -160,12 +178,16 @@
     titleDraft = task.title;
     noteDraft = task.note;
     notePreview = false;
+    iconColorDraft = task.iconColor ?? null;
     const hasKids = Object.values(store.state.tasks).some((t) => t.deletedAt === null && t.parentId === task.id);
     nonCompletableDraft = Boolean(task.nonCompletable);
     isListDraft = Boolean(task.isList || task.nonCompletable || hasKids);
     schedDate = task.scheduledAt ? task.scheduledAt.slice(0, 10) : '';
     schedStart = extractTimeHm(task.scheduledAt, task.scheduledHasTime) ?? '';
     schedEnd = extractTimeHm(task.scheduledEndAt, task.scheduledHasTime) ?? '';
+    schedEndDayOffset = task.scheduledEndAt && schedDate
+      ? diffDaysYmd(schedDate, task.scheduledEndAt.slice(0, 10))
+      : 0;
     dueDate = task.dueAt ? task.dueAt.slice(0, 10) : '';
     dueTime = extractTimeHm(task.dueAt, task.dueHasTime) ?? '';
     clearDueFlag = Boolean(task.clearDue);
@@ -238,6 +260,7 @@
     Boolean(
       schedStart ||
         schedEnd ||
+        schedEndDayOffset ||
         dueTime ||
         reminderTime ||
         hasCustomOffsets ||
@@ -283,12 +306,14 @@
     schedStart = baseStart;
     const endIso = addMinutesToLocalIso(`${baseDate}T${baseStart}`, minutes);
     schedEnd = endIso.slice(11, 16);
+    schedEndDayOffset = diffDaysYmd(baseDate, endIso.slice(0, 10));
   }
 
   function clearSchedule(): void {
     schedDate = '';
     schedStart = '';
     schedEnd = '';
+    schedEndDayOffset = 0;
   }
 
   function clearDue(): void {
@@ -394,6 +419,7 @@
         {
           title: trimmed,
           note: noteDraft,
+          iconColor: iconColorDraft,
           isList: isListDraft,
           nonCompletable: true,
           scheduledAt: null,
@@ -413,10 +439,15 @@
       return;
     }
 
+    if (invalidScheduleEnd) return;
+
     const scheduledHasTime = Boolean(schedDate && schedStart);
     const scheduledAt = schedDate ? combineDateAndTime(schedDate, scheduledHasTime ? schedStart : null) : null;
-    const scheduledEndAt =
-      scheduledAt && scheduledHasTime && schedEnd ? combineDateAndTime(schedDate, schedEnd) : null;
+    const scheduledEndAt = !schedDate
+      ? null
+      : scheduledHasTime
+        ? (schedEnd ? combineDateAndTime(schedEndDate, schedEnd) : null)
+        : (schedEndDayOffset > 0 ? schedEndDate : null);
 
     const dueHasTime = Boolean(dueDate && dueTime);
     const dueAt = dueDate ? combineDateAndTime(dueDate, dueHasTime ? dueTime : null) : null;
@@ -430,6 +461,7 @@
       {
         title: trimmed,
         note: noteDraft,
+        iconColor: iconColorDraft,
         isList: isListDraft,
         nonCompletable: nextNonCompletable,
         scheduledAt,
@@ -498,6 +530,50 @@
 
       <m3e-divider></m3e-divider>
 
+      <div class="detail-section" role="group" aria-label="图标颜色">
+        <div class="detail-section-head">
+          <span class="icon-color-heading">
+            <span class="icon-color-preview" style:color={iconColorDraft ?? undefined}>
+              <Icon name={isListDraft ? 'folder' : 'notes'} size={22} />
+            </span>
+            <span class="setting-label">图标颜色</span>
+          </span>
+          <m3e-button variant="text" size="small" disabled={iconColorDraft === null} onclick={() => (iconColorDraft = null)}>
+            使用默认色
+          </m3e-button>
+        </div>
+        <div class="icon-color-presets">
+          {#each ICON_COLOR_PRESETS as preset (preset.color)}
+            <m3e-icon-button
+              variant={iconColorDraft === preset.color ? 'tonal' : 'standard'}
+              size="medium"
+              aria-label={preset.label}
+              title={preset.label}
+              aria-pressed={iconColorDraft === preset.color}
+              onclick={() => (iconColorDraft = preset.color)}
+            >
+              <span
+                class="icon-color-swatch"
+                class:is-selected={iconColorDraft === preset.color}
+                style:background-color={preset.color}
+                aria-hidden="true"
+              ></span>
+            </m3e-icon-button>
+          {/each}
+        </div>
+        <label class="custom-icon-color">
+          <input
+            type="color"
+            class="native-input"
+            value={iconColorDraft ?? ICON_COLOR_PRESETS[0].color}
+            onchange={(e) => (iconColorDraft = e.currentTarget.value.toUpperCase())}
+          />
+          <span>自定义颜色</span>
+        </label>
+      </div>
+
+      <m3e-divider></m3e-divider>
+
       {#if task.status !== 'done'}
         <div class="setting-row">
           <div class="setting-copy">
@@ -556,10 +632,7 @@
           <m3e-chip-set>
             {#each presets as p (p.ymd)}
               <m3e-assist-chip
-                onclick={() => {
-                  schedDate = p.ymd;
-                  if (!dueDate) clearDueFlag = false;
-                }}
+                onclick={() => (schedDate = p.ymd)}
               >
                 {p.label}
               </m3e-assist-chip>
@@ -577,9 +650,10 @@
                 id="detail-sched-date"
                 class="native-input"
                 type="date"
-                bind:value={schedDate}
-                onchange={() => {
-                  if (schedDate && !dueDate) clearDueFlag = false;
+                value={schedDate}
+                oninput={(e) => {
+                  if (e.currentTarget.value) schedDate = e.currentTarget.value;
+                  else clearSchedule();
                 }}
               />
             </div>
@@ -594,9 +668,14 @@
                 id="detail-due-date"
                 class="native-input"
                 type="date"
-                bind:value={dueDate}
-                onchange={() => {
-                  if (dueDate) clearDueFlag = false;
+                value={dueDate}
+                oninput={(e) => {
+                  if (e.currentTarget.value) {
+                    dueDate = e.currentTarget.value;
+                    clearDueFlag = false;
+                  } else {
+                    clearDue();
+                  }
                 }}
               />
             </div>
@@ -660,8 +739,31 @@
               </label>
               <label class="field-group">
                 <span>结束</span>
-                <input class="native-input" type="time" bind:value={schedEnd} disabled={!schedDate || !schedStart} />
+                <input
+                  class="native-input"
+                  type="time"
+                  value={schedEnd}
+                  disabled={!schedDate || !schedStart}
+                  oninput={(e) => {
+                    schedEnd = e.currentTarget.value;
+                    if (!schedEnd) schedEndDayOffset = 0;
+                  }}
+                />
               </label>
+              {#if schedDate && ((schedStart && schedEnd) || schedEndDayOffset !== 0)}
+                <label class="field-group">
+                  <span>结束日期</span>
+                  <input
+                    class="native-input"
+                    type="date"
+                    min={schedDate}
+                    value={schedEndDate}
+                    oninput={(e) => (schedEndDayOffset = e.currentTarget.value
+                      ? diffDaysYmd(schedDate, e.currentTarget.value)
+                      : 0)}
+                  />
+                </label>
+              {/if}
               <label class="field-group">
                 <span>截止时刻</span>
                 <input class="native-input" type="time" bind:value={dueTime} disabled={!dueDate} />
@@ -676,6 +778,9 @@
                 />
               </label>
             </div>
+            {#if invalidScheduleEnd}
+              <span class="schedule-range-error" role="status">结束时间必须晚于开始时间。</span>
+            {/if}
 
             {#if !isTaskClosed(task.status)}
               <div class="field-group">
@@ -1071,7 +1176,31 @@
           ></textarea>
         {/if}
       </div>
-      <div class="detail-inline-grid">
+      <div class="detail-action-grid">
+        <m3e-button
+          variant="outlined"
+          size="extra-small"
+          onclick={() => {
+            const id = task.id;
+            store.detailTaskId = null;
+            store.moveDialogTaskId = id;
+          }}
+        >
+          <Icon slot="icon" name="driveFileMove" size={16} />
+          移到清单
+        </m3e-button>
+        {#if !isTaskClosed(task.status)}
+          <m3e-button variant="outlined" size="extra-small" onclick={() => store.togglePin(task.id)}>
+            <Icon slot="icon" name={task.isPinned ? 'keep' : 'keepOutline'} size={16} />
+            {task.isPinned ? '取消置顶' : '置顶'}
+          </m3e-button>
+          {#if !task.nonCompletable}
+            <m3e-button variant="outlined" size="extra-small" onclick={() => store.toggleFocus(task.id)}>
+              <Icon slot="icon" name={task.isFocused ? 'star' : 'starOutline'} size={16} />
+              {task.isFocused ? '移出今日焦点' : '加入今日焦点'}
+            </m3e-button>
+          {/if}
+        {/if}
         <m3e-button
           variant="outlined"
           size="extra-small"
@@ -1093,6 +1222,18 @@
             {task.status === 'abandoned' ? '恢复待办' : '不再做'}
           </m3e-button>
         {/if}
+        <m3e-button
+          variant="outlined"
+          size="extra-small"
+          onclick={() => {
+            const id = task.id;
+            store.detailTaskId = null;
+            store.softDelete(id);
+          }}
+        >
+          <Icon slot="icon" name="delete" size={16} />
+          移入回收站
+        </m3e-button>
       </div>
     </div>
   {/if}
@@ -1112,6 +1253,67 @@
       </m3e-button>
     {/if}
     <m3e-button variant="text" onclick={() => (store.detailTaskId = null)}>取消</m3e-button>
-    <m3e-button variant="filled" disabled={!titleDraft.trim()} onclick={save}>保存</m3e-button>
+    <m3e-button variant="filled" disabled={!titleDraft.trim() || (!nonCompletableDraft && invalidScheduleEnd)} onclick={save}>
+      保存
+    </m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  .detail-action-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .detail-action-grid m3e-button {
+    flex: 1 0 max-content;
+    max-width: 100%;
+    min-height: 48px;
+  }
+
+  .icon-color-heading,
+  .icon-color-preview,
+  .custom-icon-color {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .icon-color-preview {
+    color: var(--md-sys-color-on-surface-variant);
+  }
+
+  .icon-color-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .icon-color-swatch {
+    display: block;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+  }
+
+  .icon-color-swatch.is-selected {
+    outline: 2px solid var(--md-sys-color-on-surface);
+    outline-offset: 2px;
+  }
+
+  .custom-icon-color {
+    align-self: flex-start;
+    cursor: pointer;
+  }
+
+  .custom-icon-color input {
+    width: 48px;
+    height: 48px;
+    padding: 8px;
+  }
+
+  .schedule-range-error {
+    color: var(--md-sys-color-error);
+  }
+</style>

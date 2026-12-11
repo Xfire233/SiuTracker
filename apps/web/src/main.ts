@@ -11,5 +11,5 @@ if (!isAndroidNative() && 'serviceWorker' in navigator) {
   registerSW({ immediate: true });
 }
 mount(App, {
-  target: document.getElementById('app')!,
+  target: document.body,
 });

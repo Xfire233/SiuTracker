@@ -26,7 +26,7 @@
   const loadAiDialog = () => (aiDialogModulePromise ??= import('./AiAssistantDialog.svelte'));
   let taskMenuEl = $state<M3eMenuElement | null>(null);
   let prioMenuEl = $state<M3eMenuElement | null>(null);
-  let expandedGroup = $state<'organize' | 'sort' | 'pin' | null>(null);
+  let expandedGroup = $state<'sort' | 'pin' | null>(null);
   let activePrioMode = $state<'single' | 'batch' | null>(null);
 
   let menuTask = $derived(
@@ -62,11 +62,22 @@
   let lastTaskNonce = 0;
   $effect(() => {
     const req = store.taskMenu;
-    if (req && req.nonce !== lastTaskNonce && taskMenuEl) {
-      lastTaskNonce = req.nonce;
-      expandedGroup = null;
-      queueMicrotask(() => void taskMenuEl?.show(req.anchor));
+    const menu = taskMenuEl;
+    if (!menu) return;
+    if (!req) {
+      if (menu.isOpen) menu.hide(true);
+      return;
     }
+    if (req.nonce === lastTaskNonce) return;
+    lastTaskNonce = req.nonce;
+    expandedGroup = null;
+    const releaseBounds = bindTaskMenuBounds(menu);
+    queueMicrotask(async () => {
+      if (store.taskMenu?.nonce !== req.nonce) return;
+      await menu.show(req.anchor);
+      menu.scrollTop = 0;
+    });
+    return releaseBounds;
   });
 
   let lastSinglePrioNonce = 0;
@@ -111,34 +122,19 @@
   });
 
   let menuTaskIsAbandoned = $derived(menuTask ? menuTask.status === 'abandoned' : false);
-  let menuTaskIsClosed = $derived(menuTask ? isTaskClosed(menuTask.status) : false);
-
-  let menuTaskIsList = $derived(menuTask ? Boolean(menuTask.isList || menuTask.nonCompletable) : false);
-
-  let menuTaskCanIndentIntoList = $derived.by(() => {
-    if (!menuTask) return false;
-    const rows = currentActiveRows();
-    const idx = rows.findIndex((r) => r.kind === 'task' && r.task.id === menuTask.id);
-    if (idx <= 0) return false;
-    const myDepth = rows[idx]!.depth;
-    for (let i = idx - 1; i >= 0; i -= 1) {
-      const row = rows[i]!;
-      if (row.kind !== 'task') continue;
-      if (row.depth < myDepth) break;
-      if (row.depth === myDepth) {
-        return Boolean(row.task.isList || row.task.nonCompletable);
-      }
+  let menuChildren = $derived.by(() => {
+    if (!menuTask) return 'none';
+    let hasChildren = false;
+    const tasks = store.state.tasks;
+    for (const id in tasks) {
+      const child = tasks[id];
+      if (!child || child.deletedAt !== null || child.parentId !== menuTask.id) continue;
+      if (!isTaskClosed(child.status) && !child.nonCompletable) return 'actionable';
+      hasChildren = true;
     }
-    return false;
+    return hasChildren ? 'present' : 'none';
   });
-
-  let menuTaskHasUndoneCompletableChild = $derived(
-    menuTask
-      ? Object.values(store.state.tasks).some(
-          (t) => t.deletedAt === null && t.parentId === menuTask.id && !isTaskClosed(t.status) && !t.nonCompletable,
-        )
-      : false,
-  );
+  let menuTaskIsList = $derived(Boolean(menuTask?.isList || menuTask?.nonCompletable || menuChildren !== 'none'));
 
   let menuTaskInInbox = $derived(
     menuTask ? isInInboxScope(store.state.tasks, menuTask.id) : false,
@@ -267,18 +263,46 @@
     store.moveDialogTaskId = null;
   }
 
-  function toggleMenuGroup(group: 'organize' | 'sort' | 'pin', e: Event): void {
-    e.stopPropagation();
+  function bindTaskMenuBounds(menu: M3eMenuElement): () => void {
+    const viewport = window.visualViewport;
+    const updateViewport = () => {
+      const top = viewport?.pageTop ?? window.scrollY;
+      const height = viewport?.height ?? document.documentElement.clientHeight;
+      menu.style.setProperty('--task-menu-viewport-top', `${top}px`);
+      menu.style.setProperty('--task-menu-viewport-bottom', `${top + height}px`);
+    };
+    // m3e flips above/below and recalculates on resize, but shifts only horizontally.
+    // Its inline top remains the anchor preference; CSS clamps that position using the current menu height.
+    let lastTop = '';
+    const updateAnchor = () => {
+      const top = menu.style.top;
+      if (lastTop === top) return;
+      lastTop = top;
+      menu.style.setProperty('--task-menu-anchor-top', top);
+    };
+    const positionObserver = new MutationObserver(updateAnchor);
+    positionObserver.observe(menu, { attributes: true, attributeFilter: ['style'] });
+    updateViewport();
+    updateAnchor();
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('scroll', updateViewport, { passive: true });
+    viewport?.addEventListener('resize', updateViewport);
+    viewport?.addEventListener('scroll', updateViewport, { passive: true });
+    return () => {
+      positionObserver.disconnect();
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('scroll', updateViewport);
+      viewport?.removeEventListener('resize', updateViewport);
+      viewport?.removeEventListener('scroll', updateViewport);
+    };
+  }
+
+  function toggleMenuGroup(group: 'sort' | 'pin', e: Event): void {
+    // Keep this menu open instead of taking the usual m3e-menu-item auto-close path.
+    e.preventDefault();
     expandedGroup = expandedGroup === group ? null : group;
   }
 
-  function handleMenuGroupKeydown(group: 'organize' | 'sort' | 'pin', e: KeyboardEvent): void {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      e.stopPropagation();
-      expandedGroup = expandedGroup === group ? null : group;
-    }
-  }
   function addAndAttachTag(): void {
     if (!tagTask) return;
     const newId = store.addTag(quickTagDraft);
@@ -288,25 +312,49 @@
     quickTagDraft = '';
   }
 
-  function currentActiveRows() {
-    return store.builtinRoute === 'inbox' && store.zoomTask === null ? store.inboxRows : store.mainRows;
-  }
-
-  function currentKeyPrefix() {
-    return store.builtinRoute === 'inbox' && store.zoomTask === null ? 'inbox:' : '';
+  function toggleTaskList(): void {
+    if (!menuTask || menuChildren !== 'none') return;
+    store.patchTask(
+      menuTask.id,
+      menuTaskIsList ? { isList: false, nonCompletable: false } : { isList: true },
+      menuTaskIsList ? '已取消清单' : '已设为清单',
+      true,
+    );
   }
 </script>
 
 <!-- Shared row action menu -->
 <m3e-menu
   bind:this={taskMenuEl}
+  class="task-overflow"
   position-x="before"
   position-y="below"
+  onkeydown={(e: KeyboardEvent) => e.stopPropagation()}
   ontoggle={(e: ToggleEvent) => {
-    if (e.newState === 'closed') expandedGroup = null;
+    if (e.newState === 'closed' && !taskMenuEl?.isOpen) {
+      store.taskMenu = null;
+      expandedGroup = null;
+    }
   }}
 >
   {#if menuTask}
+    <m3e-menu-item onclick={() => (store.detailTaskId = menuTask.id)}>
+      <Icon slot="icon" name="edit" size={16} />
+      查看详情
+    </m3e-menu-item>
+
+    {#if menuTask.status !== 'done'}
+      <m3e-menu-item
+        data-tone="list"
+        disabled={menuChildren !== 'none'}
+        title={menuChildren !== 'none' ? '请先移走或删除子项后再取消清单' : ''}
+        onclick={toggleTaskList}
+      >
+        <span slot="icon" class="menu-tone-icon"><Icon name="checklist" size={16} /></span>
+        {menuTaskIsList ? '取消清单' : '设为清单'}
+      </m3e-menu-item>
+    {/if}
+
     {#if menuTaskIsList && !(store.rowDisplay.rowActions ?? ['add-child', 'none']).includes('zoom')}
       <m3e-menu-item
         data-tone="list"
@@ -317,34 +365,6 @@
       >
         <span slot="icon" class="menu-tone-icon"><Icon name="openInFull" size={16} /></span>
         进入清单
-      </m3e-menu-item>
-    {/if}
-
-    {#if !menuTaskIsClosed && !menuTask.nonCompletable}
-      <m3e-menu-item
-        data-tone="due"
-        onclick={() => {
-          store.dueDialogTaskId = menuTask.id;
-          taskMenuEl?.hide();
-        }}
-      >
-        <span slot="icon" class="menu-tone-icon"><Icon name="event" size={16} /></span>
-        日期…
-      </m3e-menu-item>
-    {/if}
-
-    {#if !menuTaskIsClosed}
-      <m3e-menu-item
-        data-tone="priority"
-        onclick={() => {
-          const anchor = store.taskMenu?.anchor;
-          const id = menuTask.id;
-          taskMenuEl?.hide();
-          if (anchor) store.openPriorityMenu(id, anchor);
-        }}
-      >
-        <span slot="icon" class="menu-tone-icon"><Icon name="flag" size={16} /></span>
-        优先级…
       </m3e-menu-item>
     {/if}
 
@@ -359,19 +379,6 @@
       标签…
     </m3e-menu-item>
 
-    {#if !menuTaskIsClosed}
-      <m3e-menu-item
-        data-tone="pin"
-        onclick={() => {
-          store.togglePin(menuTask.id);
-          taskMenuEl?.hide();
-        }}
-      >
-        <span slot="icon" class="menu-tone-icon"><Icon name={menuTask.isPinned ? 'keep' : 'keepOutline'} size={16} /></span>
-        {menuTask.isPinned ? '取消置顶' : '置顶'}
-      </m3e-menu-item>
-    {/if}
-
     {#if menuTaskInInbox}
       <m3e-menu-item
         data-tone="add"
@@ -385,8 +392,7 @@
       </m3e-menu-item>
     {/if}
 
-
-    {#if menuTaskIsList && menuTaskHasUndoneCompletableChild}
+    {#if menuChildren === 'actionable'}
       <m3e-menu-item
         data-tone="done"
         onclick={() => {
@@ -427,102 +433,21 @@
 
     <m3e-divider></m3e-divider>
 
-    <div
-      class="menu-group-toggle"
-      data-tone="move"
-      role="button"
-      tabindex="0"
-      aria-expanded={expandedGroup === 'organize'}
-      onclick={(e) => toggleMenuGroup('organize', e)}
-      onkeydown={(e) => handleMenuGroupKeydown('organize', e)}
-    >
-      <span class="menu-tone-icon"><Icon name="driveFileMove" size={16} /></span>
-      <span class="menu-group-toggle-label">整理位置</span>
-      <span class="menu-group-chevron"><Icon name="chevronRight" size={18} /></span>
-    </div>
-    {#if expandedGroup === 'organize'}
-      <div class="menu-group-children">
-        <m3e-menu-item
-          data-tone="move"
-          onclick={() => {
-            store.moveDialogTaskId = menuTask.id;
-            taskMenuEl?.hide();
-          }}
-        >
-          <span slot="icon" class="menu-tone-icon"><Icon name="driveFileMove" size={16} /></span>
-          移到清单…
-        </m3e-menu-item>
-        <m3e-menu-item
-          data-tone="move"
-          onclick={() => {
-            store.nudgeSibling(menuTask.id, -1, currentActiveRows());
-            taskMenuEl?.hide();
-          }}
-        >
-          <span slot="icon" class="menu-tone-icon"><Icon name="arrowUpward" size={16} /></span>
-          上移
-        </m3e-menu-item>
-        <m3e-menu-item
-          data-tone="move"
-          onclick={() => {
-            store.nudgeSibling(menuTask.id, 1, currentActiveRows());
-            taskMenuEl?.hide();
-          }}
-        >
-          <span slot="icon" class="menu-tone-icon"><Icon name="arrowDownward" size={16} /></span>
-          下移
-        </m3e-menu-item>
-        {#if menuTaskCanIndentIntoList}
-          <m3e-menu-item
-            data-tone="move"
-            onclick={() => {
-              store.indentTask(menuTask.id, currentActiveRows(), currentKeyPrefix());
-              taskMenuEl?.hide();
-            }}
-          >
-            <span slot="icon" class="menu-tone-icon"><Icon name="indentIncrease" size={16} /></span>
-            缩进为子项
-          </m3e-menu-item>
-        {/if}
-        {#if menuTask.parentId !== null}
-          <m3e-menu-item
-            data-tone="move"
-            onclick={() => {
-              store.outdentTask(menuTask.id);
-              taskMenuEl?.hide();
-            }}
-          >
-            <span slot="icon" class="menu-tone-icon"><Icon name="indentDecrease" size={16} /></span>
-            移到上一层
-          </m3e-menu-item>
-        {/if}
-        <m3e-menu-item
-          data-tone="move"
-          onclick={() => {
-            store.toggleTaskSelected(menuTask.id, true);
-            taskMenuEl?.hide();
-          }}
-        >
-          <span slot="icon" class="menu-tone-icon"><Icon name="selectAll" size={16} /></span>
-          多选
-        </m3e-menu-item>
-      </div>
-    {/if}
+    <m3e-menu-item data-tone="move" onclick={() => store.toggleTaskSelected(menuTask.id, true)}>
+      <span slot="icon" class="menu-tone-icon"><Icon name="selectAll" size={16} /></span>
+      多选
+    </m3e-menu-item>
 
     {#if menuTaskIsList}
-      <div
-        class="menu-group-toggle"
+      <m3e-menu-item
         data-tone="sort"
-        role="button"
-        tabindex="0"
         aria-expanded={expandedGroup === 'sort'}
-        onclick={(e) => toggleMenuGroup('sort', e)}
-        onkeydown={(e) => handleMenuGroupKeydown('sort', e)}
+        onclickcapture={(e: MouseEvent) => toggleMenuGroup('sort', e)}
       >
-        <span class="menu-tone-icon"><Icon name="sort" size={16} /></span>
-        <span class="menu-group-toggle-label">子项排序</span>
-        <span class="menu-group-chevron"><Icon name="chevronRight" size={18} /></span>
-      </div>
+        <span slot="icon" class="menu-tone-icon"><Icon name="sort" size={16} /></span>
+        子项排序
+        <Icon slot="trailing-icon" name={expandedGroup === 'sort' ? 'expandMore' : 'chevronRight'} size={18} />
+      </m3e-menu-item>
       {#if expandedGroup === 'sort'}
         <div class="menu-group-children">
           {#each [null, 'manual', 'priority', 'due'] as Array<SortField | null> as sortOpt (sortOpt ?? 'inherit')}
@@ -540,19 +465,11 @@
       {/if}
     {/if}
 
-    <div
-      class="menu-group-toggle"
-      data-tone="nav"
-      role="button"
-      tabindex="0"
-      aria-expanded={expandedGroup === 'pin'}
-      onclick={(e) => toggleMenuGroup('pin', e)}
-      onkeydown={(e) => handleMenuGroupKeydown('pin', e)}
-    >
-      <span class="menu-tone-icon"><Icon name="keepOutline" size={16} /></span>
-      <span class="menu-group-toggle-label">固定到导航</span>
-      <span class="menu-group-chevron"><Icon name="chevronRight" size={18} /></span>
-    </div>
+    <m3e-menu-item data-tone="nav" aria-expanded={expandedGroup === 'pin'} onclickcapture={(e: MouseEvent) => toggleMenuGroup('pin', e)}>
+      <span slot="icon" class="menu-tone-icon"><Icon name="keepOutline" size={16} /></span>
+      固定到导航
+      <Icon slot="trailing-icon" name={expandedGroup === 'pin' ? 'expandMore' : 'chevronRight'} size={18} />
+    </m3e-menu-item>
     {#if expandedGroup === 'pin'}
       <div class="menu-group-children">
         <m3e-menu-item
@@ -588,19 +505,6 @@
         </m3e-menu-item>
       </div>
     {/if}
-
-    <m3e-divider></m3e-divider>
-
-    <m3e-menu-item
-      data-tone="danger"
-      onclick={() => {
-        store.softDelete(menuTask.id);
-        taskMenuEl?.hide();
-      }}
-    >
-      <span slot="icon" class="menu-tone-icon"><Icon name="delete" size={16} /></span>
-      移入回收站
-    </m3e-menu-item>
   {/if}
 </m3e-menu>
 
@@ -756,7 +660,7 @@
         {/if}
         <m3e-divider></m3e-divider>
         {#if moveCandidates.length === 0 && !moveFilter.trim()}
-          <span class="trash-meta" style="padding: 8px 10px;">还没有清单，点开任意待办开启「设为清单」即可。</span>
+          <span class="trash-meta" style="padding: 8px 10px;">还没有清单，可以在待办的更多操作里选择「设为清单」。</span>
         {:else}
           {#each moveCandidates as cand (cand.id)}
             <div style={`padding-inline-start: ${Math.min(cand.depth, 6) * 14}px;`}>
@@ -903,3 +807,18 @@
     <mod.default />
   {/await}
 {/if}
+
+<style>
+  .task-overflow {
+    --_menu-top: calc(var(--task-menu-viewport-top, 0px) + max(8px, env(safe-area-inset-top, 0px)));
+    --_menu-bottom: calc(var(--task-menu-viewport-bottom, 100dvh) - max(8px, env(safe-area-inset-bottom, 0px)));
+    --m3e-menu-container-max-height: min(520px, calc(var(--_menu-bottom) - var(--_menu-top)));
+    max-height: var(--m3e-menu-container-max-height);
+    overscroll-behavior-y: contain;
+    translate: 0 clamp(
+      calc(var(--_menu-top) - var(--task-menu-anchor-top, 0px)),
+      0px,
+      calc(var(--_menu-bottom) - var(--task-menu-anchor-top, 0px) - 100%)
+    );
+  }
+</style>

@@ -365,11 +365,71 @@ describe('Field-group HLC merge, vectorClock conflict filtering, cycle break, an
     expect(mConc.conflicts).toHaveLength(1);
     expect(mConc.conflicts[0]).toMatchObject({ fieldGroup: 'title', reason: 'concurrent-edit', loserValue: '买鲜奶' });
 
-    const restored = restoreConflictLoser(mConc.state, mConc.conflicts[0]!, '2026-12-10T12:07:00.000Z');
+    const recolored = updateTask(mConc.state, taskId, { iconColor: '#55aabb' }, NOW_ISO, TODAY);
+    const restored = restoreConflictLoser(recolored, mConc.conflicts[0]!, '2026-12-10T12:07:00.000Z');
     expect(restored.ok).toBe(true);
     if (restored.ok) {
       expect(restored.state.tasks[taskId]!.title).toBe('买鲜奶');
+      expect(restored.state.tasks[taskId]!.iconColor).toBe('#55AABB');
     }
+  });
+
+  it('syncs color-only changes and resets without disturbing concurrent notes or display settings', () => {
+    const empty = createEmptyState();
+    const tid = 'color-task';
+    const created = createTask(empty, { title: 'Project', isList: true }, NOW_ISO, TODAY, () => tid);
+    const base = stepDelta(empty, updateViewConfig(created.state, { theme: 'dark' }), createEmptySyncMeta(), 'devA', NOW_MS);
+    const colorA = stepDelta(base.state, updateViewConfig(
+      updateTask(base.state, tid, { iconColor: '#345baa' }, NOW_ISO, TODAY),
+      { themeColor: '#cdcaca' },
+    ), base.meta, 'devA', NOW_MS + 1_000);
+    const noteB = stepDelta(base.state, updateViewConfig(
+      updateTask(base.state, tid, { note: 'Offline note' }, NOW_ISO, TODAY),
+      { showCompleted: false },
+    ), base.meta, 'devB', NOW_MS + 2_000);
+
+    const received = mergeDevicePayloads({
+      localState: noteB.state,
+      localMeta: noteB.meta,
+      localDeviceId: 'devB',
+      peers: [buildDevicePayload(colorA.state, colorA.meta, 'devA', 'Phone', NOW_ISO, CURRENT_SCHEMA_VERSION)],
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS + 3_000,
+      nextId: makeIdGen('color-conflict'),
+    });
+    expect(received.conflicts).toEqual([]);
+    expect(received.state.tasks[tid]).toMatchObject({ title: 'Project', iconColor: '#345BAA', note: 'Offline note' });
+    expect(received.state.viewConfig).toMatchObject({ theme: 'dark', themeColor: '#CDCACA', showCompleted: false });
+
+    const cleared = stepDelta(received.state, updateTask(received.state, tid, { iconColor: null }, NOW_ISO, TODAY), received.meta, 'devB', NOW_MS + 4_000);
+    const roundTrip = mergeDevicePayloads({
+      localState: colorA.state,
+      localMeta: colorA.meta,
+      localDeviceId: 'devA',
+      peers: [buildDevicePayload(cleared.state, cleared.meta, 'devB', 'Web', NOW_ISO, CURRENT_SCHEMA_VERSION)],
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS + 5_000,
+      nextId: makeIdGen('reset-conflict'),
+    });
+    expect(roundTrip.conflicts).toEqual([]);
+    expect(roundTrip.state.tasks[tid]).toMatchObject({ title: 'Project', iconColor: null, note: 'Offline note' });
+
+    const renamed = stepDelta(colorA.state, updateTask(colorA.state, tid, { title: 'Renamed' }, NOW_ISO, TODAY), colorA.meta, 'devA', NOW_MS + 3_500);
+    const concurrent = mergeDevicePayloads({
+      localState: renamed.state,
+      localMeta: renamed.meta,
+      localDeviceId: 'devA',
+      peers: [buildDevicePayload(cleared.state, cleared.meta, 'devB', 'Web', NOW_ISO, CURRENT_SCHEMA_VERSION)],
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS + 5_000,
+      nextId: makeIdGen('title-conflict'),
+    });
+    expect(concurrent.state.tasks[tid]).toMatchObject({ title: 'Project', iconColor: null });
+    expect(concurrent.conflicts).toHaveLength(1);
+    expect(concurrent.conflicts[0]?.fieldGroup).toBe('title');
+    const restored = restoreConflictLoser(concurrent.state, concurrent.conflicts[0]!, NOW_ISO);
+    expect(restored.ok).toBe(true);
+    if (restored.ok) expect(restored.state.tasks[tid]).toMatchObject({ title: 'Renamed', iconColor: '#345BAA' });
   });
 
   it('converges identically across all merge orders when breaking concurrent reparenting cycles and preserves independent desktop/mobile nav slots', () => {
@@ -530,10 +590,10 @@ describe('WebDAV per-device-v1 orchestrator, E2EE, fail-closed integrity, and re
     dav.files.clear();
 
     // Empty directory -> initialize with E2EE.
-    const phoneCreated = createTask(createEmptyState(), { title: '手机任务', status: 'active' }, NOW_ISO, TODAY, () => 'task-p1');
+    const phoneCreated = createTask(createEmptyState(), { title: '手机任务', status: 'active', iconColor: '#ab2453' }, NOW_ISO, TODAY, () => 'task-p1');
     const initRes = await initializeRemoteVault({
       endpoint: ENDPOINT,
-      localState: phoneCreated.state,
+      localState: updateViewConfig(phoneCreated.state, { themeColor: '#cf7291' }),
       localMeta: null,
       deviceId: 'android-main',
       deviceLabel: 'Pixel 私密设备',
@@ -576,6 +636,8 @@ describe('WebDAV per-device-v1 orchestrator, E2EE, fail-closed integrity, and re
     expect(joinRes.ok).toBe(true);
     if (!joinRes.ok) return;
     expect(Object.keys(joinRes.state.tasks).sort()).toEqual(['task-p1', 'task-w1']);
+    expect(joinRes.state.tasks['task-p1']?.iconColor).toBe('#AB2453');
+    expect(joinRes.state.viewConfig.themeColor).toBe('#CF7291');
 
     // Phone pulls Web's snapshot.
     clockMs += 5_000;

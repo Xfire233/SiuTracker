@@ -52,6 +52,7 @@ SiuTracker/
 ### 3.1 `Task`
 - 层级与顺序：`id`、`parentId: string | null`、`order: number`（同层同值按 `id` 字典序稳定决胜）。
 - 内容与状态：`title`、`note: string`、`status: 'inbox' | 'active' | 'done'`、`completedAt: string | null`。
+- 图标颜色：`iconColor?: string | null`，六位十六进制 `#RRGGBB`；缺省/`null` 使用中性默认色。与标题共用 `title` 字段组同步，进入无损备份、子树模板与 AI 工具契约。
 - 优先级与聚焦：`priority: 'inherit' | 'none' | 'low' | 'medium' | 'high' | 'urgent'`、`isPinned: boolean`、`pinnedOrder: number | null`、`isFocused: boolean`、`focusedDate: string | null`（当地 `YYYY-MM-DD`）、`focusOrder: number | null`。
 - 可选时间：`scheduledAt: string | null`、`scheduledEndAt: string | null`、`scheduledHasTime: boolean`、`dueAt: string | null`、`dueHasTime: boolean`、`clearDue?: boolean`（未另设 `dueAt` 且未置 `clearDue` 时，截止时间由 `core` 辅助函数默认取 `scheduledEndAt ?? scheduledAt`；用户点 `×` 清除截止时置 `clearDue = true` 且不动 `scheduledAt`；设置 `dueAt` 不反推 `scheduledAt`；纯日期存 `YYYY-MM-DD`，不经 UTC 午夜换算，带时刻默认当地墙上时间）。
 - 重复与组织：`recurrence: RecurrenceRule | null`（含周期、锚点、月末原始锚定日与 `resetChildrenOnRepeat: boolean`，默认 `false`）、`tagIds: string[]`、`childSortOverride: SortSpec | null`。
@@ -62,7 +63,7 @@ SiuTracker/
 - `id`、`name`（去重归一化）、`color: string | null`、`order: number` 及通用时间戳 / `deletedAt` / `rev`。
 
 ### 3.3 `ViewConfig`（可同步配置）
-- `rowDisplay`（行字段显隐/顺序、密度、优先级淡底色开关）、`theme`（`'light' | 'dark' | 'system'`，默认本机优先）、`defaultSort`、`defaultHomeTarget`、`showCompleted`、`createDefaults`（默认新建落点、纯日期默认提醒时刻、常用快捷日期/计划时长预设）。
+- `rowDisplay`（行字段显隐/顺序、密度、优先级淡底色开关）、`theme`（`'light' | 'dark' | 'system'`，默认本机优先）、`themeColor`（Material 种子色，默认 `#2A6558`，与主题字段组同步）、`defaultSort`、`defaultHomeTarget`、`showCompleted`、`createDefaults`（默认新建落点、纯日期默认提醒时刻、常用快捷日期/计划时长预设）。
 - `nav.desktop` 与 `nav.mobile`：独立槽位数组，元素为判别联合 `NavEntryRef`（`builtin-view` | `action` | `custom-page` | `tag` | `task` | `persistent-menu`）；校验器强制两端各有唯一不可删 `persistent-menu`。
 - `menu`：两级分组结构，固定保留不可删的「编辑导航 / 菜单」与「恢复默认」系统入口。
 - `customPages[]`：`id`、`title`、`icon`、`sections[]`（`source`、`filter`、`presentation`、`sort`、`rowDisplayOverride`）。
@@ -71,6 +72,7 @@ SiuTracker/
 - `deviceId`、WebDAV 凭据、可选 E2EE 派生缓存、所有 LLM API Key（Web 端允许本机浏览器存储并首次提示风险，另提供「仅本次会话」开关；Android 存系统安全存储）。
 - Android 设备日历 `taskId ↔ nativeEventId` 映射与已勾选只读外部日历 ID。
 - 折叠展开态缓存、内存 Undo 栈、本地 `Conflict Record` 与 Android 原生分享/小组件待合并队列。
+- 当前显示筛选（`TaskFilterSpec`）仅存会话内存；复用核心匹配规则，与当前视图/区块的数据范围取交集，不写入 `ViewConfig`。
 - **Android 备份排除（M3）**：通过 Auto Backup 规则排除上述凭据、`deviceId` 与本机日历行号映射。
 
 ## 4. 关键平台与性能约束

@@ -102,6 +102,7 @@ export function makeTaskRow(
   tasks: Readonly<Record<string, Task>>,
   todayYmd: string,
   nowLocalIso: string,
+  flatMatch = false,
 ): ProjectedTaskRow {
   const children = index.childrenByParent.get(task.id) ?? [];
   let childDone = 0;
@@ -122,7 +123,7 @@ export function makeTaskRow(
     priorityInherited: prio.inherited,
     effectiveDue: due,
     overdue: !isTaskClosed(task.status) && isDueOverdue(due, todayYmd, nowLocalIso),
-    hasChildren: children.length > 0,
+    hasChildren: !flatMatch && children.length > 0,
     childDone,
     childTotal,
     isExpanded,
@@ -142,6 +143,8 @@ export interface ProjectTreeOptions {
   todayYmd: string;
   nowLocalIso: string;
   keyPrefix?: string;
+  /** Return explicit matches in this tree, including those below collapsed ancestors. */
+  matchesTask?: (task: Task) => boolean;
 }
 
 export function appendChildren(
@@ -157,6 +160,7 @@ export function appendChildren(
   index: TreeIndex,
   todayYmd: string,
   nowLocalIso: string,
+  matchesTask?: (task: Task) => boolean,
 ): void {
   const effectiveSort = getEffectiveSort(parentId, state.tasks, state.viewConfig.defaultSort);
   const activeOrContext: Task[] = [];
@@ -177,24 +181,27 @@ export function appendChildren(
   for (const item of orderedActive) {
     const isContextOnlyDone = isTaskClosed(item.status);
     const expandKey = keyPrefix ? `${keyPrefix}${item.id}` : item.id;
-    const isExpanded = expandedIds.has(expandKey);
+    const isExpanded = !matchesTask && expandedIds.has(expandKey);
     const children = index.childrenByParent.get(item.id) ?? [];
-    out.push(
-      makeTaskRow(
-        item,
-        keyPrefix,
-        depth,
-        isExpanded && children.length > 0,
-        isContextOnlyDone,
-        false,
-        effectiveSort,
-        index,
-        state.tasks,
-        todayYmd,
-        nowLocalIso,
-      ),
-    );
-    if (isExpanded && children.length > 0) {
+    if (!matchesTask || ((!isContextOnlyDone || showCompleted) && matchesTask(item))) {
+      out.push(
+        makeTaskRow(
+          item,
+          keyPrefix,
+          matchesTask ? 0 : depth,
+          isExpanded && children.length > 0,
+          !matchesTask && isContextOnlyDone,
+          Boolean(matchesTask),
+          effectiveSort,
+          index,
+          state.tasks,
+          todayYmd,
+          nowLocalIso,
+          Boolean(matchesTask),
+        ),
+      );
+    }
+    if ((matchesTask || isExpanded) && children.length > 0) {
       appendChildren(
         out,
         item.id,
@@ -208,43 +215,49 @@ export function appendChildren(
         index,
         todayYmd,
         nowLocalIso,
+        matchesTask,
       );
     }
   }
 
   if (showCompleted && pureDone.length > 0) {
     const parentKey = `${keyPrefix}done:${parentId ?? 'root'}`;
-    const isExpanded = expandedDoneGroupKeys.has(parentKey);
-    out.push({
-      kind: 'done-toggle',
-      rowKey: parentKey,
-      parentKey,
-      parentId,
-      depth,
-      count: pureDone.length,
-      isExpanded,
-    });
-    if (isExpanded) {
+    const isExpanded = !matchesTask && expandedDoneGroupKeys.has(parentKey);
+    if (!matchesTask) {
+      out.push({
+        kind: 'done-toggle',
+        rowKey: parentKey,
+        parentKey,
+        parentId,
+        depth,
+        count: pureDone.length,
+        isExpanded,
+      });
+    }
+    if (matchesTask || isExpanded) {
       for (const item of sortDoneSiblings(pureDone)) {
         const expandKey = keyPrefix ? `${keyPrefix}${item.id}` : item.id;
         const children = index.childrenByParent.get(item.id) ?? [];
-        const childExpanded = expandedIds.has(expandKey);
-        out.push(
-          makeTaskRow(
-            item,
-            keyPrefix,
-            depth,
-            childExpanded && children.length > 0,
-            false,
-            false,
-            effectiveSort,
-            index,
-            state.tasks,
-            todayYmd,
-            nowLocalIso,
-          ),
-        );
-        if (childExpanded && children.length > 0) {
+        const childExpanded = !matchesTask && expandedIds.has(expandKey);
+        if (!matchesTask || matchesTask(item)) {
+          out.push(
+            makeTaskRow(
+              item,
+              keyPrefix,
+              matchesTask ? 0 : depth,
+              childExpanded && children.length > 0,
+              false,
+              Boolean(matchesTask),
+              effectiveSort,
+              index,
+              state.tasks,
+              todayYmd,
+              nowLocalIso,
+              Boolean(matchesTask),
+            ),
+          );
+        }
+        if ((matchesTask || childExpanded) && children.length > 0) {
           appendChildren(
             out,
             item.id,
@@ -258,6 +271,7 @@ export function appendChildren(
             index,
             todayYmd,
             nowLocalIso,
+            matchesTask,
           );
         }
       }
@@ -291,6 +305,7 @@ export function projectTreeRows(state: AppState, options: ProjectTreeOptions): P
     index,
     options.todayYmd,
     options.nowLocalIso,
+    options.matchesTask,
   );
   return out;
 }
@@ -302,10 +317,11 @@ export function projectFocusRows(
   showCompleted: boolean,
   todayYmd: string,
   nowLocalIso: string,
+  matchesTask?: (task: Task) => boolean,
 ): ProjectedRow[] {
   const index = buildTreeIndex(state.tasks);
   const focused = Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && t.isFocused)
+    .filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && t.isFocused && (!matchesTask || matchesTask(t)))
     .sort(
       (a, b) =>
         (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) ||
@@ -317,7 +333,7 @@ export function projectFocusRows(
   const out: ProjectedRow[] = [];
   for (const item of focused) {
     const children = index.childrenByParent.get(item.id) ?? [];
-    const isExpanded = expandedIds.has(`${keyPrefix}${item.id}`);
+    const isExpanded = !matchesTask && expandedIds.has(`${keyPrefix}${item.id}`);
     out.push(
       makeTaskRow(
         item,
@@ -331,6 +347,7 @@ export function projectFocusRows(
         state.tasks,
         todayYmd,
         nowLocalIso,
+        Boolean(matchesTask),
       ),
     );
     if (isExpanded && children.length > 0) {

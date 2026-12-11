@@ -10,6 +10,7 @@
   import { formatWeekdayShort } from '../lib/dateFormat';
   import { CALENDAR_MODE_LABELS, EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
+  import { checkmarkColor } from '../lib/taskIconColor';
   import Icon from './Icon.svelte';
   import QuickAdd from './QuickAdd.svelte';
 
@@ -26,21 +27,20 @@
       todayYmd: store.todayYmd,
       nowLocalIso: store.nowLocalIso,
       showCompleted: store.viewConfig.showCompleted,
+      matchesTask: store.taskDisplayMatches,
     }),
   );
+  let startYmd = $derived(projection.days[0]?.ymd);
+  let endYmd = $derived(projection.days[projection.days.length - 1]?.ymd);
 
   $effect(() => {
-    if (!store.android.isNative) return;
-    const days = projection.days;
-    if (days.length === 0) return;
-    void store.android.loadExternalEventsForRange(days[0]!.ymd, days[days.length - 1]!.ymd);
+    if (store.android.isNative && startYmd && endYmd) {
+      void store.android.loadExternalEventsForRange(startYmd, endYmd);
+    }
   });
 
   let icsOverlayEvents = $derived.by<ExternalCalendarEvent[]>(() => {
-    const days = projection.days;
-    if (days.length === 0) return [];
-    const startYmd = days[0]!.ymd;
-    const endYmd = days[days.length - 1]!.ymd;
+    if (!startYmd || !endYmd) return [];
     return store.getIcsOverlayEvents(startYmd, endYmd).map((ev) => ({
       instanceId: ev.instanceId,
       eventId: ev.eventId,
@@ -332,7 +332,7 @@
               {/if}
 
               {#if day.entries.length === 0 && (externalByDay[day.ymd]?.length ?? 0) === 0}
-                <div class="trash-meta" style="padding: 4px 8px;">暂无排期</div>
+                <div class="trash-meta" style="padding: 4px 8px;">{store.taskDisplayMatches ? '没有符合筛选条件的待办' : '暂无排期'}</div>
               {:else}
                 {#each day.entries as entry (entry.key)}
                   <div
@@ -345,6 +345,10 @@
                     ondragend={() => store.endDrag()}
                   >
                     <m3e-checkbox
+                      style:--m3e-checkbox-unselected-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                      style:--m3e-checkbox-unselected-hover-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                      style:--m3e-checkbox-selected-container-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                      style:--m3e-checkbox-selected-icon-color={entry.task.iconColor ? checkmarkColor(entry.task.iconColor) : 'var(--md-sys-color-surface)'}
                       checked={entry.task.status === 'done'}
                       aria-label={`完成 ${entry.task.title}`}
                       onchange={() => store.toggleDone(entry.task.id)}
@@ -413,7 +417,7 @@
         </m3e-icon-button>
       </div>
       {#if projection.unscheduled.length === 0}
-        <p class="trash-meta" style="margin: 8px 0;">全部活跃待办均已安排日期。</p>
+        <p class="trash-meta" style="margin: 8px 0;">{store.taskDisplayMatches ? '没有符合筛选条件的无日期待办。' : '全部活跃待办均已安排日期。'}</p>
       {:else}
         <div class="cal-unsched-list">
           {#each projection.unscheduled as row (row.rowKey)}

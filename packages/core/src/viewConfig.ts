@@ -1,3 +1,4 @@
+import { normalizeHexColor, normalizeIconColor } from './colors';
 import { normalizeIcsSubscriptionUrl } from './interop';
 import { normalizeRecurrenceExclusions } from './recurrence';
 import type {
@@ -10,6 +11,10 @@ import type {
   CustomPageTemplateId,
   CustomPageTemplateMeta,
   ExplicitPriority,
+  FuzzyTimeConfig,
+  FuzzyTimeCustomRule,
+  FuzzyTimeSlotKey,
+  FuzzyTimeSlots,
   IcsSubscription,
   ListDensity,
   MenuGroup,
@@ -26,6 +31,7 @@ import type {
   SectionPresentation,
   SectionSource,
   SortField,
+  Task,
   TaskFilterSpec,
   TaskTemplate,
   TaskTemplateNode,
@@ -198,10 +204,75 @@ export function createDefaultMenu(): MenuGroup[] {
   ];
 }
 
+export const FUZZY_TIME_SLOT_KEYS: readonly FuzzyTimeSlotKey[] = [
+  'dawn',
+  'earlyMorning',
+  'morning',
+  'noon',
+  'afternoon',
+  'evening',
+  'night',
+];
+
+export const MAX_FUZZY_TIME_CUSTOM_RULES = 30;
+
+export function createDefaultFuzzyTimes(): FuzzyTimeConfig {
+  return {
+    enabled: true,
+    slots: {
+      dawn: null,
+      earlyMorning: '09:00',
+      morning: '10:00',
+      noon: '12:00',
+      afternoon: '14:00',
+      evening: '18:00',
+      night: '20:00',
+    },
+    custom: [],
+  };
+}
+
+export function normalizeFuzzyTimes(raw: unknown): FuzzyTimeConfig {
+  const defaults = createDefaultFuzzyTimes();
+  if (!isPlainObject(raw)) return defaults;
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : defaults.enabled;
+  const slots: FuzzyTimeSlots = { ...defaults.slots };
+  if (isPlainObject(raw.slots)) {
+    for (const key of FUZZY_TIME_SLOT_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(raw.slots, key)) continue;
+      const val = raw.slots[key];
+      if (val === null || val === '') {
+        slots[key] = null;
+      } else if (typeof val === 'string' && HHMM_RE.test(val.trim())) {
+        slots[key] = val.trim();
+      }
+    }
+  }
+  const custom: FuzzyTimeCustomRule[] = [];
+  if (Array.isArray(raw.custom)) {
+    const seen = new Set<string>();
+    for (const entry of raw.custom) {
+      if (!isPlainObject(entry)) continue;
+      const keyword = typeof entry.keyword === 'string' ? entry.keyword.trim().replace(/\s+/g, ' ') : '';
+      const time = typeof entry.time === 'string' ? entry.time.trim() : '';
+      if (!keyword || keyword.length > 16 || !HHMM_RE.test(time)) continue;
+      const dedupeKey = keyword.toLocaleLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      custom.push({ keyword, time });
+      if (custom.length >= MAX_FUZZY_TIME_CUSTOM_RULES) break;
+    }
+  }
+  return { enabled, slots, custom };
+}
+
+export const DEFAULT_THEME_COLOR = '#2A6558';
+
 export function createDefaultViewConfig(): ViewConfig {
   return {
     rowDisplay: createDefaultRowDisplay(),
     theme: 'system',
+    themeColor: DEFAULT_THEME_COLOR,
     defaultSort: 'manual',
     defaultHomeTarget: { id: 'home-tasks', kind: 'builtin-view', view: 'tasks' },
     showCompleted: true,
@@ -217,6 +288,7 @@ export function createDefaultViewConfig(): ViewConfig {
     boardHideEmpty: false,
     trashRetentionDays: 30,
     taskTemplates: [],
+    fuzzyTimes: createDefaultFuzzyTimes(),
   };
 }
 
@@ -415,6 +487,7 @@ function sanitizeTaskTemplateNode(raw: unknown, depth: number): TaskTemplateNode
         ? raw.reminderTime.trim()
         : undefined;
   const reminderOffsets = sanitizeTemplateReminderOffsets(raw.reminderOffsets);
+  const iconColor = normalizeIconColor(raw.iconColor);
   const children = Array.isArray(raw.children)
     ? raw.children
         .map((c) => sanitizeTaskTemplateNode(c, depth + 1))
@@ -423,6 +496,7 @@ function sanitizeTaskTemplateNode(raw: unknown, depth: number): TaskTemplateNode
   return {
     title,
     note,
+    ...(iconColor !== undefined ? { iconColor } : {}),
     priority,
     ...(typeof raw.isList === 'boolean' ? { isList: raw.isList } : {}),
     ...(typeof raw.nonCompletable === 'boolean' ? { nonCompletable: raw.nonCompletable } : {}),
@@ -654,10 +728,12 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
       if (taskTemplates.length >= 40) break;
     }
   }
+  const fuzzyTimes = normalizeFuzzyTimes(raw.fuzzyTimes);
 
   return {
     rowDisplay: rd,
     theme: VALID_THEME[raw.theme as ThemePreference] ? (raw.theme as ThemePreference) : defaults.theme,
+    themeColor: normalizeHexColor(raw.themeColor) ?? defaults.themeColor,
     defaultSort: VALID_SORT[raw.defaultSort as SortField] ? (raw.defaultSort as SortField) : defaults.defaultSort,
     defaultHomeTarget,
     showCompleted: typeof raw.showCompleted === 'boolean' ? raw.showCompleted : defaults.showCompleted,
@@ -673,6 +749,20 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
     boardHideEmpty,
     trashRetentionDays,
     taskTemplates,
+    fuzzyTimes,
+  };
+}
+
+function resolveTaskTarget(task: Task, state: AppState, label = task.title): ResolvedTarget {
+  const isList = task.isList === true || task.nonCompletable === true || Object.values(state.tasks).some(
+    (t) => t.deletedAt === null && t.parentId === task.id,
+  );
+  return {
+    status: 'ok',
+    label,
+    icon: isList ? 'layers' : 'notes',
+    ...(task.iconColor !== undefined ? { iconColor: task.iconColor } : {}),
+    isLeafTask: !isList,
   };
 }
 
@@ -705,22 +795,14 @@ export function resolveNavEntryTarget(entry: NavEntryRef, state: AppState): Reso
       if (!task || task.deletedAt !== null) {
         return { status: 'deleted', label: entry.label ?? '目标已删除', fallbackKind: 'task' };
       }
-      const hasChildren = Object.values(state.tasks).some(
-        (t) => t.deletedAt === null && t.parentId === task.id,
-      );
-      return {
-        status: 'ok',
-        label: entry.label ?? task.title,
-        icon: hasChildren ? 'layers' : 'notes',
-        isLeafTask: !hasChildren,
-      };
+      return resolveTaskTarget(task, state, entry.label);
     }
   }
 }
 
 export function resolveSectionSource(source: SectionSource, state: AppState): ResolvedTarget {
   if (source.kind === 'all-active') return { status: 'ok', label: '全部活跃待办', icon: 'checklist' };
-  if (source.kind === 'focus') return { status: 'ok', label: '今日焦点', icon: 'wbSunny' };
+  if (source.kind === 'focus') return { status: 'ok', label: '今日焦点', icon: 'star' };
   if (source.kind === 'inbox') return { status: 'ok', label: '收集箱', icon: 'inbox' };
   if (source.kind === 'tag') {
     const tag = state.tags[source.tagId];
@@ -733,7 +815,7 @@ export function resolveSectionSource(source: SectionSource, state: AppState): Re
   if (!parent || parent.deletedAt !== null) {
     return { status: 'deleted', label: '绑定待办已删除', fallbackKind: 'task' };
   }
-  return { status: 'ok', label: parent.title, icon: 'layers' };
+  return resolveTaskTarget(parent, state);
 }
 
 function sameEntryTarget(a: NavEntryRef, b: NavEntryRef): boolean {
@@ -957,7 +1039,7 @@ export const CUSTOM_PAGE_TEMPLATES: readonly CustomPageTemplateMeta[] = [
     id: 'today-cockpit',
     title: '今日行动台',
     description: '每天打开先看这里：焦点、逾期、今天到期和收件箱一次看完',
-    icon: 'wbSunny',
+    icon: 'star',
     layout: 'stack',
     supportsSource: false,
     previewSections: ['今日焦点', '已逾期', '今天到期', '收集箱待整理'],
@@ -1035,7 +1117,7 @@ export function buildCustomPageFromTemplate(
     case 'today-cockpit':
       return {
         title: '今日行动台',
-        icon: 'wbSunny',
+        icon: 'star',
         layout: 'stack',
         sections: [
           {

@@ -61,15 +61,19 @@ export interface ProjectBoardOptions {
   todayYmd: string;
   nowLocalIso: string;
   keyPrefix?: string;
+  /** Match cards within the board scope, without expanding unrelated descendants. */
+  matchesTask?: (task: Task) => boolean;
 }
 
 export function projectBoardColumns(state: AppState, options: ProjectBoardOptions): BoardProjection {
   const index = buildTreeIndex(state.tasks);
   const keyPrefix = options.keyPrefix ?? `board:${options.dimension}:`;
-  const candidates =
-    options.tasks !== undefined
-      ? options.tasks.filter((t) => t.deletedAt === null && !isTaskClosed(t.status))
-      : Object.values(state.tasks).filter((t) => t.deletedAt === null && t.status === 'active');
+  const matchesTask = options.matchesTask;
+  const candidates = options.tasks !== undefined
+    ? options.tasks.filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && (!matchesTask || matchesTask(t)))
+    : options.dimension === 'parent'
+      ? []
+      : Object.values(state.tasks).filter((t) => t.deletedAt === null && t.status === 'active' && (!matchesTask || matchesTask(t)));
 
   const toRows = (items: readonly Task[], colId: string, showBreadcrumb: boolean): ProjectedRow[] => {
     const colPrefix = `${keyPrefix}${colId}:`;
@@ -77,7 +81,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
     const out: ProjectedRow[] = [];
     for (const item of sorted) {
       const children = index.childrenByParent.get(item.id) ?? [];
-      const isExpanded = options.expandedIds.has(`${colPrefix}${item.id}`);
+      const isExpanded = !matchesTask && options.expandedIds.has(`${colPrefix}${item.id}`);
       out.push(
         makeTaskRow(
           item,
@@ -91,6 +95,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
           state.tasks,
           options.todayYmd,
           options.nowLocalIso,
+          Boolean(matchesTask),
         ),
       );
       if (isExpanded && children.length > 0) {
@@ -200,15 +205,24 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
     state.tasks,
   );
   const candidateSet = options.tasks !== undefined ? new Set(candidates.map((t) => t.id)) : null;
+  function collectBoardMatches(parent: string, matches: (task: Task) => boolean, out: Task[]): void {
+    for (const child of index.childrenByParent.get(parent) ?? []) {
+      if (candidateSet ? candidateSet.has(child.id) : !isTaskClosed(child.status) && matches(child)) {
+        out.push(child);
+      }
+      collectBoardMatches(child.id, matches, out);
+    }
+  }
   const columns: BoardColumn[] = columnParents.map((colParent) => {
-    const children = (index.childrenByParent.get(colParent.id) ?? []).filter(
+    const children: Task[] = matchesTask ? [] : (index.childrenByParent.get(colParent.id) ?? []).filter(
       (c) => !isTaskClosed(c.status) && (candidateSet === null || candidateSet.has(c.id)),
     );
+    if (matchesTask) collectBoardMatches(colParent.id, matchesTask, children);
     return {
       id: colParent.id,
       title: colParent.title,
       count: children.length,
-      rows: toRows(children, colParent.id, false),
+      rows: toRows(children, colParent.id, Boolean(matchesTask)),
       createDefaults: { parentId: colParent.id },
     };
   });

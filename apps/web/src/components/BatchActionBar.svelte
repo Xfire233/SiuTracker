@@ -99,7 +99,7 @@
         </m3e-button>
 
         <m3e-button variant="outlined" size="extra-small" onclick={() => store.batchToggleFocus()}>
-          <Icon slot="icon" name="wbSunnyOutline" size={16} />
+          <Icon slot="icon" name="starOutline" size={16} />
           焦点
         </m3e-button>
       {/if}

@@ -83,15 +83,15 @@
 >
   <span slot="header">编辑底栏与菜单</span>
   <div class="detail-body">
-    <m3e-segmented-button aria-label="选择要编辑的区域">
+    <m3e-segmented-button class="nav-surfaces" aria-label="选择要编辑的区域">
       <m3e-button-segment value="desktop" checked={tab === 'desktop'} onclick={() => (tab = 'desktop')}>
-        桌面侧栏
+        <span>桌面</span>
       </m3e-button-segment>
       <m3e-button-segment value="mobile" checked={tab === 'mobile'} onclick={() => (tab = 'mobile')}>
-        移动底栏
+        <span>移动</span>
       </m3e-button-segment>
       <m3e-button-segment value="menu" checked={tab === 'menu'} onclick={() => (tab = 'menu')}>
-        「更多」菜单
+        <span>菜单</span>
       </m3e-button-segment>
     </m3e-segmented-button>
 
@@ -101,7 +101,9 @@
         {#each slots as entry, idx (entry.id)}
           {@const resolved = resolveNavEntryTarget(entry, store.state)}
           <div class="editor-slot-row">
-            <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={18} />
+            <span class="editor-entry-icon" style:color={resolved.status === 'ok' ? resolved.iconColor ?? undefined : undefined}>
+              <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={18} />
+            </span>
             <span class="editor-slot-label">
               {resolved.status === 'deleted' ? `目标已删除：${resolved.label}` : resolved.label}
               {#if entry.kind === 'persistent-menu'}
@@ -172,7 +174,9 @@
           {#each group.items as entry, idx (entry.id)}
             {@const resolved = resolveNavEntryTarget(entry, store.state)}
             <div class="editor-slot-row">
-              <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={17} />
+              <span class="editor-entry-icon" style:color={resolved.status === 'ok' ? resolved.iconColor ?? undefined : undefined}>
+                <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={17} />
+              </span>
               <span class="editor-slot-label">
                 {resolved.status === 'deleted' ? `目标已删除：${resolved.label}` : resolved.label}
               </span>
@@ -292,3 +296,31 @@
     <m3e-button variant="filled" onclick={() => (store.navEditorOpen = false)}>完成</m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  .nav-surfaces {
+    width: 100%;
+    --m3e-segmented-button-height: max(48px, 3.25rem);
+    --m3e-segmented-button-line-height: 1.25;
+    --m3e-segmented-button-padding-start: 8px;
+    --m3e-segmented-button-padding-end: 8px;
+    --m3e-segmented-button-with-icon-padding-start: 8px;
+    --m3e-segmented-button-spacing: 4px;
+    --m3e-segmented-button-icon-size: 16px;
+  }
+
+  .nav-surfaces m3e-button-segment {
+    flex: 1 1 0;
+  }
+
+  .nav-surfaces span {
+    display: block;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .editor-entry-icon {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+</style>

@@ -203,6 +203,48 @@ describe('M4 unified tool dispatcher (read-only default, dryRun, dateless high-p
       expect(okWrite.nextState?.tasks['t-child']?.priority).toBe('high');
     }
   });
+
+  it('validates, applies, previews, and reports task icon colors through AI tools and context', () => {
+    const state = updateTask(makeSampleState(), 't-root', { iconColor: '#fa5b62' }, NOW_ISO, TODAY);
+    const ctx = { nowIso: NOW_ISO, todayYmd: TODAY, nowLocalIso: NOW_LOCAL, nextId, allowWrite: true };
+    const invalid = executeAiTool(state, 'apply_changes', {
+      operations: [
+        { op: 'create_task', title: 'Invalid color', iconColor: '#abc' },
+        { op: 'update_task', taskId: 't-child', patch: { note: 'Do not apply', iconColor: 'orange' } },
+      ],
+    }, ctx);
+    expect(invalid).toMatchObject({ ok: false, code: 'VALIDATION_FAILED', details: [
+      expect.stringContaining('operations[0].iconColor'), expect.stringContaining('operations[1].patch.iconColor'),
+    ] });
+
+    const applied = executeAiTool(state, 'apply_changes', {
+      operations: [
+        { op: 'create_task', title: 'Colored task', iconColor: '#ad427f' },
+        { op: 'update_task', taskId: 't-root', patch: { iconColor: null } },
+        { op: 'update_task', taskId: 't-child', patch: { iconColor: '#c0de75' } },
+      ],
+    }, ctx);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(applied.data).toMatchObject({ diffs: [
+      { op: 'create_task', changes: expect.arrayContaining([{ field: '图标颜色', before: '—', after: '#AD427F' }]) },
+      { op: 'update_task', changes: [{ field: '图标颜色', before: '#FA5B62', after: '默认' }] },
+      { op: 'update_task', changes: [{ field: '图标颜色', before: '默认', after: '#C0DE75' }] },
+    ] });
+    const after = applied.nextState!;
+    expect(after.tasks['t-root']?.iconColor).toBeNull();
+    const listed = executeAiTool(after, 'list_tasks', {}, ctx);
+    expect(listed).toMatchObject({ ok: true, data: { tasks: expect.arrayContaining([
+      expect.objectContaining({ title: 'Colored task', iconColor: '#AD427F' }),
+      expect.objectContaining({ id: 't-child', iconColor: '#C0DE75' }),
+    ]) } });
+
+    const scenario = buildAiScenarioContext({
+      state: after, scenario: 'capture-breakdown', targetTaskId: 't-root', userPrompt: '调整子待办配色',
+      todayYmd: TODAY, nowLocalIso: NOW_LOCAL,
+    });
+    expect(JSON.parse(scenario.userMessage)).toMatchObject({ existingChildren: [{ id: 't-child', iconColor: '#C0DE75' }] });
+  });
 });
 
 describe('M4 minimal context, provider protocols, and secret redaction', () => {

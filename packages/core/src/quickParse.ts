@@ -1,6 +1,37 @@
 import { findFirstMatchingRecurrenceDate, findNextLunarDate, formatRecurrenceLabel, normalizeRecurrenceExclusions } from './recurrence';
 import { addDaysYmd, buildYmd, combineDateAndTime, daysInMonth, parseYmd, startOfWeekYmd, weekdayOfYmd } from './time';
-import type { ExplicitPriority, QuickParseResult, QuickTokenMatch, RecurrenceRule } from './types';
+import type {
+  ExplicitPriority,
+  FuzzyTimeConfig,
+  FuzzyTimeSlotKey,
+  QuickParseResult,
+  QuickTokenMatch,
+  RecurrenceRule,
+} from './types';
+import { createDefaultFuzzyTimes } from './viewConfig';
+
+export interface QuickParseOptions {
+  ignoreAutoDate?: boolean;
+  ignoreAutoRecurrence?: boolean;
+  fuzzyTimes?: FuzzyTimeConfig;
+}
+
+const DEFAULT_FUZZY_TIMES = createDefaultFuzzyTimes();
+
+const FUZZY_PERIOD_SLOTS: ReadonlyArray<{ word: string; slot: FuzzyTimeSlotKey }> = [
+  { word: '凌晨', slot: 'dawn' },
+  { word: '早上', slot: 'earlyMorning' },
+  { word: '早晨', slot: 'earlyMorning' },
+  { word: '清晨', slot: 'earlyMorning' },
+  { word: '上午', slot: 'morning' },
+  { word: '中午', slot: 'noon' },
+  { word: '下午', slot: 'afternoon' },
+  { word: '傍晚', slot: 'evening' },
+  { word: '晚上', slot: 'night' },
+  { word: '夜里', slot: 'night' },
+];
+
+const FUZZY_PERIOD_FALSE_AFTER_RE = /^(?:茶|好|安|餐|场|市|报)/;
 
 const PRIORITY_TOKENS: Record<string, { value: ExplicitPriority; label: string }> = {
   '!紧急': { value: 'urgent', label: '紧急' },
@@ -507,6 +538,7 @@ interface BareDateMatch {
   ymd: string;
   label: string;
   periodHint: 'am' | 'pm' | null;
+  fuzzySlot: FuzzyTimeSlotKey | null;
   start: number;
   end: number;
   matched: string;
@@ -515,7 +547,9 @@ interface BareDateMatch {
 function matchBareDate(text: string, todayYmd: string): BareDateMatch | null {
   const matchers: Array<{
     re: RegExp;
-    resolve: (m: RegExpExecArray) => { ymd: string; label: string; periodHint?: 'am' | 'pm' | null } | null;
+    resolve: (
+      m: RegExpExecArray,
+    ) => { ymd: string; label: string; periodHint?: 'am' | 'pm' | null; fuzzySlot?: FuzzyTimeSlotKey | null } | null;
   }> = [
     {
       re: /(?<![A-Za-z0-9/._-])(\d{4})-(\d{1,2})-(\d{1,2})(?![A-Za-z0-9/._-])/,
@@ -558,14 +592,18 @@ function matchBareDate(text: string, todayYmd: string): BareDateMatch | null {
       re: /后天早[上晨]?|大后天|后晚|今早|今晨|今晚|明早|明晨|明晚|今天|今日|明天|明日|后天/,
       resolve: (m) => {
         const w = m[0];
-        if (w === '今早' || w === '今晨') return { ymd: todayYmd, label: '今天', periodHint: 'am' };
-        if (w === '今晚') return { ymd: todayYmd, label: '今晚', periodHint: 'pm' };
-        if (w === '明早' || w === '明晨') {
-          return { ymd: addDaysYmd(todayYmd, 1), label: '明天', periodHint: 'am' };
+        if (w === '今早' || w === '今晨') {
+          return { ymd: todayYmd, label: '今天', periodHint: 'am', fuzzySlot: 'earlyMorning' };
         }
-        if (w === '明晚') return { ymd: addDaysYmd(todayYmd, 1), label: '明晚', periodHint: 'pm' };
-        if (w.startsWith('后天早')) return { ymd: addDaysYmd(todayYmd, 2), label: '后天', periodHint: 'am' };
-        if (w === '后晚') return { ymd: addDaysYmd(todayYmd, 2), label: '后天', periodHint: 'pm' };
+        if (w === '今晚') return { ymd: todayYmd, label: '今晚', periodHint: 'pm', fuzzySlot: 'night' };
+        if (w === '明早' || w === '明晨') {
+          return { ymd: addDaysYmd(todayYmd, 1), label: '明天', periodHint: 'am', fuzzySlot: 'earlyMorning' };
+        }
+        if (w === '明晚') return { ymd: addDaysYmd(todayYmd, 1), label: '明晚', periodHint: 'pm', fuzzySlot: 'night' };
+        if (w.startsWith('后天早')) {
+          return { ymd: addDaysYmd(todayYmd, 2), label: '后天', periodHint: 'am', fuzzySlot: 'earlyMorning' };
+        }
+        if (w === '后晚') return { ymd: addDaysYmd(todayYmd, 2), label: '后天', periodHint: 'pm', fuzzySlot: 'night' };
         if (w === '今天' || w === '今日') return { ymd: todayYmd, label: '今天' };
         if (w === '明天' || w === '明日') return { ymd: addDaysYmd(todayYmd, 1), label: '明天' };
         if (w === '后天') return { ymd: addDaysYmd(todayYmd, 2), label: '后天' };
@@ -637,6 +675,7 @@ function matchBareDate(text: string, todayYmd: string): BareDateMatch | null {
       ymd: res.ymd,
       label: res.label,
       periodHint: res.periodHint ?? null,
+      fuzzySlot: res.fuzzySlot ?? null,
       start: m.index,
       end,
       matched: text.slice(m.index, end),
@@ -815,6 +854,124 @@ function removeSpan(text: string, start: number, end: number): string {
   return `${before}${after}`;
 }
 
+interface FuzzyTimeMatch {
+  timeHm: string;
+  label: string;
+  start: number;
+  end: number;
+  matched: string;
+}
+
+function spansOverlap(
+  start: number,
+  end: number,
+  excluded: { start: number; end: number } | null,
+): boolean {
+  return excluded !== null && start < excluded.end && end > excluded.start;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchCustomFuzzyTime(
+  text: string,
+  config: FuzzyTimeConfig,
+  excluded: { start: number; end: number } | null,
+): FuzzyTimeMatch | null {
+  if (config.custom.length === 0) return null;
+  const sorted = [...config.custom].sort((a, b) => b.keyword.length - a.keyword.length);
+  for (const rule of sorted) {
+    const kw = rule.keyword.trim();
+    if (!kw || !rule.time) continue;
+    const prefix = /^[A-Za-z0-9]/.test(kw) ? '(?<![A-Za-z0-9])' : '';
+    const suffix = /[A-Za-z0-9]$/.test(kw) ? '(?![A-Za-z0-9])' : '';
+    const re = new RegExp(`${prefix}${escapeRegExp(kw)}${suffix}`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (spansOverlap(start, end, excluded)) continue;
+      return { timeHm: rule.time, label: rule.time, start, end, matched: m[0] };
+    }
+  }
+  return null;
+}
+
+function matchStandaloneFuzzyPeriod(
+  text: string,
+  config: FuzzyTimeConfig,
+  anchors: readonly number[],
+  excluded: { start: number; end: number } | null,
+): FuzzyTimeMatch | null {
+  const tryAt = (rawIdx: number): FuzzyTimeMatch | null => {
+    let idx = rawIdx;
+    while (idx < text.length && /\s/.test(text[idx]!)) idx += 1;
+    if (idx >= text.length) return null;
+    const slice = text.slice(idx);
+    for (const { word, slot } of FUZZY_PERIOD_SLOTS) {
+      const timeHm = config.slots[slot];
+      if (!timeHm || !slice.startsWith(word)) continue;
+      const end = idx + word.length;
+      if (spansOverlap(idx, end, excluded)) continue;
+      if (FUZZY_PERIOD_FALSE_AFTER_RE.test(text.slice(end))) continue;
+      return { timeHm, label: timeHm, start: idx, end, matched: word };
+    }
+    return null;
+  };
+
+  for (const anchor of anchors) {
+    const hit = tryAt(anchor);
+    if (hit) return hit;
+  }
+
+  const headHit = tryAt(0);
+  if (headHit) return headHit;
+
+  const trimmedEnd = text.trimEnd();
+  for (const { word, slot } of FUZZY_PERIOD_SLOTS) {
+    const timeHm = config.slots[slot];
+    if (!timeHm || !trimmedEnd.endsWith(word)) continue;
+    const start = trimmedEnd.length - word.length;
+    if (start > 0 && !/\s/.test(trimmedEnd[start - 1]!)) continue;
+    if (spansOverlap(start, trimmedEnd.length, excluded)) continue;
+    return { timeHm, label: timeHm, start, end: trimmedEnd.length, matched: word };
+  }
+  return null;
+}
+
+function matchExactFuzzyTime(text: string, config: FuzzyTimeConfig): string | null {
+  if (!config.enabled) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const lowered = trimmed.toLocaleLowerCase();
+  for (const rule of config.custom) {
+    if (rule.keyword.trim().toLocaleLowerCase() === lowered && rule.time) {
+      return rule.time;
+    }
+  }
+  for (const { word, slot } of FUZZY_PERIOD_SLOTS) {
+    if (word === trimmed) return config.slots[slot] ?? null;
+  }
+  return null;
+}
+
+function spliceWithAnchors(
+  text: string,
+  start: number,
+  end: number,
+  anchors: number[],
+): string {
+  const next = removeSpan(text, start, end);
+  const delta = text.length - next.length;
+  for (let i = 0; i < anchors.length; i += 1) {
+    const a = anchors[i]!;
+    if (a > start) anchors[i] = Math.max(start, a - delta);
+  }
+  anchors.push(start);
+  return next;
+}
+
 /**
  * Pure rule-based quick-capture token parser.
  * Date/time tokens default to Scheduled Time (which also serves as default Due Time).
@@ -822,8 +979,9 @@ function removeSpan(text: string, start: number, end: number): string {
 export function parseQuickCapture(
   raw: string,
   todayYmd: string,
-  options?: { ignoreAutoDate?: boolean; ignoreAutoRecurrence?: boolean },
+  options?: QuickParseOptions,
 ): QuickParseResult {
+  const fuzzyConfig = options?.fuzzyTimes ?? DEFAULT_FUZZY_TIMES;
   const parts = raw.trim().split(/\s+/).filter(Boolean);
   const kept: string[] = [];
   const tokens: QuickTokenMatch[] = [];
@@ -928,7 +1086,16 @@ export function parseQuickCapture(
         if (restAfterDate.length === 0) {
           dateYmd = bareDateInAt.ymd;
           hasExplicitDateOrTime = true;
-          tokens.push({ kind: 'date', raw: part, label: bareDateInAt.label, auto: false });
+          const slotTime =
+            fuzzyConfig.enabled && bareDateInAt.fuzzySlot
+              ? fuzzyConfig.slots[bareDateInAt.fuzzySlot]
+              : null;
+          if (slotTime) {
+            timeHm = slotTime;
+            tokens.push({ kind: 'date', raw: part, label: `${bareDateInAt.label} ${slotTime}`, auto: false });
+          } else {
+            tokens.push({ kind: 'date', raw: part, label: bareDateInAt.label, auto: false });
+          }
           continue;
         }
         const bareTimeInAt = matchBareTime(restAfterDate, bareDateInAt.periodHint);
@@ -948,6 +1115,21 @@ export function parseQuickCapture(
           });
           continue;
         }
+        const fuzzyInAt = matchExactFuzzyTime(restAfterDate, fuzzyConfig);
+        if (fuzzyInAt) {
+          dateYmd = bareDateInAt.ymd;
+          timeHm = fuzzyInAt;
+          hasExplicitDateOrTime = true;
+          tokens.push({ kind: 'date', raw: part, label: `${bareDateInAt.label} ${fuzzyInAt}`, auto: false });
+          continue;
+        }
+      }
+      const customAtTime = matchExactFuzzyTime(body, fuzzyConfig);
+      if (customAtTime) {
+        timeHm = customAtTime;
+        hasExplicitDateOrTime = true;
+        tokens.push({ kind: 'time', raw: part, label: customAtTime, auto: false });
+        continue;
       }
     }
 
@@ -956,6 +1138,7 @@ export function parseQuickCapture(
 
   let workingTitle = kept.join(' ');
   let matchedAutoSpan = false;
+  const removedAnchors: number[] = [];
 
   let ignoredRecSpan: { start: number; end: number } | null = null;
   if (workingTitle.length > 0 && !hasExplicitRecurrence) {
@@ -974,7 +1157,7 @@ export function parseQuickCapture(
           label: formatRecurrenceLabel(bareRec.rule),
           auto: true,
         });
-        workingTitle = removeSpan(workingTitle, bareRec.start, bareRec.end);
+        workingTitle = spliceWithAnchors(workingTitle, bareRec.start, bareRec.end, removedAnchors);
         matchedAutoSpan = true;
       }
     }
@@ -982,6 +1165,7 @@ export function parseQuickCapture(
 
   if (workingTitle.length > 0 && !hasExplicitDateOrTime && !options?.ignoreAutoDate) {
     let periodHint: 'am' | 'pm' | null = null;
+    let dateFuzzy: { slot: FuzzyTimeSlotKey; raw: string } | null = null;
     const bareDateRaw = matchBareDate(workingTitle, todayYmd);
     const bareDate =
       bareDateRaw &&
@@ -995,13 +1179,16 @@ export function parseQuickCapture(
         dateYmd = bareDate.ymd;
       }
       periodHint = bareDate.periodHint;
+      if (bareDate.fuzzySlot) {
+        dateFuzzy = { slot: bareDate.fuzzySlot, raw: bareDate.matched };
+      }
       tokens.push({
         kind: 'date',
         raw: bareDate.matched,
         label: bareDate.label,
         auto: true,
       });
-      workingTitle = removeSpan(workingTitle, bareDate.start, bareDate.end);
+      workingTitle = spliceWithAnchors(workingTitle, bareDate.start, bareDate.end, removedAnchors);
       matchedAutoSpan = true;
     }
 
@@ -1017,6 +1204,33 @@ export function parseQuickCapture(
       });
       workingTitle = removeSpan(workingTitle, bareTime.start, bareTime.end);
       matchedAutoSpan = true;
+    }
+    if (timeHm === null && fuzzyConfig.enabled) {
+      const fuzzyHit =
+        matchCustomFuzzyTime(workingTitle, fuzzyConfig, ignoredRecSpan) ??
+        matchStandaloneFuzzyPeriod(workingTitle, fuzzyConfig, removedAnchors, ignoredRecSpan);
+      if (fuzzyHit) {
+        timeHm = fuzzyHit.timeHm;
+        tokens.push({
+          kind: 'time',
+          raw: fuzzyHit.matched,
+          label: fuzzyHit.label,
+          auto: true,
+        });
+        workingTitle = removeSpan(workingTitle, fuzzyHit.start, fuzzyHit.end);
+        matchedAutoSpan = true;
+      } else if (dateFuzzy) {
+        const slotTime = fuzzyConfig.slots[dateFuzzy.slot];
+        if (slotTime) {
+          timeHm = slotTime;
+          tokens.push({
+            kind: 'time',
+            raw: dateFuzzy.raw,
+            label: slotTime,
+            auto: true,
+          });
+        }
+      }
     }
   }
 

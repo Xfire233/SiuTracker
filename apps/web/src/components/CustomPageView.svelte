@@ -25,6 +25,7 @@
   import { asIconName } from '../lib/icons';
   import { BOARD_DIMENSION_LABELS, DENSITY_LABELS, SORT_LABELS } from '../lib/priorityMeta';
   import { generateId, store } from '../lib/store.svelte';
+  import { checkmarkColor } from '../lib/taskIconColor';
   import BoardView from './BoardView.svelte';
   import DeletedTargetView from './DeletedTargetView.svelte';
   import Icon from './Icon.svelte';
@@ -266,21 +267,35 @@
   <div class="custom-page-stack" class:grid-2={page.layout === 'grid-2'}>
     {#each page.sections as sec (sec.id)}
       {@const ctx = deriveContextFromFilter(sec.source, sec.filter, store.todayYmd)}
-      {@const collected = collectSourceTasks(store.state, sec.source, store.viewConfig.showCompleted)}
-      {@const filteredList = collected.missing
-        ? []
-        : collected.tasks.filter((t) =>
-            matchesTaskFilter(t, sec.filter, store.state, store.todayYmd, store.nowLocalIso),
-          )}
+      {@const displayMatch = store.taskDisplayMatches}
+      {@const keyPrefix = `cp:${page.id}:${sec.id}:`}
+      {@const listProjection = sec.presentation === 'list' ? projectFilteredTasks(store.state, {
+        source: sec.source,
+        filter: sec.filter,
+        sortField: sec.sort,
+        expandedIds: store.expandedIds,
+        expandedDoneGroupKeys: store.expandedDoneGroupKeys,
+        showCompleted: store.viewConfig.showCompleted,
+        todayYmd: store.todayYmd,
+        nowLocalIso: store.nowLocalIso,
+        keyPrefix,
+        matchesTask: displayMatch,
+      }) : null}
+      {@const collected = listProjection ? null : collectSourceTasks(store.state, sec.source, store.viewConfig.showCompleted)}
+      {@const sectionTasks = collected?.tasks.filter((task) =>
+        matchesTaskFilter(task, sec.filter, store.state, store.todayYmd, store.nowLocalIso),
+      ) ?? []}
+      {@const filteredList = displayMatch ? sectionTasks.filter(displayMatch) : sectionTasks}
+      {@const missingSource = listProjection?.missingSource ?? collected?.missing ?? false}
       <section class="custom-section">
         <header class="section-bar">
           <div class="section-heading">
             <span>{sec.title}</span>
-            {#if !collected.missing}
-              <span class="title-count">{filteredList.length}</span>
+            {#if !missingSource}
+              <span class="title-count">{listProjection?.totalMatched ?? filteredList.length}</span>
             {/if}
           </div>
-          {#if !collected.missing}
+          {#if !missingSource}
             <m3e-icon-button
               size="extra-small"
               aria-label={`在「${sec.title}」新增待办`}
@@ -291,7 +306,7 @@
           {/if}
         </header>
 
-        {#if collected.missing}
+        {#if missingSource}
           <DeletedTargetView
             label={sec.title}
             fallbackKind={sec.source.kind === 'tag' ? 'tag' : 'task'}
@@ -317,30 +332,34 @@
           {#if sec.presentation === 'board'}
             <BoardView
               embedded
-              tasks={filteredList}
+              tasks={sectionTasks}
               forcedDimension={sec.boardDimension ?? 'priority'}
               forcedParentId={sec.boardParentId ?? (sec.source.kind === 'parent' ? sec.source.parentId : null)}
               sortField={sec.sort}
               rowDisplayOverride={sec.rowDisplayOverride}
-              keyPrefix={`cp:${page.id}:${sec.id}:`}
+              {keyPrefix}
             />
           {:else if sec.presentation === 'agenda'}
-            {@const dated = [...filteredList]
+            {@const dated = filteredList
               .filter((t) => t.scheduledAt !== null || resolveDue(t) !== null)
               .sort((a, b) => (a.scheduledAt ?? resolveDue(a)!.value).localeCompare(b.scheduledAt ?? resolveDue(b)!.value))}
             {#if dated.length === 0}
-              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">暂无带日期的待办</p>
+              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">{displayMatch ? '暂无符合筛选条件的带日期待办' : '暂无带日期的待办'}</p>
             {:else}
               <div class="tree-list">
                 {#each dated as item (item.id)}
                   {@const due = resolveDue(item)}
-                  <div class="cal-agenda-row">
+                  <div class="cal-agenda-row" style:--task-icon-color={item.iconColor ?? undefined}>
                     {#if item.nonCompletable}
                       <span class="list-kind-icon" aria-label="持久清单">
                         <Icon name="folder" size={16} />
                       </span>
                     {:else}
                       <m3e-checkbox
+                        style:--m3e-checkbox-unselected-outline-color={item.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-unselected-hover-outline-color={item.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-selected-container-color={item.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-selected-icon-color={item.iconColor ? checkmarkColor(item.iconColor) : 'var(--md-sys-color-surface)'}
                         checked={item.status === 'done'}
                         aria-label={`完成 ${item.title}`}
                         onchange={() => store.toggleDone(item.id)}
@@ -359,22 +378,11 @@
               </div>
             {/if}
           {:else}
-            {@const proj = projectFilteredTasks(store.state, {
-              source: sec.source,
-              filter: sec.filter,
-              sortField: sec.sort,
-              expandedIds: store.expandedIds,
-              expandedDoneGroupKeys: store.expandedDoneGroupKeys,
-              showCompleted: store.viewConfig.showCompleted,
-              todayYmd: store.todayYmd,
-              nowLocalIso: store.nowLocalIso,
-              keyPrefix: `cp:${page.id}:${sec.id}:`,
-            })}
-            {#if proj.rows.length > 0}
+            {#if listProjection && listProjection.rows.length > 0}
               <TreeList
-                rows={proj.rows}
+                rows={listProjection.rows}
                 context={`cp:${page.id}:${sec.id}`}
-                keyPrefix={`cp:${page.id}:${sec.id}:`}
+                {keyPrefix}
                 rowDisplayOverride={sec.rowDisplayOverride}
               />
             {:else}

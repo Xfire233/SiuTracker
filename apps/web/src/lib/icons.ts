@@ -54,6 +54,8 @@ import selectAll from '@ktibow/iconset-material-symbols/select-all-rounded';
 import settings from '@ktibow/iconset-material-symbols/settings-rounded';
 import skipNext from '@ktibow/iconset-material-symbols/skip-next-rounded';
 import sort from '@ktibow/iconset-material-symbols/sort-rounded';
+import star from '@ktibow/iconset-material-symbols/star-rounded';
+import starOutline from '@ktibow/iconset-material-symbols/star-outline-rounded';
 import stat1 from '@ktibow/iconset-material-symbols/stat-1-rounded';
 import stat2 from '@ktibow/iconset-material-symbols/stat-2-rounded';
 import stat3 from '@ktibow/iconset-material-symbols/stat-3-rounded';
@@ -134,6 +136,8 @@ export const ICONS = {
   settings,
   skipNext,
   sort,
+  star,
+  starOutline,
   stat1,
   stat2,
   stat3,

@@ -33,6 +33,8 @@ import {
   purgeTask,
   reorderFocusTask,
   resolveDue,
+  resolveNavEntryTarget,
+  resolveSectionSource,
   resolveEffectivePriority,
   restoreTask,
   softDeleteTask,
@@ -40,6 +42,7 @@ import {
   triageInboxTask,
   updateViewConfig,
   updateTask,
+  type AppSnapshot,
   type AppState,
   type ProjectedTaskRow,
 } from '../index';
@@ -470,6 +473,51 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
     expect(previewSnapshot(JSON.stringify({ schemaVersion: 99, tasks: [], tags: [] }))).toMatchObject({
       ok: false,
       reason: 'UNSUPPORTED_VERSION',
+    });
+  });
+
+  it('round-trips custom and reset icon colors, and treats legacy and invalid backup colors as neutral', () => {
+    const nextId = makeIdGen();
+    const empty = createEmptyState();
+    expect(createTask(empty, { title: 'Bad color', iconColor: '#aabbcc\n' }, NOW, TODAY, nextId)).toEqual({ state: empty, task: null });
+
+    const colored = addTask(empty, nextId, { title: 'Colored', iconColor: '#aabbcc' });
+    const reset = addTask(colored.state, nextId, { title: 'Reset', iconColor: '#AABBCC' });
+    const state = updateTask(reset.state, reset.id, { iconColor: null }, NOW, TODAY);
+    const legacy = addTask(state, nextId, { title: 'Legacy' });
+    const invalid = addTask(legacy.state, nextId, { title: 'Invalid' });
+    expect(updateTask(invalid.state, colored.id, { note: 'Must not apply', iconColor: 'red' }, NOW, TODAY)).toBe(invalid.state);
+
+    const configured = updateViewConfig(invalid.state, { theme: 'dark', themeColor: '#bfddd1' });
+    expect(configured.tasks[colored.id]?.iconColor).toBe('#AABBCC');
+    const backup = JSON.parse(exportSnapshot(configured, NOW)) as AppSnapshot;
+    backup.tasks.find((task) => task.id === colored.id)!.iconColor = '#aabbcc';
+    backup.tasks.find((task) => task.id === invalid.id)!.iconColor = '#abc';
+    const restored = parseSnapshotToState(JSON.stringify(backup));
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    expect(restored.state.tasks[colored.id]?.iconColor).toBe('#AABBCC');
+    expect(restored.state.tasks[reset.id]?.iconColor).toBeNull();
+    expect(restored.state.tasks[legacy.id]?.iconColor).toBeUndefined();
+    expect(restored.state.tasks[invalid.id]?.iconColor).toBeUndefined();
+    expect(restored.state.viewConfig).toMatchObject({ theme: 'dark', themeColor: '#BFDDD1' });
+    expect(updateViewConfig(configured, { themeColor: '#abc' }).viewConfig.themeColor).toBe('#BFDDD1');
+    expect(normalizeViewConfig({ theme: 'dark' })).toMatchObject({ theme: 'dark', themeColor: '#2A6558' });
+    expect(normalizeViewConfig({ themeColor: '#12345678' }).themeColor).toBe('#2A6558');
+  });
+
+  it('uses list icons for empty colored lists but ordinary task icons for leaves', () => {
+    const nextId = makeIdGen();
+    const list = addTask(createEmptyState(), nextId, { title: 'Empty list', isList: true, iconColor: '#fbbc84' });
+    const task = addTask(list.state, nextId, { title: 'Ordinary task' });
+    expect(resolveNavEntryTarget({ kind: 'task', id: 'nav-list', taskId: list.id, label: 'Pinned' }, task.state)).toMatchObject({
+      status: 'ok', label: 'Pinned', icon: 'layers', iconColor: '#FBBC84', isLeafTask: false,
+    });
+    expect(resolveSectionSource({ kind: 'parent', parentId: list.id }, task.state)).toMatchObject({
+      status: 'ok', label: 'Empty list', icon: 'layers', iconColor: '#FBBC84',
+    });
+    expect(resolveNavEntryTarget({ kind: 'task', id: 'nav-task', taskId: task.id }, task.state)).toMatchObject({
+      status: 'ok', icon: 'notes', isLeafTask: true,
     });
   });
 });

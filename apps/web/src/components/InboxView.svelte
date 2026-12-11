@@ -146,7 +146,7 @@
           </m3e-assist-chip>
 
           <m3e-assist-chip onclick={() => store.toggleFocus(currentItem.id)}>
-            <Icon slot="icon" name={currentItem.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={16} />
+            <Icon slot="icon" name={currentItem.isFocused ? 'star' : 'starOutline'} size={16} />
             {currentItem.isFocused ? '已设焦点' : '今日焦点'}
           </m3e-assist-chip>
 

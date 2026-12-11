@@ -4,9 +4,10 @@
 
 ## 当前阶段
 
-- **阶段**：所有规划里程碑 **M0–M4（含 M3c `apps/server` Go `embed.FS` 单二进制宿主）** 均已完成。
-- **基线提交**：`705a21c`（M4 多通道自定义 LLM / CLI / HTTP API / MCP）；`5b19131`（M3b Capacitor Android 原生宿主）；`a24adab`（M3a WebDAV 同步与互通）；`4197bdc`（`ADR-0008` 冻结）；`3e5e389`（M2）；`cade7f1`（M1）；`fbe5694`（M0 文档基线）。
+- **阶段**：所有规划里程碑 **M0–M4（含 M3c `apps/server` Go `embed.FS` 单二进制宿主）** 均已完成；本轮 11 项界面与交互改进已实现并完成 API 35 AVD 验收，功能变更见 [`CHANGELOG.md` 的 Unreleased](./CHANGELOG.md#unreleased)。
+- **当前基线**：基于 `dca6faa` 的 11 项界面改进与模糊时段配置已集成回 `main`；独立工作树 `SiuTracker-ui-polish` 暂保留。Android 版本推进至 `1.1`（`versionCode = 2`）。
 - **未决设计问题**：无（`ADR-0008` 已取代 `ADR-0004` 待决状态）。
+- **本轮验证（2026-12-11）**：7 个相关核心测试文件共 74 项通过；CLI / HTTP / MCP 外部集成 8 项通过；core / web / CLI / MCP 类型检查与改动范围 ESLint 通过；Web / Node 生产构建、Capacitor 同步与 Android `assembleDebug` 通过。AVD 实测覆盖 11 项功能、375px 窄屏、横屏、亮暗/系统主题、减少动态效果、菜单上下边界与真实触摸手势；补充浏览器大字号检查已通过。截图及本机环境信息见本工作树 `.local/`。
 
 ## 里程碑总览
 
@@ -31,12 +32,13 @@
 
 ## 下一步行动
 
-1. 按需提交 **M3c（`apps/server`）** 改动。
-2. 后续可在 API 35 Android 模拟器上做真机/虚拟机回归验证（Keystore `ai` 槽位与返回键关闭 AI 弹窗）。
+1. 后续按需收集手机端使用反馈；本机 APK、安装记录与签名环境见 `.local/ACTIVE_HANDOFF.md`。
+2. 构建仍报告 Vite 大 chunk 与 Gradle 弃用提示，均未阻断构建；不在本轮界面改进中调整打包策略。
 
 ## 风险与前置留意
 
-- **`@m3e/web@2.14.1` 实测特性**：`M3eSnackbar.open` 将 `<m3e-snackbar>` 挂在 `document.body`（需通过 `apps/web/src/styles/app.css` 注入反色主题令牌）；`m3e-badge` 仅 `medium`/`large` 显示数字文本；移动端 5 项 `<m3e-nav-bar>` 需覆写 `--m3e-nav-bar-vertical-item-width`；`<m3e-nav-item>` 选中态通过 `syncSelected` action 同步。
+- **`@m3e/web@2.14.1` 实测特性**：`M3eSnackbar.open` 将 `<m3e-snackbar>` 挂在 `document.body`；应用将 `<m3e-theme>` 直接挂在 body 下，以组件生成的全局色彩令牌统一页面与 Snackbar。`m3e-badge` 仅 `medium`/`large` 显示数字文本；移动端导航需覆写 `--m3e-nav-bar-vertical-item-width`；`<m3e-nav-item>` 选中态通过 `syncSelected` action 同步。
 - **Bundle 拆分**：`BoardView`、`CalendarView`、`SearchView`、`CustomPageView` 与 `AiAssistantDialog` 均通过缓存的动态 `import()` 按需加载，保持默认首页与关闭 AI 时的 chunk 精简。
 - **Go / JDK 工具链**：构建 `apps/server`（M3c）需 Go 1.24+；构建 `apps/web/android`（Capacitor `9.1.1`）需 `JAVA_HOME` 指向 JDK 21+（如本机 JBR 25）。
+- **侧载签名**：覆盖安装须保持手机现有签名身份。本机测试版延用既有调试证书签署 Release 构建，不等同于应用商店正式发行签名；密钥与 APK 均不入库。
 - **清洁借鉴边界**：参考 `Mindwtr`、`OpenTodo`、`organice` 时仅借鉴设计思路，不复制 `AGPL-3.0` 源码以保持 `MIT` 纯净。

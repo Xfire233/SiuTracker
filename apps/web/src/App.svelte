@@ -11,6 +11,7 @@
   import { onMount } from 'svelte';
   import BatchActionBar from './components/BatchActionBar.svelte';
   import DeletedTargetView from './components/DeletedTargetView.svelte';
+  import FilterControls from './components/FilterControls.svelte';
   import Icon from './components/Icon.svelte';
   import InboxView from './components/InboxView.svelte';
   import Overlays from './components/Overlays.svelte';
@@ -35,12 +36,36 @@
   const loadCustomPage = () => (customPageModulePromise ??= import('./components/CustomPageView.svelte'));
 
   let sortMenuEl = $state<M3eMenuElement | null>(null);
+  let scrollBody = $state<HTMLDivElement | null>(null);
+
+  let destinationKey = $derived.by(() => {
+    const dest = store.activeDest;
+    const id = dest.kind === 'builtin-view' ? dest.view
+      : dest.kind === 'custom-page' ? dest.pageId
+        : dest.kind === 'tag' ? dest.tagId : dest.taskId;
+    const inset = store.zoomTaskId ?? (store.builtinRoute === 'inbox' ? store.inboxMode : '');
+    return `${dest.kind}:${id}:${inset}`;
+  });
+
+  let isLazyView = $derived(
+    store.activeDest.kind === 'custom-page' ||
+    store.builtinRoute === 'board' || store.builtinRoute === 'calendar' || store.builtinRoute === 'search',
+  );
+
+
+  $effect(() => {
+    if (destinationKey && scrollBody) scrollBody.scrollTop = 0;
+  });
 
   let supportsTreeToolbar = $derived(
     store.pinnedTargetStatus.status === 'ok' &&
       (store.zoomTask !== null ||
         store.builtinRoute === 'tasks' ||
         (store.builtinRoute === 'inbox' && store.inboxMode === 'list')),
+  );
+  let supportsTaskFilter = $derived(
+    supportsTreeToolbar || store.activePinnedTag !== null || store.activeCustomPage !== null ||
+    store.builtinRoute === 'board' || store.builtinRoute === 'calendar',
   );
 
   let isWideView = $derived(
@@ -80,6 +105,7 @@
           todayYmd: store.todayYmd,
           nowLocalIso: store.nowLocalIso,
           keyPrefix: `pinned-tag:${store.activePinnedTag.id}:`,
+          matchesTask: store.taskDisplayMatches,
         })
       : null,
   );
@@ -119,7 +145,7 @@
     } else if (store.builtinRoute === 'inbox' && store.inboxMode === 'list') {
       addFromRows(store.inboxRows);
     }
-    return [...ids];
+    return ids;
   });
 
   let navDrag = $state<{
@@ -381,8 +407,10 @@
     };
   }
 
-  $effect(() => {
-    document.documentElement.dataset.scheme = store.m3eScheme;
+  $effect.pre(() => {
+    const scheme = store.m3eScheme;
+    document.documentElement.dataset.scheme = scheme;
+    document.documentElement.style.colorScheme = scheme === 'auto' ? 'light dark' : scheme;
   });
 
   onMount(() => {
@@ -415,7 +443,7 @@
 <m3e-theme
   class="theme-root"
   data-scheme={store.m3eScheme}
-  color="#2A6558"
+  color={store.viewConfig.themeColor}
   scheme={store.m3eScheme}
   variant="tonal-spot"
   motion="expressive"
@@ -459,7 +487,7 @@
               store.openNavEntry(entry, { surface: 'desktop', entryId: entry.id });
             }}
           >
-            <span slot="icon" class="nav-icon-box">
+            <span slot="icon" class="nav-icon-box" style:color={(resolved.status === 'ok' ? resolved.iconColor : undefined) ?? (entry.kind === 'task' ? 'var(--md-sys-color-on-surface-variant)' : undefined)}>
               <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
               {#if entry.kind === 'builtin-view' && entry.view === 'inbox' && store.counts.inboxRoots > 0}
                 <m3e-badge class="nav-count-badge" size="medium">{store.counts.inboxRoots}</m3e-badge>
@@ -549,8 +577,9 @@
         </div>
       </header>
 
-      <div class="scroll-body" class:has-fab={showInboxTriageFab || showAddFab || store.selectionMode}>
-        <div class="content-column" class:wide={isWideView}>
+      <div bind:this={scrollBody} class="scroll-body" class:has-fab={showInboxTriageFab || showAddFab || store.selectionMode}>
+        {#key destinationKey}
+        <div class="content-column" class:wide={isWideView} class:destination-enter={store.ready && !isLazyView}>
           {#if !store.ready}
             <div class="empty-state" aria-busy="true">
               <p class="empty-hint">正在读取本地待办…</p>
@@ -563,6 +592,10 @@
               onDetach={() => store.detachDeletedActiveDestination()}
             />
           {:else}
+            {#if supportsTaskFilter}
+              <FilterControls />
+            {/if}
+
             {#if store.outlineMode && supportsTreeToolbar}
               <div class="outline-bar" role="status">
                 <div class="outline-bar-info">
@@ -595,6 +628,8 @@
                   footerAddLabel="添加子项"
                   onFooterAdd={() => store.openQuickAdd({ parentId: store.zoomTask!.id })}
                 />
+              {:else if store.taskDisplayMatches}
+                {@render noFilterMatches()}
               {:else}
                 <div class="empty-state">
                   <p class="empty-title">暂无子项</p>
@@ -614,7 +649,7 @@
               {#await loadCustomPage()}
                 <div class="empty-state"><p class="empty-hint">加载中…</p></div>
               {:then mod}
-                <mod.default page={currentPage} />
+                <div class="destination-enter destination-stack"><mod.default page={currentPage} /></div>
               {/await}
             {:else if store.activePinnedTag && pinnedTagProjection}
               <div class="inline-quick-add-desktop">
@@ -637,6 +672,8 @@
                       tagIds: [store.activePinnedTag!.id],
                     })}
                 />
+              {:else if store.taskDisplayMatches}
+                {@render noFilterMatches()}
               {:else}
                 <div class="empty-state">
                   <Icon name="label" size={32} />
@@ -681,9 +718,9 @@
                       >
                         <Icon name={store.focusCollapsed ? 'chevronRight' : 'expandMore'} size={18} />
                       </m3e-icon-button>
-                      <span class="focus-sun-icon"><Icon name="wbSunny" size={17} /></span>
+                      <span class="focus-star-icon"><Icon name="star" size={17} /></span>
                       <span>今日焦点</span>
-                      <span class="title-count">{store.counts.focused}</span>
+                      <span class="title-count">{store.taskDisplayMatches ? store.focusRows.length : store.counts.focused}</span>
                     </div>
                     <div class="section-heading-actions">
                       {#if store.carriedFocusCount > 0}
@@ -717,6 +754,8 @@
                   footerAddLabel="添加待办"
                   onFooterAdd={() => store.openQuickAdd({ parentId: null, status: 'active' })}
                 />
+              {:else if store.taskDisplayMatches}
+                {#if store.focusRows.length === 0}{@render noFilterMatches()}{/if}
               {:else}
                 <div class="empty-state">
                   <Icon name="checklist" size={32} />
@@ -733,26 +772,30 @@
                 </div>
               {/if}
             {:else if store.builtinRoute === 'inbox'}
-              <InboxView />
+              {#if store.inboxMode === 'list' && store.taskDisplayMatches && store.inboxRows.length === 0}
+                {@render noFilterMatches()}
+              {:else}
+                <InboxView />
+              {/if}
             {:else if store.builtinRoute === 'tags'}
               <TagsView />
             {:else if store.builtinRoute === 'board'}
               {#await loadBoard()}
                 <div class="empty-state"><p class="empty-hint">加载看板…</p></div>
               {:then mod}
-                <mod.default />
+                <div class="destination-enter destination-stack"><mod.default /></div>
               {/await}
             {:else if store.builtinRoute === 'calendar'}
               {#await loadCalendar()}
                 <div class="empty-state"><p class="empty-hint">加载日历…</p></div>
               {:then mod}
-                <mod.default />
+                <div class="destination-enter destination-stack"><mod.default /></div>
               {/await}
             {:else if store.builtinRoute === 'search'}
               {#await loadSearch()}
                 <div class="empty-state"><p class="empty-hint">加载搜索…</p></div>
               {:then mod}
-                <mod.default />
+                <div class="destination-enter destination-stack"><mod.default /></div>
               {/await}
             {:else if store.builtinRoute === 'trash'}
               <TrashView />
@@ -761,6 +804,7 @@
             {/if}
           {/if}
         </div>
+        {/key}
       </div>
     </main>
 
@@ -879,7 +923,7 @@
               store.openNavEntry(entry, { surface: 'mobile', entryId: entry.id });
             }}
           >
-            <span slot="icon" class="nav-icon-box">
+            <span slot="icon" class="nav-icon-box" style:color={(resolved.status === 'ok' ? resolved.iconColor : undefined) ?? (entry.kind === 'task' ? 'var(--md-sys-color-on-surface-variant)' : undefined)}>
               <Icon name={resolved.status === 'deleted' ? 'linkOff' : asIconName(resolved.icon)} size={22} />
               {#if entry.kind === 'builtin-view' && entry.view === 'inbox' && store.counts.inboxRoots > 0}
                 <m3e-badge class="nav-count-badge" size="medium">{store.counts.inboxRoots}</m3e-badge>
@@ -955,3 +999,31 @@
 
   <Overlays />
 </m3e-theme>
+
+{#snippet noFilterMatches()}
+  <div class="empty-state" role="status">
+    <Icon name="filterList" size={32} />
+    <p class="empty-title">没有符合筛选条件的待办</p>
+    <p class="empty-hint">可调整条件或清除筛选，查看此处的所有待办。</p>
+  </div>
+{/snippet}
+
+<style>
+  .destination-stack {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .destination-enter {
+      animation: destination-in 180ms cubic-bezier(0.2, 0, 0, 1);
+    }
+  }
+
+  @keyframes destination-in {
+    from { opacity: 0.55; translate: 0 5px; }
+    to { opacity: 1; translate: 0 0; }
+  }
+</style>

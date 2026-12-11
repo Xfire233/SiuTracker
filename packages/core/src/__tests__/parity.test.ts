@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   advanceDateByRule,
   countTasksByStatus,
+  createDefaultFuzzyTimes,
   createEmptyState,
   createTag,
   createTask,
@@ -16,6 +17,8 @@ import {
   isCnHoliday,
   isCnWorkday,
   nthWeekdayOfMonth,
+  normalizeFuzzyTimes,
+  normalizeViewConfig,
   projectTreeRows,
   parseIcsOverlayEvents,
   parseQuickCapture,
@@ -181,6 +184,134 @@ describe('bare natural-language date, time range, and recurrence parsing', () =>
     expect(parseQuickCapture('修500错误', TODAY).scheduledAt).toBeNull();
     expect(parseQuickCapture('10月复盘', TODAY).scheduledAt).toBeNull();
   });
+
+  it('resolves default 7 fuzzy time slots, guards mid-sentence/compound false positives, and keeps explicit clock priority', () => {
+    expect(parseQuickCapture('今天下午开会', TODAY)).toMatchObject({
+      title: '开会',
+      scheduledAt: '2026-12-11T14:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('明早交报告', TODAY)).toMatchObject({
+      title: '交报告',
+      scheduledAt: '2026-12-12T09:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('今晚看书', TODAY)).toMatchObject({
+      title: '看书',
+      scheduledAt: '2026-12-11T20:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('明天中午吃饭', TODAY)).toMatchObject({
+      title: '吃饭',
+      scheduledAt: '2026-12-12T12:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('后天傍晚跑步', TODAY)).toMatchObject({
+      title: '跑步',
+      scheduledAt: '2026-12-13T18:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('下午取快递', TODAY)).toMatchObject({
+      title: '取快递',
+      scheduledAt: '2026-12-11T14:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('每周五下午发周报', TODAY)).toMatchObject({
+      title: '发周报',
+      scheduledAt: '2026-12-11T14:00',
+      scheduledHasTime: true,
+    });
+    // dawn defaults to null to avoid accidental late-night alarms
+    expect(parseQuickCapture('今天凌晨上线', TODAY)).toMatchObject({
+      title: '凌晨上线',
+      scheduledAt: '2026-12-11',
+      scheduledHasTime: false,
+    });
+    // Explicit clock time overrides fuzzy slot
+    expect(parseQuickCapture('明早8点半开会', TODAY)).toMatchObject({
+      title: '开会',
+      scheduledAt: '2026-12-12T08:30',
+      scheduledHasTime: true,
+    });
+    // False-positive guards
+    expect(parseQuickCapture('下午茶预算', TODAY).scheduledAt).toBeNull();
+    expect(parseQuickCapture('准备项目下午汇报材料', TODAY).scheduledAt).toBeNull();
+    // Dismissing auto date keeps raw text
+    expect(parseQuickCapture('今天下午开会', TODAY, { ignoreAutoDate: true })).toMatchObject({
+      title: '今天下午开会',
+      scheduledAt: null,
+      scheduledHasTime: false,
+    });
+    // Explicit @ syntax also uses fuzzy slots
+    expect(parseQuickCapture('开会 @明早', TODAY)).toMatchObject({
+      title: '开会',
+      scheduledAt: '2026-12-12T09:00',
+      scheduledHasTime: true,
+    });
+    expect(parseQuickCapture('评审 @今天下午', TODAY)).toMatchObject({
+      title: '评审',
+      scheduledAt: '2026-12-11T14:00',
+      scheduledHasTime: true,
+    });
+  });
+
+  it('supports custom fuzzy time rules, overrides, toggle-off, and normalization limits', () => {
+    const defaults = createDefaultFuzzyTimes();
+    const customCfg = {
+      enabled: true,
+      slots: { ...defaults.slots, dawn: '06:00', afternoon: '15:00' },
+      custom: [
+        { keyword: '下班后', time: '18:30' },
+        { keyword: '睡前', time: '22:30' },
+        { keyword: '下午茶后', time: '15:30' },
+        { keyword: 'eod', time: '17:45' },
+      ],
+    };
+    expect(parseQuickCapture('今天凌晨上线', TODAY, { fuzzyTimes: customCfg })).toMatchObject({
+      title: '上线',
+      scheduledAt: '2026-12-11T06:00',
+    });
+    expect(parseQuickCapture('下班后买牛奶', TODAY, { fuzzyTimes: customCfg })).toMatchObject({
+      title: '买牛奶',
+      scheduledAt: '2026-12-11T18:30',
+    });
+    expect(parseQuickCapture('今晚睡前吃药', TODAY, { fuzzyTimes: customCfg })).toMatchObject({
+      title: '吃药',
+      scheduledAt: '2026-12-11T22:30',
+    });
+    expect(parseQuickCapture('明天下午茶后开会', TODAY, { fuzzyTimes: customCfg })).toMatchObject({
+      title: '开会',
+      scheduledAt: '2026-12-12T15:30',
+    });
+    expect(parseQuickCapture('查看geodesic笔记', TODAY, { fuzzyTimes: customCfg }).scheduledAt).toBeNull();
+    expect(parseQuickCapture('提交周报 EOD', TODAY, { fuzzyTimes: customCfg })).toMatchObject({
+      title: '提交周报',
+      scheduledAt: '2026-12-11T17:45',
+    });
+
+    const disabled = { ...customCfg, enabled: false };
+    expect(parseQuickCapture('今天下午开会', TODAY, { fuzzyTimes: disabled })).toMatchObject({
+      title: '下午开会',
+      scheduledAt: '2026-12-11',
+      scheduledHasTime: false,
+    });
+    expect(parseQuickCapture('下班后买牛奶', TODAY, { fuzzyTimes: disabled }).scheduledAt).toBeNull();
+
+    const normalized = normalizeFuzzyTimes({
+      enabled: true,
+      slots: { dawn: '05:45', morning: '', afternoon: '99:99' },
+      custom: [
+        { keyword: ' 下班后 ', time: '18:30' },
+        { keyword: '下班后', time: '19:00' },
+        { keyword: '坏时间', time: '25:00' },
+        { keyword: '', time: '10:00' },
+      ],
+    });
+    expect(normalized.slots.dawn).toBe('05:45');
+    expect(normalized.slots.morning).toBeNull();
+    expect(normalized.slots.afternoon).toBe('14:00');
+    expect(normalized.custom).toEqual([{ keyword: '下班后', time: '18:30' }]);
+  });
 });
 
 describe('abandoned status, deferTasks, purgeExpiredTrash, and task subtree templates', () => {
@@ -279,6 +410,31 @@ describe('abandoned status, deferTasks, purgeExpiredTrash, and task subtree temp
     expect(inst.rootId).not.toBe(root.task!.id);
     expect(inst.state.tasks[inst.rootId!]!.status).toBe('inbox');
     expect(inst.state.tasks[inst.rootId!]!.tagIds).toEqual([]);
+  });
+
+  it('preserves nested icon colors when extracting, normalizing, and applying a template', () => {
+    const nextId = idGen();
+    const parent = createTask(createEmptyState(), { title: 'Project', iconColor: '#cfaf40' }, NOW, TODAY, nextId);
+    const child = createTask(parent.state, { title: 'Child', parentId: parent.task!.id, iconColor: '#482ffa' }, NOW, TODAY, nextId);
+    const template = extractTaskTemplate(child.state, parent.task!.id, 'Colored template', NOW, 'tpl-colors')!;
+    expect(template.root.iconColor).toBe('#CFAF40');
+    expect(template.root.children[0]?.iconColor).toBe('#482FFA');
+
+    const [normalized] = normalizeViewConfig({
+      taskTemplates: [{
+        ...template,
+        root: {
+          ...template.root,
+          iconColor: '#cfaf40',
+          children: [...template.root.children, { title: 'Legacy' }, { title: 'Invalid', iconColor: 'red' }, { title: 'Reset', iconColor: null }],
+        },
+      }],
+    }).taskTemplates;
+    const { state, rootId } = instantiateTaskTemplate(createEmptyState(), normalized!, { parentId: null, status: 'active' }, NOW, TODAY, nextId);
+    expect(state.tasks[rootId!]?.iconColor).toBe('#CFAF40');
+    expect(Object.fromEntries(Object.values(state.tasks).filter((t) => t.parentId === rootId).map((t) => [t.title, t.iconColor]))).toStrictEqual({
+      Child: '#482FFA', Legacy: undefined, Invalid: undefined, Reset: null,
+    });
   });
 });
 

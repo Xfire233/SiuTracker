@@ -1,3 +1,4 @@
+import { normalizeHexColor, normalizeIconColor } from './colors';
 import type { IdGenerator } from './ports';
 import { computeNextOccurrence, normalizeRecurrenceExclusions } from './recurrence';
 import { normalizeReminderOffsets } from './reminders';
@@ -21,7 +22,7 @@ import type {
   ToggleDoneResult,
   ViewConfig,
 } from './types';
-import { createDefaultViewConfig } from './viewConfig';
+import { createDefaultViewConfig, DEFAULT_THEME_COLOR } from './viewConfig';
 
 const ORDER_STEP = 1000;
 const MAX_RECENT_TARGETS = 5;
@@ -199,6 +200,8 @@ export function createTask(
 ): { state: AppState; task: Task | null } {
   const title = input.title.trim();
   if (!title) return { state, task: null };
+  const iconColor = normalizeIconColor(input.iconColor);
+  if (input.iconColor !== undefined && iconColor === undefined) return { state, task: null };
 
   const parentId =
     input.parentId !== undefined &&
@@ -228,6 +231,7 @@ export function createTask(
     order: nextSiblingOrder(state.tasks, parentId),
     title,
     note: input.note ?? '',
+    ...(iconColor !== undefined ? { iconColor } : {}),
     status,
     completedAt: status === 'done' ? now : null,
     abandonedAt: status === 'abandoned' ? now : null,
@@ -318,6 +322,8 @@ export function updateTask(
 
   const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
   if (!nextTitle) return state;
+  const iconColor = normalizeIconColor(patch.iconColor);
+  if (patch.iconColor !== undefined && iconColor === undefined) return state;
 
   const nextPinned = patch.isPinned ?? existing.isPinned;
   const resolvedPinnedOrder = nextPinned
@@ -394,6 +400,7 @@ export function updateTask(
     ...existing,
     title: nextTitle,
     note: patch.note ?? existing.note,
+    ...(iconColor !== undefined ? { iconColor } : {}),
     status: nextStatus,
     completedAt: nextCompletedAt,
     abandonedAt: nextAbandonedAt,
@@ -1161,6 +1168,7 @@ export function extractTaskTemplate(
     return {
       title: t.title,
       note: t.note,
+      ...(t.iconColor !== undefined ? { iconColor: t.iconColor } : {}),
       priority: t.priority,
       ...(t.isList ? { isList: true } : {}),
       ...(t.nonCompletable ? { nonCompletable: true } : {}),
@@ -1206,6 +1214,7 @@ export function instantiateTaskTemplate(
       {
         title: node.title,
         note: node.note,
+        iconColor: node.iconColor,
         parentId,
         status: isRoot ? (parentId !== null ? undefined : target.status) : undefined,
         priority: node.priority,
@@ -1244,6 +1253,7 @@ export function updateViewConfig(
     viewConfig: {
       ...state.viewConfig,
       ...patch,
+      themeColor: normalizeHexColor(patch.themeColor) ?? state.viewConfig.themeColor,
       rowDisplay: patch.rowDisplay
         ? {
             ...state.viewConfig.rowDisplay,
@@ -1261,5 +1271,6 @@ export function updateViewConfig(
 }
 
 export function replaceViewConfig(state: AppState, viewConfig: ViewConfig): AppState {
-  return { ...state, viewConfig };
+  const themeColor = normalizeHexColor(viewConfig.themeColor) ?? DEFAULT_THEME_COLOR;
+  return { ...state, viewConfig: themeColor === viewConfig.themeColor ? viewConfig : { ...viewConfig, themeColor } };
 }

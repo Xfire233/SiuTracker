@@ -23,6 +23,7 @@ import type {
   CalendarEntryKind,
   CalendarMode,
   CalendarProjection,
+  Task,
 } from './types';
 
 export interface ProjectCalendarOptions {
@@ -32,6 +33,7 @@ export interface ProjectCalendarOptions {
   nowLocalIso: string;
   showCompleted: boolean;
   agendaDays?: number;
+  matchesTask?: (task: Task) => boolean;
 }
 
 function buildRange(mode: CalendarMode, anchorYmd: string, agendaDays: number): {
@@ -107,6 +109,7 @@ export function projectCalendar(state: AppState, options: ProjectCalendarOptions
   for (const task of Object.values(state.tasks)) {
     if (task.deletedAt !== null || task.status === 'inbox') continue;
     if (!options.showCompleted && isTaskClosed(task.status)) continue;
+    if (options.matchesTask && !options.matchesTask(task)) continue;
 
     const prio = resolveEffectivePriority(task.id, state.tasks);
     const effectiveDue = resolveDue(task);

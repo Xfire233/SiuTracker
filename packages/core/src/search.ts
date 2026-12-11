@@ -145,6 +145,8 @@ export interface ProjectFilteredOptions {
   todayYmd: string;
   nowLocalIso: string;
   keyPrefix: string;
+  /** Intersect with the source and section filter, returning only explicit matches. */
+  matchesTask?: (task: Task) => boolean;
 }
 
 export function projectFilteredTasks(
@@ -166,6 +168,7 @@ export function projectFilteredTasks(
   }
 
   const matched = baseTasks.filter((t) =>
+    (!options.matchesTask || options.matchesTask(t)) &&
     matchesTaskFilter(t, options.filter, state, options.todayYmd, options.nowLocalIso),
   );
   const index = buildTreeIndex(state.tasks);
@@ -184,7 +187,7 @@ export function projectFilteredTasks(
   for (const item of ordered) {
     const children = index.childrenByParent.get(item.id) ?? [];
     const expandKey = `${options.keyPrefix}${item.id}`;
-    const isExpanded = options.expandedIds.has(expandKey);
+    const isExpanded = !options.matchesTask && options.expandedIds.has(expandKey);
     rows.push(
       makeTaskRow(
         item,
@@ -198,6 +201,7 @@ export function projectFilteredTasks(
         state.tasks,
         options.todayYmd,
         options.nowLocalIso,
+        Boolean(options.matchesTask),
       ),
     );
     if (isExpanded && children.length > 0) {

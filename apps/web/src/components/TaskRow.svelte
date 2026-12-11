@@ -57,6 +57,7 @@
   import { formatDueLabel, formatScheduleLabel } from '../lib/dateFormat';
   import { EFFECTIVE_PRIORITY_META, SORT_LABELS } from '../lib/priorityMeta';
   import { store, type DropPosition } from '../lib/store.svelte';
+  import { checkmarkColor } from '../lib/taskIconColor';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -112,6 +113,7 @@
   let isClosed = $derived(isDone || isAbandoned);
   let isNonCompletable = $derived(Boolean(row.task.nonCompletable));
   let isList = $derived(Boolean(row.task.isList || row.task.nonCompletable || row.hasChildren));
+  let taskIconColor = $derived(row.task.iconColor ?? undefined);
   let configuredSlots = $derived(store.rowDisplay.rowActions ?? ['add-child', 'none']);
   let quickActionSlots = $derived.by(() => {
     const out: RowQuickAction[] = [];
@@ -188,9 +190,9 @@
         if (e.cancelable) e.preventDefault();
       }
     };
-    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
     return () => {
-      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchmove', onTouchMove, true);
       releaseScrollTracker?.();
       if (scrollElRef === scrollEl) scrollElRef = null;
     };
@@ -256,13 +258,12 @@
     return 0;
   }
 
-  function shouldSuppressSwipeBtnClick(e: MouseEvent): boolean {
-    if (Date.now() < suppressClickUntil) {
-      e.stopPropagation();
+  function handleShellClickCapture(e: MouseEvent): void {
+    // m3e-checkbox changes checked in its own click listener, before a bubbling row handler.
+    if (e.detail > 0 && Date.now() < suppressClickUntil) {
       e.preventDefault();
-      return true;
+      e.stopImmediatePropagation();
     }
-    return false;
   }
 
   function commitEdit(): void {
@@ -425,12 +426,14 @@
   }
 
   function handleShellPointerDown(e: PointerEvent): void {
-    if (boardColumnId || isEditing) return;
-    const target = e.target as HTMLElement | null;
+    if (boardColumnId || isEditing || !e.isPrimary || e.button !== 0) return;
+    if (activePointerId === null && gripPointerId === null) suppressClickUntil = 0;
+    // Pointer events from m3e's shadow DOM are retargeted to the checkbox host.
+    const target = e.target instanceof Element ? e.target : null;
+    const onControl = Boolean(target?.closest('button, m3e-icon-button, m3e-checkbox, input, a, .row-drag-handle'));
 
     if (e.pointerType === 'mouse') {
-      if (e.button !== 0) return;
-      if (target?.closest('button, m3e-icon-button, m3e-checkbox, input, a, .row-drag-handle')) return;
+      if (onControl) return;
       clearTimers();
       activePointerId = e.pointerId;
       mouseLongPressTriggered = false;
@@ -447,30 +450,13 @@
       return;
     }
 
-    if (activePointerId !== null) return;
+    if (activePointerId !== null || gripPointerId !== null) return;
     if (store.activeSwipeRowKey && store.activeSwipeRowKey !== row.rowKey) {
       store.activeSwipeRowKey = null;
     }
 
-    if (swipeX !== 0) {
-      clearTimers();
-      if (cancelHoldFn && activeCancelHold === cancelHoldFn) {
-        activeCancelHold = null;
-      }
-      cancelHoldFn = null;
-      activePointerId = e.pointerId;
-      pointerMode = 'swipe-open-idle';
-      startX = e.clientX;
-      startY = e.clientY;
-      swipeBaseX = swipeX;
-      hadSelectionBeforeHold = false;
-      holdSelectedThisPress = false;
-      isHoldArmed = false;
-      isSwiping = false;
-      return;
-    }
-
-    if (target?.closest('button, m3e-icon-button, m3e-checkbox, input, a, .row-drag-handle')) return;
+    const onStatus = Boolean(target?.closest('m3e-checkbox, .list-kind-btn'));
+    if (onControl && !onStatus) return;
 
     clearTimers();
     if (cancelHoldFn && activeCancelHold === cancelHoldFn) {
@@ -478,7 +464,7 @@
     }
     cancelHoldFn = null;
     activePointerId = e.pointerId;
-    pointerMode = 'idle';
+    pointerMode = swipeX === 0 ? 'idle' : 'swipe-open-idle';
     startX = e.clientX;
     startY = e.clientY;
     swipeBaseX = swipeX;
@@ -487,8 +473,8 @@
     isHoldArmed = false;
     isSwiping = false;
     const scrollEl = scrollElRef ?? (rowEl?.closest('.scroll-body') as HTMLElement | null);
-    if (Date.now() - getLastScrollAt(scrollEl) >= 180) {
-      scrollTopAtDown = scrollEl?.scrollTop ?? 0;
+    scrollTopAtDown = scrollEl?.scrollTop ?? 0;
+    if (!onStatus && pointerMode === 'idle' && Date.now() - getLastScrollAt(scrollEl) >= 180) {
       const cancelHold = () => {
         if (pointerMode === 'idle') {
           clearTimers();
@@ -533,45 +519,28 @@
       return;
     }
 
-    if (pointerMode === 'swipe-open-idle') {
-      if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx)) {
-        pointerMode = 'scroll';
-        return;
-      }
-      if (!store.selectionMode && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-        pointerMode = 'swipe';
-        isSwiping = true;
-        store.activeSwipeRowKey = row.rowKey;
-        try {
-          shellEl?.setPointerCapture(e.pointerId);
-        } catch {
-          // Ignore capture failures on detached pointers.
-        }
-        swipeX = Math.max(-rightTrayWidth, Math.min(leftTrayWidth, swipeBaseX + dx));
-      }
-      return;
-    }
-
-    if (pointerMode === 'idle') {
+    if (pointerMode === 'idle' || pointerMode === 'swipe-open-idle') {
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      const horizontal = absX > (pointerMode === 'idle' ? 14 : 10) && absX > absY * 1.25;
       const scrollEl = scrollElRef ?? (rowEl?.closest('.scroll-body') as HTMLElement | null);
-      if (Math.abs(dy) > 6 || (scrollEl && Math.abs(scrollEl.scrollTop - scrollTopAtDown) > 2)) {
+      if (
+        (scrollEl && Math.abs(scrollEl.scrollTop - scrollTopAtDown) > 2) ||
+        (absY > 8 && absY >= absX) ||
+        (horizontal && store.selectionMode)
+      ) {
         clearTimers();
-        if (cancelHoldFn && activeCancelHold === cancelHoldFn) activeCancelHold = null;
+        if (activeCancelHold === cancelHoldFn) activeCancelHold = null;
         pointerMode = 'scroll';
         return;
       }
-      if (!store.selectionMode && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (horizontal) {
         clearTimers();
-        if (cancelHoldFn && activeCancelHold === cancelHoldFn) activeCancelHold = null;
+        if (activeCancelHold === cancelHoldFn) activeCancelHold = null;
         pointerMode = 'swipe';
         isSwiping = true;
-        swipeBaseX = swipeX;
         store.activeSwipeRowKey = row.rowKey;
-        try {
-          (shellEl ?? rowEl)?.setPointerCapture(e.pointerId);
-        } catch {
-          // Ignore capture failures on detached pointers.
-        }
+        shellEl?.setPointerCapture(e.pointerId);
         swipeX = Math.max(-rightTrayWidth, Math.min(leftTrayWidth, swipeBaseX + dx));
         return;
       }
@@ -629,27 +598,19 @@
     const mode = pointerMode;
     const baseX = swipeBaseX;
     resetPointerState();
-    try {
-      if (shellEl?.hasPointerCapture?.(e.pointerId)) {
-        shellEl.releasePointerCapture(e.pointerId);
-      }
-      if (rowEl?.hasPointerCapture?.(e.pointerId)) {
-        rowEl.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore release failures.
-    }
-
-    if (mode === 'hold') {
+    if (mode === 'hold' || mode === 'scroll') {
       suppressClickUntil = Date.now() + 450;
     } else if (mode === 'drag') {
       suppressClickUntil = Date.now() + 450;
       commitTaskDrop();
     } else if (mode === 'swipe') {
       suppressClickUntil = Date.now() + 350;
-      const snapped = resolveSwipeSnap(swipeX, baseX);
-      swipeX = snapped;
-      store.activeSwipeRowKey = snapped !== 0 ? row.rowKey : null;
+      if (store.selectionMode) {
+        closeSwipe();
+      } else {
+        swipeX = resolveSwipeSnap(swipeX, baseX);
+        store.activeSwipeRowKey = swipeX !== 0 ? row.rowKey : null;
+      }
     }
   }
 
@@ -657,30 +618,14 @@
     if (e.pointerId !== activePointerId) return;
     const wasDrag = pointerMode === 'drag';
     const wasSwipe = pointerMode === 'swipe';
-    const wasHold = pointerMode === 'hold';
     const baseX = swipeBaseX;
     resetPointerState();
-    try {
-      if (shellEl?.hasPointerCapture?.(e.pointerId)) {
-        shellEl.releasePointerCapture(e.pointerId);
-      }
-      if (rowEl?.hasPointerCapture?.(e.pointerId)) {
-        rowEl.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore release failures.
-    }
-    if (wasHold) {
-      suppressClickUntil = Date.now() + 300;
-    }
     if (wasDrag) {
       store.endDrag();
     }
     if (wasSwipe) {
-      suppressClickUntil = Date.now() + 350;
-      const snapped = resolveSwipeSnap(swipeX, baseX);
-      swipeX = snapped;
-      store.activeSwipeRowKey = snapped !== 0 ? row.rowKey : null;
+      swipeX = store.selectionMode ? 0 : baseX;
+      store.activeSwipeRowKey = swipeX !== 0 ? row.rowKey : null;
     }
   }
 
@@ -745,7 +690,6 @@
   }
 
   function handleRowClick(): void {
-    if (Date.now() < suppressClickUntil) return;
     if (store.selectionMode) {
       store.toggleTaskSelected(row.task.id);
       return;
@@ -761,10 +705,6 @@
 
   function handleRowBodyClick(e: MouseEvent): void {
     if (isEditing) return;
-    if (Date.now() < suppressClickUntil) {
-      e.stopPropagation();
-      return;
-    }
     if (store.selectionMode) {
       e.stopPropagation();
       store.toggleTaskSelected(row.task.id);
@@ -804,6 +744,7 @@
     class:drop-after={dropPos === 'after'}
     data-density={display.density}
     style={swipeX !== 0 ? `--depth: ${row.depth}; transform: translateX(${swipeX}px);` : `--depth: ${row.depth};`}
+    style:--task-icon-color={taskIconColor}
     data-row-key={row.rowKey}
     data-task-id={row.task.id}
     data-context={context}
@@ -875,7 +816,8 @@
       </button>
     {:else}
       <m3e-checkbox
-        class="row-check"
+        class="row-check task-status-check"
+        style:--m3e-checkbox-selected-icon-color={isDone && taskIconColor ? checkmarkColor(taskIconColor) : undefined}
         checked={isDone}
         aria-label={isDone ? `重新打开 ${row.task.title}` : `完成 ${row.task.title}`}
         onchange={handleCheckChange}
@@ -1070,9 +1012,10 @@
                 size="extra-small"
                 aria-label={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
                 title={row.task.isFocused ? '移出今日焦点' : '加入今日焦点'}
+                aria-pressed={row.task.isFocused}
                 onclick={() => store.toggleFocus(row.task.id)}
               >
-                <Icon name={row.task.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={17} />
+                <Icon name={row.task.isFocused ? 'star' : 'starOutline'} class="focus-star-icon" size={17} />
               </m3e-icon-button>
             {:else if action === 'pin' && !isClosed}
               <m3e-icon-button
@@ -1109,6 +1052,7 @@
           size="extra-small"
           aria-label="更多操作"
           title="更多操作"
+          aria-haspopup="menu"
           onclick={(e: MouseEvent) => store.openTaskMenu(row.task.id, e.currentTarget as HTMLElement)}
         >
           <Icon name="moreVert" size={18} />
@@ -1123,10 +1067,11 @@
     bind:this={shellEl}
     class="task-row-swipe-shell"
     class:is-swiping={isSwiping}
-    onpointerdown={handleShellPointerDown}
-    onpointermove={handlePointerMove}
-    onpointerup={handlePointerUp}
-    onpointercancel={handlePointerCancel}
+    onpointerdowncapture={handleShellPointerDown}
+    onpointermovecapture={handlePointerMove}
+    onpointerupcapture={handlePointerUp}
+    onpointercancelcapture={handlePointerCancel}
+    onclickcapture={handleShellClickCapture}
     oncontextmenu={(e: MouseEvent) => {
       if (!isEditing && !boardColumnId && (activePointerId !== null || Date.now() < suppressClickUntil)) {
         e.preventDefault();
@@ -1142,7 +1087,6 @@
             class="swipe-action-btn"
             data-tone="add"
             onclick={(e) => {
-              if (shouldSuppressSwipeBtnClick(e)) return;
               e.stopPropagation();
               closeSwipe();
               store.requestAddChild(row.task.id, context);
@@ -1157,7 +1101,6 @@
           class="swipe-action-btn"
           data-tone="move"
           onclick={(e) => {
-            if (shouldSuppressSwipeBtnClick(e)) return;
             e.stopPropagation();
             closeSwipe();
             store.moveDialogTaskId = row.task.id;
@@ -1172,7 +1115,6 @@
             class="swipe-action-btn"
             data-tone="pin"
             onclick={(e) => {
-              if (shouldSuppressSwipeBtnClick(e)) return;
               e.stopPropagation();
               closeSwipe();
               store.togglePin(row.task.id);
@@ -1187,14 +1129,14 @@
             type="button"
             class="swipe-action-btn"
             data-tone="focus"
+            aria-pressed={row.task.isFocused}
             onclick={(e) => {
-              if (shouldSuppressSwipeBtnClick(e)) return;
               e.stopPropagation();
               closeSwipe();
               store.toggleFocus(row.task.id);
             }}
           >
-            <Icon name={row.task.isFocused ? 'wbSunny' : 'wbSunnyOutline'} size={18} />
+            <Icon name={row.task.isFocused ? 'star' : 'starOutline'} size={18} />
             <span>{row.task.isFocused ? '取消焦点' : '焦点'}</span>
           </button>
         {/if}
@@ -1209,7 +1151,6 @@
             class="swipe-action-btn"
             data-tone="due"
             onclick={(e) => {
-              if (shouldSuppressSwipeBtnClick(e)) return;
               e.stopPropagation();
               closeSwipe();
               store.dueDialogTaskId = row.task.id;
@@ -1225,7 +1166,6 @@
             class="swipe-action-btn"
             data-tone="priority"
             onclick={(e) => {
-              if (shouldSuppressSwipeBtnClick(e)) return;
               e.stopPropagation();
               const anchor = rowEl ?? (e.currentTarget as HTMLElement);
               closeSwipe();
@@ -1241,7 +1181,6 @@
           class="swipe-action-btn"
           data-tone="danger"
           onclick={(e) => {
-            if (shouldSuppressSwipeBtnClick(e)) return;
             e.stopPropagation();
             closeSwipe();
             store.softDelete(row.task.id);
@@ -1258,3 +1197,16 @@
 {:else}
   {@render taskRowContent()}
 {/if}
+
+<style>
+  .task-status-check {
+    --_status-color: var(--task-icon-color, var(--md-sys-color-on-surface-variant, #404945));
+    --m3e-checkbox-unselected-outline-color: var(--_status-color);
+    --m3e-checkbox-unselected-hover-outline-color: var(--_status-color);
+    --m3e-checkbox-selected-container-color: var(--_status-color);
+    --m3e-checkbox-selected-icon-color: var(--md-sys-color-surface, #fafcfa);
+    --m3e-checkbox-selected-hover-color: var(--_status-color);
+    --m3e-checkbox-selected-focus-color: var(--_status-color);
+    --m3e-checkbox-selected-ripple-color: var(--_status-color);
+  }
+</style>

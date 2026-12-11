@@ -21,6 +21,7 @@
   import { asIconName } from '../lib/icons';
   import { EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
+  import { checkmarkColor } from '../lib/taskIconColor';
   import DeletedTargetView from './DeletedTargetView.svelte';
   import Icon from './Icon.svelte';
   import QuickAdd from './QuickAdd.svelte';
@@ -79,7 +80,6 @@
 
   let guideOpen = $state(!readGuideDismissed());
   let hideEmpty = $derived(!embedded && store.boardHideEmpty);
-  let showTagFilter = $state(false);
   let activeJumpColId = $state<string | null>(null);
 
   let dragOverColId = $state<string | null>(null);
@@ -123,6 +123,7 @@
       todayYmd: store.todayYmd,
       nowLocalIso: store.nowLocalIso,
       keyPrefix: effectiveKeyPrefix,
+      matchesTask: store.taskDisplayMatches,
     }),
   );
   let actionCardOtherCols = $derived(
@@ -168,7 +169,7 @@
         case 'overdue':
           return '#b85450';
         case 'today':
-          return '#2a6558';
+          return 'var(--md-sys-color-primary)';
         case 'week':
           return '#3d6b99';
         case 'later':
@@ -193,9 +194,9 @@
       }
     }
     if (dim === 'tag') {
-      return col.accent ?? '#2a6558';
+      return col.accent ?? 'var(--md-sys-color-on-surface-variant)';
     }
-    return '#2a6558';
+    return store.state.tasks[col.id]?.iconColor ?? 'var(--md-sys-color-on-surface-variant)';
   }
 
   function selectDimension(dim: BoardDimension): void {
@@ -632,21 +633,6 @@
         </span>
       </button>
 
-      {#if dimension !== 'tag' && store.tags.length > 0}
-        <button
-          type="button"
-          class="kb-util-chip"
-          class:is-active={showTagFilter || store.boardTagFilter.length > 0}
-          aria-pressed={showTagFilter || store.boardTagFilter.length > 0}
-          onclick={() => (showTagFilter = !showTagFilter)}
-        >
-          <Icon name="filterList" size={15} />
-          <span>
-            {store.boardTagFilter.length > 0 ? `筛选标签 (${store.boardTagFilter.length})` : '筛选标签'}
-          </span>
-        </button>
-      {/if}
-
       <button
         type="button"
         class="kb-util-chip"
@@ -670,8 +656,8 @@
       {/if}
     </div>
 
-    {#if store.tags.length > 0 && (dimension === 'tag' || showTagFilter || store.boardTagFilter.length > 0)}
-      <div class="kb-tag-strip" role="group" aria-label="按标签筛选">
+    {#if store.tags.length > 0 && dimension === 'tag'}
+      <div class="kb-tag-strip" role="group" aria-label="选择标签列">
         {#each store.tags as tag (tag.id)}
           {@const active = store.boardTagFilter.includes(tag.id)}
           <button
@@ -693,7 +679,7 @@
             onclick={() => (store.boardTagFilter = [])}
           >
             <Icon name="close" size={13} />
-            <span>清除筛选</span>
+            <span>重置标签列</span>
           </button>
         {/if}
       </div>
@@ -817,7 +803,7 @@
 
           <div class="kb-col-body">
             {#if col.rows.length === 0}
-              <div class="kb-empty-slot">暂无待办</div>
+              <div class="kb-empty-slot">{store.taskDisplayMatches ? '没有符合筛选条件的待办' : '暂无待办'}</div>
             {:else}
               {#each col.rows as row (row.rowKey)}
                 {#if row.kind === 'done-toggle'}
@@ -882,6 +868,7 @@
                     data-task-id={row.task.id}
                     data-board-col-id={col.id}
                     data-prio={isClosed ? 'none' : row.effectivePriority}
+                    style:--task-icon-color={row.task.iconColor ?? undefined}
                     style={row.depth > 0
                       ? `--card-indent: ${Math.min(row.depth, 3)};`
                       : undefined}
@@ -900,6 +887,7 @@
                       {:else}
                         <m3e-checkbox
                           class="kb-card-check"
+                          style:--m3e-checkbox-selected-icon-color={isDone && row.task.iconColor ? checkmarkColor(row.task.iconColor) : undefined}
                           checked={isDone}
                           aria-label={isDone ? `重新打开 ${row.task.title}` : `完成 ${row.task.title}`}
                           onclick={(e: MouseEvent) => e.stopPropagation()}
@@ -1049,16 +1037,19 @@
                             title="今日焦点"
                             aria-label="今日焦点"
                           >
-                            <Icon name="wbSunny" size={12} />
+                            <Icon name="star" size={12} />
                           </span>
                         {/if}
 
                         {#if showBreadcrumb}
+                          {@const parent = row.breadcrumb[row.breadcrumb.length - 1]!}
                           <span
                             class="meta-pill kb-crumb-pill"
                             title={row.breadcrumb.map((b) => b.title).join(' / ')}
                           >
-                            <Icon name="folder" size={11} />
+                            <span class="kb-crumb-icon" style:color={store.state.tasks[parent.id]?.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}>
+                              <Icon name="folder" size={11} />
+                            </span>
                             <span class="kb-crumb-text">
                               {row.breadcrumb.map((b) => b.title).join(' / ')}
                             </span>
@@ -1235,7 +1226,7 @@
                 if (id) store.toggleFocus(id);
               }}
             >
-              <Icon name={actionTask.isFocused ? 'wbSunnyOutline' : 'wbSunny'} size={16} />
+              <Icon name={actionTask.isFocused ? 'starOutline' : 'star'} size={16} />
               <span>{actionTask.isFocused ? '取消焦点' : '今日焦点'}</span>
             </button>
           {/if}
@@ -1289,3 +1280,21 @@
     <m3e-button variant="text" onclick={() => (actionCard = null)}>关闭</m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  .kb-card-check {
+    --_status-color: var(--task-icon-color, var(--md-sys-color-on-surface-variant));
+    --m3e-checkbox-unselected-outline-color: var(--_status-color);
+    --m3e-checkbox-unselected-hover-outline-color: var(--_status-color);
+    --m3e-checkbox-selected-container-color: var(--_status-color);
+    --m3e-checkbox-selected-icon-color: var(--md-sys-color-surface);
+    --m3e-checkbox-selected-hover-color: var(--_status-color);
+    --m3e-checkbox-selected-focus-color: var(--_status-color);
+    --m3e-checkbox-selected-ripple-color: var(--_status-color);
+  }
+
+  .kb-crumb-icon {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+</style>

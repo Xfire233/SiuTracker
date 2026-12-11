@@ -30,6 +30,10 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(terser@5.51.4))
 
+  apps/cli: {}
+
+  apps/mcp: {}
+
   apps/web:
     dependencies:
       '@capacitor/android':

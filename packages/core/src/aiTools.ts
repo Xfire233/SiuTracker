@@ -1,3 +1,4 @@
+import { HEX_COLOR_PATTERN, normalizeIconColor } from './colors';
 import type { IdGenerator } from './ports';
 import { resolveEffectivePriority } from './priority';
 import { formatRecurrenceLabel, normalizeRecurrenceExclusions } from './recurrence';
@@ -105,6 +106,7 @@ export interface CreateTaskProposalOp {
   parentTempId?: string;
   title: string;
   note?: string;
+  iconColor?: string | null;
   status?: 'inbox' | 'active';
   priority?: ExplicitPriority;
   isPinned?: boolean;
@@ -287,6 +289,32 @@ export type AiToolExecutionResult =
       details?: string[];
     };
 
+const TASK_ICON_COLOR_SCHEMA = {
+  type: ['string', 'null'],
+  pattern: HEX_COLOR_PATTERN,
+  minLength: 7,
+  maxLength: 7,
+  description: 'Task icon color in #RRGGBB, or null to use the neutral default.',
+};
+
+const PROPOSAL_OPERATIONS_SCHEMA = {
+  type: 'array',
+  minItems: 1,
+  maxItems: MAX_PROPOSAL_OPS,
+  items: {
+    type: 'object',
+    properties: {
+      op: { type: 'string' },
+      iconColor: { ...TASK_ICON_COLOR_SCHEMA, description: `For create_task. ${TASK_ICON_COLOR_SCHEMA.description}` },
+      patch: {
+        type: 'object',
+        description: 'Fields to change for update_task.',
+        properties: { iconColor: TASK_ICON_COLOR_SCHEMA },
+      },
+    },
+  },
+};
+
 export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
   {
     name: 'list_tasks',
@@ -382,7 +410,7 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
       type: 'object',
       properties: {
         summary: { type: 'string' },
-        operations: { type: 'array', minItems: 1, maxItems: MAX_PROPOSAL_OPS, items: { type: 'object' } },
+        operations: PROPOSAL_OPERATIONS_SCHEMA,
       },
       required: ['operations'],
       additionalProperties: false,
@@ -396,7 +424,7 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
       type: 'object',
       properties: {
         summary: { type: 'string' },
-        operations: { type: 'array', minItems: 1, maxItems: MAX_PROPOSAL_OPS, items: { type: 'object' } },
+        operations: PROPOSAL_OPERATIONS_SCHEMA,
         dryRun: { type: 'boolean' },
         expectedBase: {
           type: 'object',
@@ -425,6 +453,12 @@ function isValidDateOrLocalIso(value: string): boolean {
 
 function hasTimePart(value: string): boolean {
   return value.includes('T');
+}
+
+function validateIconColor(raw: unknown, path: string, errors: string[]): string | null | undefined {
+  const color = normalizeIconColor(raw);
+  if (raw !== undefined && color === undefined) errors.push(`${path}.iconColor 须为 #RRGGBB 或 null。`);
+  return color;
 }
 
 function validateRecurrence(raw: unknown, path: string, errors: string[]): RecurrenceRule | null | undefined {
@@ -751,6 +785,7 @@ export function validateRawProposalOperations(
         if (raw.nonCompletable !== undefined && typeof raw.nonCompletable !== 'boolean') {
           errors.push(`${path}.nonCompletable 须为布尔值。`);
         }
+        const iconColor = validateIconColor(raw.iconColor, path, errors);
         const scheduledAt = readOptionalDate(raw, 'scheduledAt', path, errors);
         const scheduledEndAt = readOptionalDate(raw, 'scheduledEndAt', path, errors);
         const dueAt = readOptionalDate(raw, 'dueAt', path, errors);
@@ -770,6 +805,7 @@ export function validateRawProposalOperations(
           ...(typeof raw.parentTempId === 'string' && raw.parentTempId.trim() ? { parentTempId: raw.parentTempId.trim() } : {}),
           title,
           ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+          ...(iconColor !== undefined ? { iconColor } : {}),
           ...(raw.status !== undefined ? { status: raw.status } : {}),
           ...(raw.priority !== undefined ? { priority: raw.priority as ExplicitPriority } : {}),
           ...(typeof raw.isPinned === 'boolean' ? { isPinned: raw.isPinned } : {}),
@@ -816,6 +852,8 @@ export function validateRawProposalOperations(
           if (typeof p.note !== 'string') errors.push(`${path}.patch.note 须为字符串。`);
           else patch.note = p.note;
         }
+        const iconColor = validateIconColor(p.iconColor, `${path}.patch`, errors);
+        if (iconColor !== undefined) patch.iconColor = iconColor;
         if (p.priority !== undefined) {
           if (typeof p.priority !== 'string' || !VALID_EXPLICIT_PRIOS.has(p.priority as ExplicitPriority)) {
             errors.push(`${path}.patch.priority 无效。`);
@@ -1250,6 +1288,9 @@ function resolveOrCreateTagNames(
 function diffTaskFields(beforeState: AppState, afterState: AppState, before: Task, after: Task): ProposalFieldDelta[] {
   const changes: ProposalFieldDelta[] = [];
   if (before.title !== after.title) changes.push({ field: '标题', before: before.title, after: after.title });
+  if ((before.iconColor ?? null) !== (after.iconColor ?? null)) {
+    changes.push({ field: '图标颜色', before: before.iconColor ?? '默认', after: after.iconColor ?? '默认' });
+  }
   if (before.status !== after.status) {
     changes.push({ field: '状态', before: STATUS_LABELS[before.status], after: STATUS_LABELS[after.status] });
   }
@@ -1419,6 +1460,7 @@ export function buildProposal(
             parentId,
             title: op.title,
             note: op.note,
+            iconColor: op.iconColor,
             status: op.status ?? (parentId && isInInboxScope(working.tasks, parentId) ? 'inbox' : 'active'),
             priority: op.priority,
             isPinned: op.isPinned,
@@ -1449,6 +1491,9 @@ export function buildProposal(
         ];
         if (created.task.priority !== 'inherit') {
           changes.push({ field: '优先级', before: '—', after: PRIO_LABELS[created.task.priority] });
+        }
+        if (created.task.iconColor) {
+          changes.push({ field: '图标颜色', before: '—', after: created.task.iconColor });
         }
         if (created.task.scheduledAt) {
           changes.push({ field: '计划时间', before: '—', after: created.task.scheduledAt });
@@ -1507,6 +1552,10 @@ export function buildProposal(
           patch.tagIds = [...new Set([...(patch.tagIds ?? before.tagIds), ...tagRes.ids])];
         }
         const next = updateTask(working, op.taskId, patch, ctx.nowIso, ctx.todayYmd);
+        if (next === working) {
+          errors.push(`${labelPrefix}：修改待办「${before.title}」失败。`);
+          break;
+        }
         const after = next.tasks[op.taskId]!;
         working = next;
         diffs.push({
@@ -2022,6 +2071,7 @@ function summarizeTask(
     id: task.id,
     parentId: task.parentId,
     title: task.title,
+    ...(task.iconColor ? { iconColor: task.iconColor } : {}),
     status: task.status,
     priority: task.priority,
     effectivePriority: eff.value,
@@ -2228,7 +2278,12 @@ export function executeAiTool(
       const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
         .slice(0, 40)
-        .map((t) => ({ id: t.id, title: t.title, childCount: childCounts.get(t.id) ?? 0 }));
+        .map((t) => ({
+          id: t.id,
+          title: t.title,
+          ...(t.iconColor ? { iconColor: t.iconColor } : {}),
+          childCount: childCounts.get(t.id) ?? 0,
+        }));
       return {
         ok: true,
         mutated: false,

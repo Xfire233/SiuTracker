@@ -1,9 +1,13 @@
 <script lang="ts">
   import {
+    createDefaultFuzzyTimes,
+    DEFAULT_THEME_COLOR,
+    MAX_FUZZY_TIME_CUSTOM_RULES,
     previewIcsImport,
     previewSnapshot,
     type BackupPreviewResult,
     type BuiltinViewId,
+    type FuzzyTimeSlotKey,
     type IcsExportMode,
     type IcsImportPreview,
     type IcsSubscription,
@@ -43,6 +47,18 @@
   ] as const;
   let subMode = $state<'import' | 'overlay'>('import');
   let subColor = $state<string>(ICS_OVERLAY_COLORS[0].hex);
+  const FUZZY_SLOT_META: ReadonlyArray<{ key: FuzzyTimeSlotKey; label: string; hint: string }> = [
+    { key: 'dawn', label: '凌晨', hint: '留空防半夜误响' },
+    { key: 'earlyMorning', label: '早上', hint: '含今早/明早/清晨' },
+    { key: 'morning', label: '上午', hint: '独立或紧跟日期' },
+    { key: 'noon', label: '中午', hint: '独立或紧跟日期' },
+    { key: 'afternoon', label: '下午', hint: '独立或紧跟日期' },
+    { key: 'evening', label: '傍晚', hint: '独立或紧跟日期' },
+    { key: 'night', label: '晚上', hint: '含今晚/明晚/夜里' },
+  ];
+  let newFuzzyKeyword = $state('');
+  let newFuzzyTime = $state('18:30');
+  let fuzzyFormError = $state('');
   let quickDatesInput = $derived(store.createDefaults.quickDateDays.join(', '));
   let quickDurationsInput = $derived(store.createDefaults.quickDurationsMin.join(', '));
 
@@ -72,6 +88,12 @@
       subDestination = 'inbox';
     }
   });
+  const THEME_COLOR_PRESETS = [
+    { hex: DEFAULT_THEME_COLOR, label: '青松' },
+    { hex: '#2B5F8A', label: '海蓝' },
+    { hex: '#563D7C', label: '紫藤' },
+    { hex: '#9B4743', label: '陶红' },
+  ] as const;
   const DENSITIES: readonly ListDensity[] = ['compact', 'standard', 'comfortable'];
   const HOME_VIEWS: readonly { view: BuiltinViewId; label: string }[] = [
     { view: 'tasks', label: '待办（默认）' },
@@ -136,6 +158,12 @@
 
   function setTheme(value: ThemePreference): void {
     store.setTheme(value);
+  }
+
+  function setThemeColor(themeColor: string): void {
+    if (themeColor.toUpperCase() !== store.viewConfig.themeColor) {
+      store.patchViewConfig({ themeColor });
+    }
   }
 
   function saveQuickDates(raw: string): void {
@@ -290,6 +318,78 @@
         });
     return `${timeText} · 最近同步 ${sub.lastCount} 条`;
   }
+
+  function setFuzzyEnabled(enabled: boolean): void {
+    store.setFuzzyTimes({ ...store.fuzzyTimes, enabled });
+  }
+
+  function setFuzzySlotTime(key: FuzzyTimeSlotKey, value: string): void {
+    const trimmed = value.trim();
+    store.setFuzzyTimes({
+      ...store.fuzzyTimes,
+      slots: { ...store.fuzzyTimes.slots, [key]: trimmed || null },
+    });
+  }
+
+  function resetDefaultFuzzySlots(): void {
+    const defaults = createDefaultFuzzyTimes();
+    store.setFuzzyTimes({
+      ...store.fuzzyTimes,
+      enabled: true,
+      slots: defaults.slots,
+    });
+    fuzzyFormError = '';
+  }
+
+  function addCustomFuzzyRule(): void {
+    const keyword = newFuzzyKeyword.trim().replace(/\s+/g, ' ');
+    const time = newFuzzyTime.trim();
+    if (!keyword) {
+      fuzzyFormError = '请输入关键词（如「下班后」「睡前」）。';
+      return;
+    }
+    if (keyword.length > 16) {
+      fuzzyFormError = '关键词最多 16 个字。';
+      return;
+    }
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+      fuzzyFormError = '请选择有效时间。';
+      return;
+    }
+    const lower = keyword.toLocaleLowerCase();
+    const existing = store.fuzzyTimes.custom;
+    if (existing.some((r) => r.keyword.toLocaleLowerCase() === lower)) {
+      fuzzyFormError = `词条「${keyword}」已存在。`;
+      return;
+    }
+    if (existing.length >= MAX_FUZZY_TIME_CUSTOM_RULES) {
+      fuzzyFormError = `最多添加 ${MAX_FUZZY_TIME_CUSTOM_RULES} 条自定义词条。`;
+      return;
+    }
+    store.setFuzzyTimes({
+      ...store.fuzzyTimes,
+      custom: [...existing, { keyword, time }],
+    });
+    newFuzzyKeyword = '';
+    fuzzyFormError = '';
+  }
+
+  function updateCustomFuzzyTime(keyword: string, time: string): void {
+    const trimmed = time.trim();
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) return;
+    store.setFuzzyTimes({
+      ...store.fuzzyTimes,
+      custom: store.fuzzyTimes.custom.map((r) => (r.keyword === keyword ? { ...r, time: trimmed } : r)),
+    });
+  }
+
+  function removeCustomFuzzyRule(keyword: string): void {
+    store.setFuzzyTimes({
+      ...store.fuzzyTimes,
+      custom: store.fuzzyTimes.custom.filter((r) => r.keyword !== keyword),
+    });
+    fuzzyFormError = '';
+  }
 </script>
 
 <m3e-card variant="outlined" class="settings-card">
@@ -324,6 +424,49 @@
           深色
         </m3e-button-segment>
       </m3e-segmented-button>
+    </div>
+
+    <div class="theme-color-controls" role="group" aria-labelledby="theme-color-label">
+      <div class="setting-copy">
+        <span id="theme-color-label" class="setting-label">主题颜色</span>
+        <span class="setting-desc">选择预设配色，或自定义主题的主色</span>
+      </div>
+      <div class="theme-color-options">
+        {#each THEME_COLOR_PRESETS as preset (preset.hex)}
+          <m3e-button
+            variant="outlined"
+            size="small"
+            toggle
+            selected={store.viewConfig.themeColor === preset.hex}
+            onbeforeinput={(e: Event) => {
+              e.preventDefault();
+              setThemeColor(preset.hex);
+            }}
+          >
+            <span slot="icon" class="theme-color-swatch" style:--swatch-color={preset.hex}></span>
+            <Icon slot="selected-icon" name="check" size={16} />
+            {preset.label}
+          </m3e-button>
+        {/each}
+      </div>
+      <div class="theme-color-options">
+        <label class="theme-color-custom">
+          <input
+            type="color"
+            value={store.viewConfig.themeColor}
+            onchange={(e) => setThemeColor(e.currentTarget.value)}
+          />
+          自定义颜色
+        </label>
+        <m3e-button
+          variant="text"
+          size="small"
+          disabled={store.viewConfig.themeColor === DEFAULT_THEME_COLOR}
+          onclick={() => setThemeColor(DEFAULT_THEME_COLOR)}
+        >
+          恢复默认颜色
+        </m3e-button>
+      </div>
     </div>
 
     <div class="setting-row">
@@ -622,6 +765,121 @@
         />
       </label>
     </div>
+
+    <m3e-divider></m3e-divider>
+
+    <div class="setting-row">
+      <div class="setting-copy">
+        <span class="setting-label">自然语言模糊时段</span>
+        <span class="setting-desc">
+          输入「今天下午开会」「明早交报告」等不带钟点的表达时自动填入对应时刻；写明点数（如「下午3点」）仍以点数为准，留空则只设日期。
+        </span>
+      </div>
+      <m3e-switch
+        checked={store.fuzzyTimes.enabled}
+        aria-label="开启自然语言模糊时段"
+        onchange={(e: Event) => {
+          const el = e.currentTarget as HTMLElement & { checked?: boolean };
+          setFuzzyEnabled(Boolean(el.checked));
+        }}
+      ></m3e-switch>
+    </div>
+
+    {#if store.fuzzyTimes.enabled}
+      <div class="fuzzy-time-panel">
+        <div class="fuzzy-slot-grid">
+          {#each FUZZY_SLOT_META as slot (slot.key)}
+            <div class="fuzzy-slot-item">
+              <div class="fuzzy-slot-meta">
+                <span class="fuzzy-slot-label">{slot.label}</span>
+                <span class="fuzzy-slot-hint">{slot.hint}</span>
+              </div>
+              <div class="fuzzy-slot-control">
+                <input
+                  class="native-input fuzzy-time-input"
+                  type="time"
+                  aria-label={`${slot.label}默认时间`}
+                  value={store.fuzzyTimes.slots[slot.key] ?? ''}
+                  onchange={(e) => setFuzzySlotTime(slot.key, (e.currentTarget as HTMLInputElement).value)}
+                />
+                {#if store.fuzzyTimes.slots[slot.key]}
+                  <m3e-button
+                    variant="text"
+                    size="extra-small"
+                    aria-label={`清空${slot.label}默认时间`}
+                    onclick={() => setFuzzySlotTime(slot.key, '')}
+                  >
+                    清空
+                  </m3e-button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+
+        <div class="fuzzy-sub-header">
+          <span class="setting-label">自定义词条（{store.fuzzyTimes.custom.length}/{MAX_FUZZY_TIME_CUSTOM_RULES}）</span>
+          <m3e-button variant="text" size="extra-small" onclick={resetDefaultFuzzySlots}>
+            恢复默认时段
+          </m3e-button>
+        </div>
+
+        {#if store.fuzzyTimes.custom.length > 0}
+          <div class="fuzzy-custom-list">
+            {#each store.fuzzyTimes.custom as rule (rule.keyword)}
+              <div class="fuzzy-custom-item">
+                <span class="fuzzy-custom-keyword">{rule.keyword}</span>
+                <div class="fuzzy-slot-control">
+                  <input
+                    class="native-input fuzzy-time-input"
+                    type="time"
+                    aria-label={`${rule.keyword}对应时间`}
+                    value={rule.time}
+                    onchange={(e) => updateCustomFuzzyTime(rule.keyword, (e.currentTarget as HTMLInputElement).value)}
+                  />
+                  <m3e-button
+                    variant="text"
+                    size="extra-small"
+                    aria-label={`删除词条${rule.keyword}`}
+                    onclick={() => removeCustomFuzzyRule(rule.keyword)}
+                  >
+                    删除
+                  </m3e-button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="fuzzy-custom-add">
+          <input
+            class="native-input fuzzy-keyword-input"
+            type="text"
+            maxlength="16"
+            placeholder="关键词，如 下班后、睡前、午休"
+            aria-label="新增模糊时段关键词"
+            bind:value={newFuzzyKeyword}
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                addCustomFuzzyRule();
+              }
+            }}
+          />
+          <input
+            class="native-input fuzzy-time-input"
+            type="time"
+            aria-label="新增模糊时段对应时间"
+            bind:value={newFuzzyTime}
+          />
+          <m3e-button variant="tonal" size="extra-small" onclick={addCustomFuzzyRule}>添加</m3e-button>
+        </div>
+        {#if fuzzyFormError}
+          <p class="form-error" style="margin: 0;">{fuzzyFormError}</p>
+        {/if}
+      </div>
+    {/if}
 
     <m3e-divider></m3e-divider>
 

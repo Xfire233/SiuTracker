@@ -56,7 +56,9 @@
                   size="small"
                   onclick={() => store.openNavEntry(entry, { groupId: group.id, entryId: entry.id })}
                 >
-                  <Icon slot="icon" name={asIconName(resolved.icon)} size={17} />
+                  <span class="menu-entry-icon" slot="icon" style:color={resolved.iconColor ?? undefined}>
+                    <Icon name={asIconName(resolved.icon)} size={17} />
+                  </span>
                   {resolved.label}
                 </m3e-button>
               {/if}
@@ -157,3 +159,10 @@
     <m3e-button variant="text" onclick={() => (store.persistentMenuOpen = false)}>关闭</m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  .menu-entry-icon {
+    display: inline-flex;
+    align-items: center;
+  }
+</style>
