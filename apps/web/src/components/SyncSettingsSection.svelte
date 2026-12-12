@@ -16,6 +16,7 @@
   let passphrase = $state('');
   let rememberMode = $state<CredentialRememberMode>('local');
   let formError = $state('');
+  let retireError = $state('');
 
   let bindResolution = $state<FirstBindResolution>('merge');
   let bindError = $state('');
@@ -52,6 +53,10 @@
     color: '标签颜色',
     order: '顺序',
     customPage: '自定义页面',
+    boardHideEmpty: '隐藏空看板列',
+    trashRetentionDays: '回收站保留时间',
+    taskTemplates: '待办模板',
+    fuzzyTimes: '模糊时段',
   };
 
   const REASON_LABELS: Record<ConflictRecord['reason'], string> = {
@@ -70,6 +75,7 @@
   } as const;
 
   let isEncrypted = $derived(store.sync.binding?.manifest.encryption.mode === 'aes-gcm-v1');
+  let syncUnavailable = $derived(store.sync.busyAction || store.sync.phase === 'locked' || store.sync.phase === 'rate-limited');
 
   let bothNonEmpty = $derived(
     Boolean(
@@ -116,12 +122,14 @@
   async function handleConfirmBind(): Promise<void> {
     bindError = '';
     const res = await store.sync.confirmPendingBind(bothNonEmpty ? bindResolution : 'merge');
+    if (store.sync.binding) {
+      password = '';
+      passphrase = '';
+    }
     if (!res.ok) {
       bindError = res.message;
       return;
     }
-    password = '';
-    passphrase = '';
   }
 
   async function handleUnlock(): Promise<void> {
@@ -160,21 +168,30 @@
       rekeyError = res.message;
       return;
     }
+    rekeyPassphrase = '';
+    rekeyConfirm = '';
     rekeyOpen = false;
   }
 
   function requestDisconnect(): void {
+    const binding = store.sync.binding;
     store.confirmDialog = {
       title: '断开网盘同步',
       message: '只会清除本机保存的网盘账号记录，不会删除手机里的待办，也不会删除网盘上的文件。',
       confirmLabel: '确认断开',
       onConfirm: () => {
+        if (store.sync.binding !== binding) return;
+        unlockPassword = '';
+        unlockPassphrase = '';
+        retireError = '';
         void store.sync.disconnect();
       },
     };
   }
 
   function requestRetirePeer(deviceId: string, label: string, forceCorrupt: boolean): void {
+    const binding = store.sync.binding;
+    retireError = '';
     store.confirmDialog = {
       title: forceCorrupt ? '清理无法读取的设备记录' : '合并并移除旧设备',
       message: forceCorrupt
@@ -182,8 +199,9 @@
         : `会先把「${label}」的最新数据合并到当前设备并上传保存，再把这台旧设备从网盘同步列表里移除。`,
       confirmLabel: forceCorrupt ? '确认清理' : '合并并移除',
       onConfirm: () => {
+        if (store.sync.binding !== binding) return;
         void store.sync.retirePeer(deviceId, forceCorrupt).then((r) => {
-          if (!r.ok) formError = r.message;
+          if (!r.ok && binding === store.sync.binding && store.sync.statusMessage !== r.message) retireError = r.message;
         });
       },
     };
@@ -257,7 +275,7 @@
             <span class="setting-desc">
               {rememberMode === 'session'
                 ? '关闭页面后会自动清除网盘密码和加密口令，下次打开需要重新输入。'
-                : '默认保存在当前设备里以便自动同步；如果是在公共电脑上使用，建议打开此开关（密码绝不会上传或导出）。'}
+                : '默认在本机保存网盘密码和加密密钥。网页版使用浏览器存储，共用电脑建议打开此开关。'}
             </span>
           </div>
           <m3e-switch
@@ -294,8 +312,8 @@
           空间编号：{store.sync.binding.manifest.vaultId.slice(0, 8)}
         </span>
         <span class="trash-meta">上次同步：{formatTime(store.sync.lastSyncedAt)}</span>
-        {#if store.sync.statusMessage}
-          <span class="trash-meta">{store.sync.statusMessage}</span>
+        {#if store.sync.statusMessage && store.sync.phase !== 'error'}
+          <span class="trash-meta" role="status">{store.sync.statusMessage}</span>
         {/if}
         {#if store.sync.phase === 'rate-limited' && store.sync.backoffUntilMs > Date.now()}
           <span class="trash-meta">
@@ -304,6 +322,9 @@
         {/if}
       </div>
 
+      {#if retireError}
+        <div class="backup-error" role="alert">{retireError}</div>
+      {/if}
       {#if store.sync.phase === 'error'}
         <div class="backup-error" role="alert">
           <div>{store.sync.statusMessage}</div>
@@ -312,6 +333,7 @@
               <m3e-button
                 variant="outlined"
                 size="small"
+                disabled={syncUnavailable}
                 onclick={() => requestRetirePeer(store.sync.failedPeerId!, store.sync.failedPeerId!, true)}
               >
                 清理无法读取的设备（{store.sync.failedPeerId.slice(0, 12)}）
@@ -349,7 +371,7 @@
         <m3e-button
           variant="tonal"
           size="small"
-          disabled={store.sync.phase === 'syncing' || store.sync.phase === 'locked' || store.sync.busyAction}
+          disabled={syncUnavailable}
           onclick={() => void store.sync.syncNow()}
         >
           <Icon slot="icon" name="sync" size={18} />
@@ -358,7 +380,7 @@
         <m3e-button
           variant="outlined"
           size="small"
-          disabled={store.sync.phase === 'locked' || store.sync.busyAction}
+          disabled={syncUnavailable}
           onclick={openRekey}
         >
           <Icon slot="icon" name="lock" size={16} />
@@ -410,7 +432,7 @@
               <m3e-button
                 variant="text"
                 size="extra-small"
-                disabled={store.sync.busyAction || store.sync.phase === 'locked'}
+                disabled={syncUnavailable}
                 onclick={() => requestRetirePeer(peer.deviceId, peer.deviceLabel, false)}
               >
                 合并并移除
@@ -536,11 +558,15 @@
 </m3e-dialog>
 
 <!-- Encryption mode / passphrase rotation dialog -->
-<m3e-dialog open={rekeyOpen} onclosed={() => (rekeyOpen = false)}>
+<m3e-dialog open={rekeyOpen && store.sync.binding !== null} onclosed={() => {
+  rekeyOpen = false;
+  rekeyPassphrase = '';
+  rekeyConfirm = '';
+}}>
   <span slot="header">{isEncrypted ? '修改或关闭加密口令' : '开启同步加密'}</span>
   <div class="dialog-stack">
     <p class="setting-desc">
-      修改前会先拉取并合并所有正常设备的数据，再用新设置重新保存一份到网盘，不会丢失已有待办。其他已经连接的设备在下次同步时，会提示重新确认一下即可。
+      请先让所有设备完成同步，再暂停其他设备的操作。修改时会合并网盘快照、重建仓库并清理旧快照。完成后其他设备需重新绑定。建议先导出备份，操作期间请勿关闭应用。
     </p>
     {#if isEncrypted}
       <div class="setting-row">
@@ -571,7 +597,7 @@
   </div>
   <div slot="actions">
     <m3e-button variant="text" disabled={store.sync.busyAction} onclick={() => (rekeyOpen = false)}>取消</m3e-button>
-    <m3e-button variant="filled" disabled={store.sync.busyAction} onclick={() => void handleRekey()}>
+    <m3e-button variant="filled" disabled={syncUnavailable} onclick={() => void handleRekey()}>
       {store.sync.busyAction ? '处理中…' : '确认保存'}
     </m3e-button>
   </div>

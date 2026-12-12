@@ -1,6 +1,8 @@
 package app.siutracker.android
 
 import android.Manifest
+import android.app.Activity
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -8,6 +10,10 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.result.ActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -37,9 +43,25 @@ import java.util.concurrent.Executors
 )
 class SiuTrackerNativePlugin : Plugin() {
     private val ioExecutor: ExecutorService = Executors.newCachedThreadPool()
+    // Submit calendar mutations in bridge order, including shutdown/target changes during a push.
+    private val calendarWrites = Executors.newSingleThreadExecutor()
+
+    // Keep the call in memory on the UI thread through picker and write. Capacitor's
+    // startActivityForResult would put the entire export in saved instance state.
+    private lateinit var createDocument: ActivityResultLauncher<Intent>
+    private var pendingExport: PluginCall? = null
+
+    override fun load() {
+        super.load()
+        createDocument = bridge.registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult(), ::onExportDocument,
+        )
+    }
 
     override fun handleOnDestroy() {
+        pendingExport?.let { finishExport(it, null) }
         ioExecutor.shutdownNow()
+        calendarWrites.shutdown()
         super.handleOnDestroy()
     }
 
@@ -48,6 +70,82 @@ class SiuTrackerNativePlugin : Plugin() {
     }
 
     internal fun hasBackListeners(): Boolean = hasListeners("hardwareBack")
+    internal fun hasTaskListeners(): Boolean = hasListeners("openTask")
+
+    private inline fun safely(call: PluginCall, message: String, operation: () -> Unit) {
+        try {
+            operation()
+        } catch (_: Exception) {
+            call.reject(message)
+        }
+    }
+
+    // --- System document picker for text exports ---
+
+    @PluginMethod
+    fun saveExportFile(call: PluginCall) {
+        val filename = call.getString("filename")
+        val mime = call.getString("mime")
+        if (filename.isNullOrBlank() || mime.isNullOrBlank() || call.getString("content") == null) {
+            call.reject("导出文件参数不完整。")
+            return
+        }
+        val host = activity
+        host.runOnUiThread {
+            if (pendingExport != null) {
+                call.reject("请先完成当前文件的保存。")
+                return@runOnUiThread
+            }
+            if (host.isFinishing || host.lifecycle.currentState != Lifecycle.State.RESUMED) {
+                call.reject("请在应用前台保存文件。")
+                return@runOnUiThread
+            }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mime
+                putExtra(Intent.EXTRA_TITLE, filename)
+            }
+            pendingExport = call
+            try {
+                createDocument.launch(intent)
+            } catch (_: Exception) {
+                finishExport(call, null)
+            }
+        }
+    }
+
+    private fun onExportDocument(result: ActivityResult) {
+        val call = pendingExport ?: return // A recreated activity has no export to resume.
+        if (result.resultCode == Activity.RESULT_CANCELED) {
+            finishExport(call, false)
+            return
+        }
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null ||
+            uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrBlank()) {
+            finishExport(call, null)
+            return
+        }
+        val host = activity
+        ioExecutor.execute {
+            val saved = try {
+                val content = requireNotNull(call.getString("content"))
+                val output = requireNotNull(host.contentResolver.openOutputStream(uri, "wt"))
+                output.bufferedWriter(Charsets.UTF_8).use { it.write(content) }
+                true
+            } catch (_: Exception) {
+                null // Provider errors may contain the document URI.
+            }
+            host.runOnUiThread { finishExport(call, saved) }
+        }
+    }
+
+    private fun finishExport(call: PluginCall, saved: Boolean?) {
+        if (pendingExport !== call) return
+        pendingExport = null
+        if (saved == null) call.reject("无法保存导出文件。")
+        else call.resolve(JSObject().put("saved", saved))
+    }
 
     // --- Native HTTP (WebDAV, bypasses CORS) ---
 
@@ -135,25 +233,35 @@ class SiuTrackerNativePlugin : Plugin() {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val active = cm.activeNetwork
         val caps = if (active != null) cm.getNetworkCapabilities(active) else null
-        val isWifi = caps != null && (
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-            )
+        // Unlimited cellular service is still mobile data, not Wi-Fi.
+        val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         call.resolve(JSObject().put("isWifi", isWifi))
     }
 
     // --- Native AlarmManager reminders ---
 
     @PluginMethod
-    fun getReminderStatus(call: PluginCall) {
+    fun getReminderStatus(call: PluginCall) = safely(call, "无法读取系统提醒状态。") {
         call.resolve(buildReminderStatus())
     }
 
     @PluginMethod
     fun requestReminderPermission(call: PluginCall) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || ReminderScheduler.isNotificationGranted(context)) {
+        if (ReminderScheduler.isNotificationGranted(context)) {
             call.resolve(buildReminderStatus())
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            val settings = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            safely(call, "无法打开系统通知设置。") {
+                context.startActivity(settings)
+                call.resolve(buildReminderStatus())
+            }
             return
         }
         requestPermissionForAlias("notifications", call, "onNotificationPermissionResult")
@@ -165,7 +273,7 @@ class SiuTrackerNativePlugin : Plugin() {
     }
 
     @PluginMethod
-    fun openExactAlarmSettings(call: PluginCall) {
+    fun openExactAlarmSettings(call: PluginCall) = safely(call, "无法打开精确闹钟设置。") {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
                 data = Uri.parse("package:${context.packageName}")
@@ -185,32 +293,30 @@ class SiuTrackerNativePlugin : Plugin() {
     }
 
     @PluginMethod
-    fun syncReminders(call: PluginCall) {
-        val enabled = call.getBoolean("enabled") ?: false
-        val arr = call.getArray("items") ?: JSArray()
-        val specs = ArrayList<NativeReminderSpec>(arr.length())
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            specs.add(
-                NativeReminderSpec(
-                    reqCode = 0,
-                    taskId = obj.optString("taskId", ""),
-                    title = obj.optString("title", ""),
-                    fireAtMs = obj.optLong("fireAtMs", 0L),
-                    dueLabel = obj.optString("dueLabel", ""),
-                ),
+    fun syncReminders(call: PluginCall) = safely(call, "系统提醒排程失败，请重新打开应用重试。") {
+        val enabled = requireNotNull(call.getBoolean("enabled"))
+        val arr = requireNotNull(call.getArray("items"))
+        val specs = List(arr.length()) { i ->
+            val obj = arr.getJSONObject(i)
+            NativeReminderSpec(
+                reqCode = 0,
+                taskId = obj.getString("taskId").also { require(it.isNotBlank()) },
+                title = obj.getString("title"),
+                fireAtMs = obj.getLong("fireAtMs"),
+                dueLabel = obj.getString("dueLabel"),
+                isSnooze = obj.optBoolean("isSnooze"),
+                offsetMinutes = obj.optInt("offsetMinutes"),
             )
         }
-        val scheduledCount = ReminderScheduler.sync(context, enabled, specs)
-        call.resolve(
-            buildReminderStatus().put("scheduledCount", scheduledCount),
-        )
+        ReminderScheduler.sync(context, enabled, specs)
+        call.resolve(buildReminderStatus())
     }
 
     private fun buildReminderStatus(): JSObject = JSObject().apply {
         put("notificationsGranted", ReminderScheduler.isNotificationGranted(context))
         put("canScheduleExactAlarms", ReminderScheduler.canScheduleExactAlarms(context))
         put("sdkInt", Build.VERSION.SDK_INT)
+        put("scheduledCount", ReminderScheduler.count(context))
     }
 
     // --- Android CalendarContract read-many / push-one (ADR-0005) ---
@@ -242,14 +348,15 @@ class SiuTrackerNativePlugin : Plugin() {
     @PluginMethod
     fun listCalendars(call: PluginCall) {
         ioExecutor.execute {
-            val calendars = DeviceCalendarManager.listCalendars(context)
-            call.resolve(JSObject().put("calendars", calendars))
+            safely(call, "读取系统日历列表失败，请刷新重试。") {
+                call.resolve(JSObject().put("calendars", DeviceCalendarManager.listCalendars(context)))
+            }
         }
     }
 
     @PluginMethod
     fun ensureManagedCalendar(call: PluginCall) {
-        ioExecutor.execute {
+        calendarWrites.execute {
             try {
                 val id = DeviceCalendarManager.ensureManagedCalendar(context)
                 if (id == null) {
@@ -273,14 +380,13 @@ class SiuTrackerNativePlugin : Plugin() {
         }
         val startYmd = call.getString("startYmd")
         val endYmd = call.getString("endYmd")
-        val excludeId = if (call.data.isNull("excludeCalendarId")) null else call.getString("excludeCalendarId")
         if (startYmd.isNullOrBlank() || endYmd.isNullOrBlank()) {
             call.reject("Missing startYmd or endYmd")
             return
         }
         ioExecutor.execute {
             try {
-                val events = DeviceCalendarManager.readEvents(context, ids, startYmd, endYmd, excludeId)
+                val events = DeviceCalendarManager.readEvents(context, ids, startYmd, endYmd)
                 call.resolve(JSObject().put("events", events))
             } catch (err: Exception) {
                 call.reject(err.message ?: "Failed to read device calendar events")
@@ -295,118 +401,77 @@ class SiuTrackerNativePlugin : Plugin() {
             call.reject("Missing targetCalendarId")
             return
         }
-        val arr = call.getArray("items") ?: JSArray()
-        val items = ArrayList<CalendarPushSpec>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            items.add(
-                CalendarPushSpec(
-                    taskId = o.optString("taskId", ""),
-                    title = o.optString("title", ""),
-                    note = o.optString("note", ""),
-                    allDay = o.optBoolean("allDay", true),
-                    startYmd = o.optString("startYmd", ""),
-                    startTimeHm = if (o.isNull("startTimeHm")) null else o.optString("startTimeHm"),
-                    endExclusiveYmd = o.optString("endExclusiveYmd", ""),
-                    endYmd = o.optString("endYmd", ""),
-                    endTimeHm = if (o.isNull("endTimeHm")) null else o.optString("endTimeHm"),
-                    durationIso = o.optString("durationIso", "P1D"),
-                    rrule = if (o.isNull("rrule")) null else o.optString("rrule"),
-                    fingerprint = o.optString("fingerprint", ""),
-                ),
-            )
-        }
-        ioExecutor.execute {
-            try {
+        calendarWrites.execute {
+            safely(call, "系统日历写入未完成，请检查读写权限和目标日历后重试。") {
+                val arr = requireNotNull(call.getArray("items"))
+                val items = List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    CalendarPushSpec(
+                        taskId = o.get("taskId") as String,
+                        title = o.get("title") as String,
+                        note = o.get("note") as String,
+                        allDay = o.getBoolean("allDay"),
+                        startYmd = o.getString("startYmd"),
+                        startTimeHm = if (o.isNull("startTimeHm")) null else o.getString("startTimeHm"),
+                        endExclusiveYmd = o.getString("endExclusiveYmd"),
+                        endYmd = o.getString("endYmd"),
+                        endTimeHm = if (o.isNull("endTimeHm")) null else o.getString("endTimeHm"),
+                        durationIso = o.getString("durationIso"),
+                        rrule = if (o.isNull("rrule")) null else o.getString("rrule"),
+                    )
+                }
                 val stats = DeviceCalendarManager.pushManagedTasks(context, targetCalendarId, items)
-                call.resolve(
-                    JSObject().apply {
-                        put("created", stats.created)
-                        put("updated", stats.updated)
-                        put("deleted", stats.deleted)
-                        put("skipped", stats.skipped)
-                    },
-                )
-            } catch (err: Exception) {
-                call.reject(err.message ?: "Failed to push calendar tasks")
+                call.resolve(JSObject().apply {
+                    put("created", stats.created)
+                    put("updated", stats.updated)
+                    put("deleted", stats.deleted)
+                    put("skipped", stats.skipped)
+                })
             }
         }
     }
 
     @PluginMethod
     fun clearPushedCalendarEvents(call: PluginCall) {
-        ioExecutor.execute {
-            val deleted = DeviceCalendarManager.clearPushedEvents(context)
-            call.resolve(JSObject().put("deleted", deleted))
+        calendarWrites.execute {
+            safely(call, "日历清理未完成，请检查读写权限后重试。") {
+                val deleted = DeviceCalendarManager.clearPushedEvents(context)
+                call.resolve(JSObject().put("deleted", deleted))
+            }
         }
     }
 
     // --- Zero-WebView capture queue & widget summary ---
 
     @PluginMethod
-    fun peekCaptureQueue(call: PluginCall) {
-        val items = CaptureQueueStore.peekAll(context)
-        val arr = JSArray()
-        for (item in items) {
-            arr.put(
-                JSObject().apply {
-                    put("id", item.id)
-                    put("title", item.title)
-                    put("note", item.note)
-                    put("source", item.source)
-                    put("createdAtIso", item.createdAtIso)
-                },
-            )
-        }
-        call.resolve(JSObject().put("items", arr))
+    fun peekCaptureQueue(call: PluginCall) = safely(call, "无法读取本地快录队列。") {
+        call.resolve(JSObject().put("items", CaptureQueueStore.peekAll(context)))
     }
 
     @PluginMethod
-    fun ackCaptureQueue(call: PluginCall) {
-        val raw = call.getArray("ids") ?: JSArray()
-        val ids = LinkedHashSet<String>()
-        for (i in 0 until raw.length()) {
-            val id = raw.optString(i, "")
-            if (id.isNotBlank()) ids.add(id)
-        }
-        CaptureQueueStore.ack(context, ids)
+    fun ackCaptureQueue(call: PluginCall) = safely(call, "无法确认本地快录队列。") {
+        CaptureQueueStore.ack(context, queueIds(call))
         SiuTrackerWidgetProvider.refreshAll(context)
         call.resolve()
     }
 
     @PluginMethod
-    fun peekReminderActions(call: PluginCall) {
-        val items = CaptureQueueStore.peekReminderActions(context)
-        val arr = JSArray()
-        for (item in items) {
-            arr.put(
-                JSObject().apply {
-                    put("id", item.id)
-                    put("taskId", item.taskId)
-                    put("action", item.action)
-                    if (item.snoozedUntilIso != null) put("snoozedUntilIso", item.snoozedUntilIso)
-                    else put("snoozedUntilIso", JSObject.NULL)
-                    put("createdAtIso", item.createdAtIso)
-                },
-            )
-        }
-        call.resolve(JSObject().put("items", arr))
+    fun peekReminderActions(call: PluginCall) = safely(call, "无法读取本地提醒操作。") {
+        call.resolve(JSObject().put("items", CaptureQueueStore.peekReminderActions(context)))
     }
 
     @PluginMethod
-    fun ackReminderActions(call: PluginCall) {
-        val raw = call.getArray("ids") ?: JSArray()
-        val ids = LinkedHashSet<String>()
-        for (i in 0 until raw.length()) {
-            val id = raw.optString(i, "")
-            if (id.isNotBlank()) ids.add(id)
-        }
-        CaptureQueueStore.ackReminderActions(context, ids)
+    fun ackReminderActions(call: PluginCall) = safely(call, "无法确认本地提醒操作。") {
+        CaptureQueueStore.ackReminderActions(context, queueIds(call))
         call.resolve()
     }
+    private fun queueIds(call: PluginCall): Set<String> {
+        val ids = requireNotNull(call.getArray("ids"))
+        return buildSet { for (i in 0 until ids.length()) add(ids.get(i) as String) }
+    }
 
     @PluginMethod
-    fun updateWidgetSummary(call: PluginCall) {
+    fun updateWidgetSummary(call: PluginCall) = safely(call, "桌面小组件未能刷新。") {
         val focusCount = call.getInt("focusCount") ?: 0
         val inboxCount = call.getInt("inboxCount") ?: 0
         val raw = call.getArray("items") ?: JSArray()

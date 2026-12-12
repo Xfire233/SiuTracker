@@ -14,13 +14,7 @@ export function parseLocalDateTimeMs(ymd: string, timeHm: string): number | null
 
 export function normalizeReminderOffsets(raw: readonly number[] | null | undefined): number[] {
   if (!Array.isArray(raw)) return [];
-  return [
-    ...new Set(
-      raw
-        .filter((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 43200)
-        .map((n) => (n === 0 ? 0 : n)),
-    ),
-  ]
+  return [...new Set(raw.filter((n) => Number.isInteger(n) && n >= 0 && n <= 43200))]
     .sort((a, b) => a - b)
     .slice(0, 6);
 }
@@ -85,7 +79,9 @@ export function getTaskReminders(task: Task, defaultDateReminderTime: string | n
   if (dueMs !== null) {
     const normalized = normalizeReminderOffsets(task.reminderOffsets);
     const offsets = normalized.length > 0 ? normalized : [0];
-    for (const offset of offsets) {
+    // Ascending offsets in reverse order produce ascending fire times after the snooze.
+    for (let i = offsets.length - 1; i >= 0; i--) {
+      const offset = offsets[i]!;
       const fireAtMs = dueMs - offset * 60_000;
       if (snoozeMs !== null && fireAtMs <= snoozeMs) continue;
       entries.push({
@@ -98,7 +94,6 @@ export function getTaskReminders(task: Task, defaultDateReminderTime: string | n
     }
   }
 
-  entries.sort((a, b) => a.fireAtMs - b.fireAtMs || (a.offsetMinutes ?? 0) - (b.offsetMinutes ?? 0));
   return entries;
 }
 
@@ -107,21 +102,34 @@ export function getTaskReminderMs(task: Task, defaultDateReminderTime: string | 
   return entries.length > 0 ? entries[0]!.fireAtMs : null;
 }
 
+/** One pass for the foreground scheduler: (since, now] plus the next future wake-up. */
+export function scanReminderWindow(
+  tasks: Readonly<Record<string, Task>>,
+  defaultDateReminderTime: string | null,
+  sinceMs: number,
+  nowMs: number,
+): { due: ScheduledReminder[]; next: ScheduledReminder | null } {
+  const due: ScheduledReminder[] = [];
+  let next: ScheduledReminder | null = null;
+  for (const task of Object.values(tasks)) {
+    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
+      if (rem.fireAtMs > nowMs) {
+        if (next === null || compareReminder(rem, next) < 0) next = rem;
+        break;
+      }
+      if (rem.fireAtMs > sinceMs) due.push(rem);
+    }
+  }
+  due.sort(compareReminder);
+  return { due, next };
+}
+
 export function computeNextReminder(
   tasks: Readonly<Record<string, Task>>,
   defaultDateReminderTime: string | null,
   nowMs: number,
 ): ScheduledReminder | null {
-  let best: ScheduledReminder | null = null;
-  for (const task of Object.values(tasks)) {
-    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
-      if (rem.fireAtMs <= nowMs) continue;
-      if (best === null || compareReminder(rem, best) < 0) {
-        best = rem;
-      }
-    }
-  }
-  return best;
+  return scanReminderWindow(tasks, defaultDateReminderTime, nowMs, nowMs).next;
 }
 
 export function findDueReminders(
@@ -130,16 +138,7 @@ export function findDueReminders(
   sinceMs: number,
   nowMs: number,
 ): ScheduledReminder[] {
-  const hits: ScheduledReminder[] = [];
-  for (const task of Object.values(tasks)) {
-    for (const rem of getTaskReminders(task, defaultDateReminderTime)) {
-      if (rem.fireAtMs > sinceMs && rem.fireAtMs <= nowMs) {
-        hits.push(rem);
-      }
-    }
-  }
-  hits.sort(compareReminder);
-  return hits;
+  return scanReminderWindow(tasks, defaultDateReminderTime, sinceMs, nowMs).due;
 }
 
 /** Returns up to `limit` future scheduled reminders ordered earliest-first (single source for Android AlarmManager). */
@@ -158,5 +157,6 @@ export function listUpcomingReminders(
     }
   }
   upcoming.sort(compareReminder);
-  return upcoming.slice(0, limit);
+  if (upcoming.length > limit) upcoming.length = Math.trunc(limit);
+  return upcoming;
 }

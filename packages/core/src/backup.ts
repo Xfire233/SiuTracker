@@ -1,5 +1,6 @@
 import { normalizeIconColor } from './colors';
 import { normalizeRecurrenceExclusions } from './recurrence';
+import { normalizeReminderOffsets } from './reminders';
 import { parseYmd } from './time';
 import { isPlainObject, normalizeViewConfig } from './viewConfig';
 import {
@@ -38,35 +39,26 @@ const VALID_FREQ: Record<RecurrenceFreq, true> = {
   interval_days: true,
 };
 const VALID_BASIS: Record<RecurrenceBasis, true> = { scheduled: true, completion: true };
-const VALID_HOLIDAY: Record<RecurrenceHolidayMode, true> = {
-  none: true,
-  'cn-workday': true,
-  'cn-holiday': true,
-};
 const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const LOCAL_DT_HM_RE = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/;
 
-function sanitizeReminderOffsets(raw: unknown): number[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const unique = [
-    ...new Set(
-      raw.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 43200),
-    ),
-  ]
-    .sort((a, b) => a - b)
-    .slice(0, 6);
-  return unique.length > 0 ? unique : undefined;
+function isRecordId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && !Object.hasOwn(Object.prototype, value);
+}
+
+function isLocalValue(value: unknown): value is string | null | undefined {
+  return value == null || (typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?$/.test(value) && parseYmd(value) !== null);
 }
 
 function sanitizeRecurrence(raw: unknown): RecurrenceRule | null {
   if (!isPlainObject(raw)) return null;
-  if (!VALID_FREQ[raw.freq as RecurrenceFreq]) return null;
+  if (typeof raw.freq !== 'string' || !Object.hasOwn(VALID_FREQ, raw.freq)) return null;
   const interval =
     typeof raw.interval === 'number' && Number.isInteger(raw.interval) && raw.interval >= 1 && raw.interval <= 365
       ? raw.interval
       : 1;
-  const basis: RecurrenceBasis = VALID_BASIS[raw.basis as RecurrenceBasis]
+  const basis: RecurrenceBasis = typeof raw.basis === 'string' && Object.hasOwn(VALID_BASIS, raw.basis)
     ? (raw.basis as RecurrenceBasis)
     : 'scheduled';
   const weekdays = Array.isArray(raw.weekdays)
@@ -80,46 +72,8 @@ function sanitizeRecurrence(raw: unknown): RecurrenceRule | null {
     typeof raw.anchorDay === 'number' && Number.isInteger(raw.anchorDay) && raw.anchorDay >= 1 && raw.anchorDay <= 31
       ? raw.anchorDay
       : undefined;
-  let monthDayNth: MonthDayNth | undefined;
-  if (isPlainObject(raw.monthDayNth)) {
-    const w = raw.monthDayNth.week;
-    const wd = raw.monthDayNth.weekday;
-    if (
-      (w === 1 || w === 2 || w === 3 || w === 4 || w === -1) &&
-      typeof wd === 'number' &&
-      Number.isInteger(wd) &&
-      wd >= 0 &&
-      wd <= 6
-    ) {
-      monthDayNth = { week: w, weekday: wd };
-    }
-  }
-  const endDate =
-    typeof raw.endDate === 'string' && YMD_RE.test(raw.endDate.trim()) && parseYmd(raw.endDate.trim()) !== null
-      ? raw.endDate.trim()
-      : undefined;
-  const maxCount =
-    typeof raw.maxCount === 'number' && Number.isInteger(raw.maxCount) && raw.maxCount >= 1 && raw.maxCount <= 999
-      ? raw.maxCount
-      : undefined;
-  const completedCount =
-    typeof raw.completedCount === 'number' && Number.isInteger(raw.completedCount) && raw.completedCount >= 0
-      ? raw.completedCount
-      : undefined;
-  const calendar = raw.calendar === 'lunar' || raw.calendar === 'gregorian' ? raw.calendar : undefined;
-  const lunarMonth =
-    typeof raw.lunarMonth === 'number' && Number.isInteger(raw.lunarMonth) && raw.lunarMonth >= 1 && raw.lunarMonth <= 12
-      ? raw.lunarMonth
-      : undefined;
-  const lunarDay =
-    typeof raw.lunarDay === 'number' && Number.isInteger(raw.lunarDay) && raw.lunarDay >= 1 && raw.lunarDay <= 30
-      ? raw.lunarDay
-      : undefined;
-  const lunarLeap = typeof raw.lunarLeap === 'boolean' ? raw.lunarLeap : undefined;
-  const holidayMode =
-    typeof raw.holidayMode === 'string' && VALID_HOLIDAY[raw.holidayMode as RecurrenceHolidayMode]
-      ? (raw.holidayMode as RecurrenceHolidayMode)
-      : undefined;
+  // Whitelist fields here; the recurrence normalizer validates optional limits,
+  // calendar fields, nth weekdays and exclusions for all creation paths.
   return normalizeRecurrenceExclusions({
     freq: raw.freq as RecurrenceFreq,
     interval,
@@ -127,38 +81,45 @@ function sanitizeRecurrence(raw: unknown): RecurrenceRule | null {
     ...(Array.isArray(raw.skipWeekdays) ? { skipWeekdays: raw.skipWeekdays as number[] } : {}),
     ...(Array.isArray(raw.skipDates) ? { skipDates: raw.skipDates as string[] } : {}),
     ...(anchorDay !== undefined ? { anchorDay } : {}),
-    ...(monthDayNth !== undefined ? { monthDayNth } : {}),
-    ...(endDate !== undefined ? { endDate } : {}),
-    ...(maxCount !== undefined ? { maxCount } : {}),
-    ...(completedCount !== undefined ? { completedCount } : {}),
-    ...(calendar !== undefined ? { calendar } : {}),
-    ...(lunarMonth !== undefined ? { lunarMonth } : {}),
-    ...(lunarDay !== undefined ? { lunarDay } : {}),
-    ...(lunarLeap !== undefined ? { lunarLeap } : {}),
-    ...(holidayMode !== undefined ? { holidayMode } : {}),
+    monthDayNth: raw.monthDayNth as MonthDayNth | undefined,
+    endDate: raw.endDate as string | undefined,
+    maxCount: raw.maxCount as number | undefined,
+    completedCount: raw.completedCount as number | undefined,
+    calendar: raw.calendar as RecurrenceRule['calendar'],
+    lunarMonth: raw.lunarMonth as number | undefined,
+    lunarDay: raw.lunarDay as number | undefined,
+    lunarLeap: raw.lunarLeap as boolean | undefined,
+    holidayMode: raw.holidayMode as RecurrenceHolidayMode | undefined,
     basis,
-    resetChildrenOnRepeat: Boolean(raw.resetChildrenOnRepeat),
+    resetChildrenOnRepeat: raw.resetChildrenOnRepeat === true,
   });
+}
+
+function validDeletion(value: unknown): boolean {
+  return value == null || (typeof value === 'string' && parseYmd(value) !== null && Number.isFinite(Date.parse(value)));
 }
 
 export function sanitizeTask(raw: unknown): Task | null {
   if (!isPlainObject(raw)) return null;
-  if (typeof raw.id !== 'string' || !raw.id) return null;
-  if (typeof raw.title !== 'string') return null;
+  if (!isRecordId(raw.id) || (raw.parentId != null && !isRecordId(raw.parentId))) return null;
+  if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
+  if (!validDeletion(raw.deletedAt)) return null;
   const status = raw.status as TaskStatus;
-  if (!VALID_STATUS[status]) return null;
+  if (typeof status !== 'string' || !Object.hasOwn(VALID_STATUS, status)) return null;
   const priority = (raw.priority ?? 'inherit') as ExplicitPriority;
-  if (!VALID_PRIORITY[priority]) return null;
-  const childSortOverride =
-    raw.childSortOverride === null || raw.childSortOverride === undefined
-      ? null
-      : VALID_SORT[raw.childSortOverride as SortField]
-        ? (raw.childSortOverride as SortField)
-        : null;
+  if (typeof priority !== 'string' || !Object.hasOwn(VALID_PRIORITY, priority)) return null;
+  const childSortOverride = typeof raw.childSortOverride === 'string' && Object.hasOwn(VALID_SORT, raw.childSortOverride)
+    ? raw.childSortOverride as SortField : null;
+  const { scheduledAt, scheduledEndAt, dueAt } = raw;
+  if (!isLocalValue(scheduledAt) || !isLocalValue(scheduledEndAt) || !isLocalValue(dueAt)) return null;
+  const scheduledHasTime = !!scheduledAt && scheduledAt.length > 10;
+  if (scheduledEndAt && (!scheduledAt || (scheduledEndAt.length > 10) !== scheduledHasTime || scheduledEndAt < scheduledAt)) {
+    return null;
+  }
   const nowFallback = typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString();
   const reminderTime =
     typeof raw.reminderTime === 'string' && HHMM_RE.test(raw.reminderTime) ? raw.reminderTime : null;
-  const reminderOffsets = sanitizeReminderOffsets(raw.reminderOffsets);
+  const reminderOffsets = Array.isArray(raw.reminderOffsets) ? normalizeReminderOffsets(raw.reminderOffsets) : [];
   const iconColor = normalizeIconColor(raw.iconColor);
   const abandonedAt =
     status === 'abandoned' &&
@@ -186,30 +147,30 @@ export function sanitizeTask(raw: unknown): Task | null {
     completedAt: typeof raw.completedAt === 'string' ? raw.completedAt : null,
     abandonedAt,
     priority,
-    isPinned: Boolean(raw.isPinned),
+    isPinned: raw.isPinned === true,
     pinnedOrder:
       typeof raw.pinnedOrder === 'number' && Number.isFinite(raw.pinnedOrder) ? raw.pinnedOrder : null,
-    isFocused: Boolean(raw.isFocused),
+    isFocused: raw.isFocused === true,
     focusedDate: typeof raw.focusedDate === 'string' ? raw.focusedDate : null,
     focusOrder:
       typeof raw.focusOrder === 'number' && Number.isFinite(raw.focusOrder) ? raw.focusOrder : null,
-    scheduledAt: typeof raw.scheduledAt === 'string' ? raw.scheduledAt : null,
-    scheduledEndAt: typeof raw.scheduledEndAt === 'string' ? raw.scheduledEndAt : null,
-    scheduledHasTime: Boolean(raw.scheduledHasTime),
-    dueAt: typeof raw.dueAt === 'string' ? raw.dueAt : null,
-    dueHasTime: Boolean(raw.dueHasTime),
+    scheduledAt: scheduledAt ?? null,
+    scheduledEndAt: scheduledEndAt ?? null,
+    scheduledHasTime,
+    dueAt: dueAt ?? null,
+    dueHasTime: !!dueAt && dueAt.length > 10,
     recurrence: sanitizeRecurrence(raw.recurrence),
     ...(reminderTime !== null ? { reminderTime } : {}),
-    ...(reminderOffsets !== undefined ? { reminderOffsets } : {}),
+    ...(reminderOffsets.length > 0 ? { reminderOffsets } : {}),
     snoozedUntil,
-    tagIds: Array.isArray(raw.tagIds) ? raw.tagIds.filter((x): x is string => typeof x === 'string') : [],
+    tagIds: Array.isArray(raw.tagIds) ? [...new Set(raw.tagIds.filter(isRecordId))] : [],
     childSortOverride,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowFallback,
     updatedAt: nowFallback,
     deletedAt: typeof raw.deletedAt === 'string' ? raw.deletedAt : null,
     rev: typeof raw.rev === 'number' && Number.isInteger(raw.rev) && raw.rev >= 1 ? raw.rev : 1,
   };
-  if (raw.clearDue === true) {
+  if (raw.clearDue === true && !dueAt) {
     task.clearDue = true;
   }
   if (raw.syncToDeviceCalendar === true) {
@@ -244,8 +205,9 @@ export function sanitizeTask(raw: unknown): Task | null {
 
 export function sanitizeTag(raw: unknown): Tag | null {
   if (!isPlainObject(raw)) return null;
-  if (typeof raw.id !== 'string' || !raw.id) return null;
+  if (!isRecordId(raw.id)) return null;
   if (typeof raw.name !== 'string' || !raw.name.trim()) return null;
+  if (!validDeletion(raw.deletedAt)) return null;
   const nowFallback = typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString();
   return {
     id: raw.id,
@@ -261,10 +223,10 @@ export function sanitizeTag(raw: unknown): Tag | null {
 
 function decodeSnapshot(
   rawJson: string,
-): { ok: true; snapshot: AppSnapshot } | Extract<BackupPreviewResult, { ok: false }> {
+): { ok: true; state: AppState; schemaVersion: number; exportedAt: string } | Extract<BackupPreviewResult, { ok: false }> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
   } catch {
     return { ok: false, reason: 'INVALID_JSON', message: '文件不是有效的 JSON 格式。' };
   }
@@ -282,47 +244,59 @@ function decodeSnapshot(
     return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件缺少 tasks 或 tags 列表。' };
   }
 
-  const tasks: Task[] = [];
-  for (const item of parsed.tasks) {
-    const clean = sanitizeTask(item);
-    if (!clean) {
-      return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中包含格式损坏的待办条目。' };
+  const tags: Record<string, Tag> = {};
+  for (const item of parsed.tags) {
+    const tag = sanitizeTag(item);
+    if (!tag || Object.hasOwn(tags, tag.id)) {
+      return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中包含损坏或重复的标签条目。' };
     }
-    tasks.push(clean);
+    tags[tag.id] = tag;
+  }
+  const tasks: Record<string, Task> = {};
+  for (const item of parsed.tasks) {
+    const task = sanitizeTask(item);
+    if (!task || Object.hasOwn(tasks, task.id)) {
+      return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中包含损坏或重复的待办条目。' };
+    }
+    if (task.tagIds.length) task.tagIds = task.tagIds.filter((id) => tags[id]?.deletedAt === null);
+    tasks[task.id] = task;
   }
 
-  const liveParentIds = new Set<string>();
-  for (const t of tasks) {
-    if (t.deletedAt === null && t.parentId !== null) {
-      liveParentIds.add(t.parentId);
+  // Follow each parent edge once. A trashed child may outlive its purged parent.
+  const checked = new Set<string>();
+  const path = new Set<string>();
+  for (const task of Object.values(tasks)) {
+    let current: Task | undefined = task;
+    while (current && !checked.has(current.id)) {
+      if (path.has(current.id)) {
+        return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中的待办层级存在循环。' };
+      }
+      path.add(current.id);
+      if (current.parentId === null) break;
+      const parent: Task | undefined = tasks[current.parentId];
+      if (current.deletedAt === null) {
+        if (!parent || parent.deletedAt !== null) {
+          return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中的待办缺少有效父项。' };
+        }
+        parent.isList = true;
+      }
+      current = parent;
     }
-  }
-  for (const t of tasks) {
-    if (t.deletedAt === null && (t.nonCompletable === true || liveParentIds.has(t.id))) {
-      t.isList = true;
-    }
-  }
-  const tags: Tag[] = [];
-  for (const item of parsed.tags) {
-    const clean = sanitizeTag(item);
-    if (!clean) {
-      return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中包含格式损坏的标签条目。' };
-    }
-    tags.push(clean);
+    for (const id of path) checked.add(id);
+    path.clear();
   }
 
   // Accept both v2 `viewConfig` and v1 `prefs`.
   const rawConfig = 'viewConfig' in parsed ? parsed.viewConfig : parsed.prefs;
+  if (rawConfig !== undefined && !isPlainObject(rawConfig)) {
+    return { ok: false, reason: 'INVALID_SHAPE', message: '备份文件中的界面配置格式损坏。' };
+  }
 
   return {
     ok: true,
-    snapshot: {
-      schemaVersion: parsed.schemaVersion,
-      exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : '',
-      tasks,
-      tags,
-      viewConfig: normalizeViewConfig(rawConfig),
-    },
+    schemaVersion: parsed.schemaVersion,
+    exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : '',
+    state: { tasks, tags, viewConfig: normalizeViewConfig(rawConfig) },
   };
 }
 
@@ -331,26 +305,12 @@ export function exportSnapshot(state: AppState, exportedAt: string): string {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     exportedAt,
     tasks: Object.values(state.tasks).map((t) => {
-      const normalizedRecurrence = t.recurrence ? normalizeRecurrenceExclusions(t.recurrence) : null;
-      const copy: Task = {
-        ...t,
-        recurrence: normalizedRecurrence
-          ? {
-              ...normalizedRecurrence,
-              ...(normalizedRecurrence.weekdays ? { weekdays: [...normalizedRecurrence.weekdays] } : {}),
-              ...(normalizedRecurrence.skipWeekdays ? { skipWeekdays: [...normalizedRecurrence.skipWeekdays] } : {}),
-              ...(normalizedRecurrence.skipDates ? { skipDates: [...normalizedRecurrence.skipDates] } : {}),
-              ...(normalizedRecurrence.monthDayNth ? { monthDayNth: { ...normalizedRecurrence.monthDayNth } } : {}),
-            }
-          : null,
-        ...(t.reminderOffsets ? { reminderOffsets: [...t.reminderOffsets] } : {}),
-        tagIds: [...t.tagIds],
-      };
+      const copy = { ...t, recurrence: t.recurrence ? normalizeRecurrenceExclusions(t.recurrence) : null };
       if (!copy.isList) delete copy.isList;
       if (!copy.nonCompletable) delete copy.nonCompletable;
       return copy;
     }),
-    tags: Object.values(state.tags).map((t) => ({ ...t })),
+    tags: Object.values(state.tags),
     viewConfig: normalizeViewConfig(state.viewConfig),
   };
   return JSON.stringify(snapshot, null, 2);
@@ -364,18 +324,18 @@ export function previewSnapshot(rawJson: string): BackupPreviewResult {
   let done = 0;
   let abandoned = 0;
   let trash = 0;
-  for (const t of decoded.snapshot.tasks) {
+  for (const t of Object.values(decoded.state.tasks)) {
     if (t.deletedAt !== null) trash += 1;
     else if (t.status === 'active') active += 1;
     else if (t.status === 'inbox') inbox += 1;
     else if (t.status === 'abandoned') abandoned += 1;
     else done += 1;
   }
-  const tags = decoded.snapshot.tags.filter((t) => t.deletedAt === null).length;
+  const tags = Object.values(decoded.state.tags).filter((t) => t.deletedAt === null).length;
   return {
     ok: true,
-    schemaVersion: decoded.snapshot.schemaVersion,
-    exportedAt: decoded.snapshot.exportedAt,
+    schemaVersion: decoded.schemaVersion,
+    exportedAt: decoded.exportedAt,
     counts: {
       active,
       inbox,
@@ -383,31 +343,12 @@ export function previewSnapshot(rawJson: string): BackupPreviewResult {
       abandoned,
       trash,
       tags,
-      customPages: decoded.snapshot.viewConfig.customPages.length,
+      customPages: decoded.state.viewConfig.customPages.length,
     },
   };
 }
 
 export function parseSnapshotToState(rawJson: string): BackupParseResult {
   const decoded = decodeSnapshot(rawJson);
-  if (!decoded.ok) return decoded;
-  const tags: Record<string, Tag> = {};
-  for (const tag of decoded.snapshot.tags) {
-    tags[tag.id] = tag;
-  }
-  const tasks: Record<string, Task> = {};
-  for (const task of decoded.snapshot.tasks) {
-    tasks[task.id] = {
-      ...task,
-      tagIds: task.tagIds.filter((id) => tags[id] !== undefined && tags[id].deletedAt === null),
-    };
-  }
-  return {
-    ok: true,
-    state: {
-      tasks,
-      tags,
-      viewConfig: decoded.snapshot.viewConfig,
-    },
-  };
+  return decoded.ok ? { ok: true, state: decoded.state } : decoded;
 }

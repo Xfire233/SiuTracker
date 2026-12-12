@@ -2,7 +2,7 @@ import type { HlcString } from './types';
 
 const MAX_WALL_MS = 9_999_999_999_999;
 const MAX_COUNTER = 0xffff;
-const HLC_RE = /^(\d{13})-([0-9a-f]{4})-([^\s]+)$/;
+const HLC_RE = /^(\d{13})-([0-9a-f]{4})-([A-Za-z0-9_-]+)$/;
 
 export const CYCLE_BREAK_AUTHOR = '0cycle';
 
@@ -39,7 +39,7 @@ export function parseHlc(raw: string): ParsedHlc | null {
 }
 
 export function isValidHlc(raw: unknown): raw is HlcString {
-  return typeof raw === 'string' && HLC_RE.test(raw);
+  return typeof raw === 'string' && HLC_RE.test(raw) && !raw.startsWith('9999999999999-');
 }
 
 export function hlcAuthor(hlc: HlcString): string {

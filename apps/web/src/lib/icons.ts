@@ -159,7 +159,7 @@ export const ICONS = {
 export type IconName = keyof typeof ICONS;
 
 export function asIconName(name: string, fallback: IconName = 'dashboard'): IconName {
-  return name in ICONS ? (name as IconName) : fallback;
+  return Object.hasOwn(ICONS, name) ? (name as IconName) : fallback;
 }
 
 const PATH_RE = /\bd="([^"]+)"/g;

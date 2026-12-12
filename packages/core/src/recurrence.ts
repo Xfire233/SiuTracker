@@ -186,7 +186,7 @@ export function findNextLunarDate(
   inclusive = false,
 ): string {
   const baseYmd = afterYmd.slice(0, 10);
-  const stepInterval = Math.max(1, Math.floor(interval || 1));
+  const stepInterval = Math.max(1, Math.min(365, Math.floor(interval || 1)));
   const targetMonth = Math.max(1, Math.min(12, Math.trunc(month)));
   const targetDay = Math.max(1, Math.min(30, Math.trunc(day)));
   const afterLunar = getLunarDateParts(baseYmd);
@@ -430,23 +430,46 @@ function advanceRawDateByRule(baseYmd: string, rule: RecurrenceRule): string {
   return addMonthsClamped(baseYmd, interval * 12, rule.anchorDay);
 }
 
+function nextAllowedDate(candidate: string, rule: RecurrenceRule, first: boolean): string | null {
+  const hasHolidayConstraint = rule.holidayMode === 'cn-workday' || rule.holidayMode === 'cn-holiday';
+  if (!rule.skipWeekdays && !rule.skipDates && !hasHolidayConstraint) return candidate;
+  const skipDates = rule.skipDates ? new Set(rule.skipDates) : null;
+  const constraints = skipDates ? { ...rule, skipDates: undefined } : rule;
+  const maxSteps = MAX_SKIP_SEARCH_STEPS + (skipDates?.size ?? 0) * 7;
+  for (let step = 0; step <= maxSteps; step += 1) {
+    if (!skipDates?.has(candidate) && !isDateSkippedByRecurrence(candidate, constraints)) return candidate;
+    if (first && rule.freq === 'weekly' && rule.weekdays?.length) {
+      candidate = advanceWeekly(candidate, 1, rule.weekdays);
+    } else if (first || rule.freq === 'monthly' || rule.freq === 'yearly') {
+      candidate = addDaysYmd(candidate, 1);
+    } else {
+      candidate = advanceRawDateByRule(candidate, rule);
+    }
+  }
+  return null;
+}
+
 export function advanceDateByRule(baseYmd: string, rule: RecurrenceRule): string {
   const normalized = normalizeRecurrenceExclusions(rule);
-  let candidate = advanceRawDateByRule(baseYmd, normalized);
-  const hasHolidayConstraint = normalized.holidayMode === 'cn-workday' || normalized.holidayMode === 'cn-holiday';
-  if (!normalized.skipWeekdays && !normalized.skipDates && !hasHolidayConstraint) {
-    return candidate;
+  let anchor = baseYmd;
+  if (normalized.freq === 'monthly' && normalized.calendar !== 'lunar' && normalized.basis === 'scheduled' &&
+      (normalized.skipWeekdays || normalized.skipDates || (normalized.holidayMode && normalized.holidayMode !== 'none')) &&
+      (normalized.anchorDay || normalized.monthDayNth)) {
+    // A skipped month-end may have landed in this month. Advance from its
+    // nominal month so the current month's installment isn't lost.
+    const previous = addMonthsClamped(baseYmd, -1, normalized.anchorDay);
+    const parts = parseYmd(previous);
+    const nth = normalized.monthDayNth;
+    const nominal = nth && parts ? nthWeekdayOfMonth(parts.year, parts.month, nth.week, nth.weekday) : previous;
+    if (nextAllowedDate(nominal, normalized, false) === baseYmd) anchor = nominal;
   }
-  for (let step = 0; step < MAX_SKIP_SEARCH_STEPS; step += 1) {
-    if (!isDateSkippedByRecurrence(candidate, normalized)) {
-      return candidate;
-    }
-    candidate =
-      normalized.freq === 'monthly' || normalized.freq === 'yearly'
-        ? addDaysYmd(candidate, 1)
-        : advanceRawDateByRule(candidate, normalized);
+  const next = nextAllowedDate(advanceRawDateByRule(anchor, normalized), normalized, false);
+  // A long exclusion can coalesce two consecutive nominal dates. The next
+  // occurrence must still move forward from the actual date on the task.
+  if (anchor !== baseYmd && next !== null && next <= baseYmd) {
+    return nextAllowedDate(advanceRawDateByRule(baseYmd, normalized), normalized, false) ?? baseYmd;
   }
-  return candidate;
+  return next ?? baseYmd;
 }
 
 export function findFirstMatchingRecurrenceDate(todayYmd: string, rule: RecurrenceRule): string {
@@ -493,21 +516,7 @@ export function findFirstMatchingRecurrenceDate(todayYmd: string, rule: Recurren
     }
   }
 
-  const hasHolidayConstraint = normalized.holidayMode === 'cn-workday' || normalized.holidayMode === 'cn-holiday';
-  if (!normalized.skipWeekdays && !normalized.skipDates && !hasHolidayConstraint) {
-    return candidate;
-  }
-
-  for (let step = 0; step < MAX_SKIP_SEARCH_STEPS; step += 1) {
-    if (!isDateSkippedByRecurrence(candidate, normalized)) {
-      return candidate;
-    }
-    candidate =
-      normalized.freq === 'weekly' && normalized.weekdays && normalized.weekdays.length > 0
-        ? advanceWeekly(candidate, 1, normalized.weekdays)
-        : addDaysYmd(candidate, 1);
-  }
-  return candidate;
+  return nextAllowedDate(candidate, normalized, true) ?? baseToday;
 }
 
 export interface NextOccurrence {
@@ -532,15 +541,16 @@ export function computeNextOccurrence(task: Task, rule: RecurrenceRule, todayYmd
   const shouldPreserveAnchorDay =
     ((normalized.freq === 'monthly' && !normalized.monthDayNth) || normalized.freq === 'yearly') &&
     normalized.calendar !== 'lunar';
+  const baseYmd = normalized.basis === 'completion' ? todayYmd : currentPrimaryYmd;
   const anchorDay = shouldPreserveAnchorDay
-    ? (normalized.anchorDay ?? parseYmd(currentPrimaryYmd)?.day ?? parseYmd(todayYmd)?.day)
+    ? (normalized.basis === 'completion' ? parseYmd(todayYmd)?.day : normalized.anchorDay ?? parseYmd(baseYmd)?.day)
     : normalized.anchorDay;
 
-  const baseYmd = normalized.basis === 'completion' ? todayYmd : currentPrimaryYmd;
   const nextPrimaryYmd = advanceDateByRule(baseYmd, { ...normalized, anchorDay });
   const deltaDays = diffDaysYmd(currentPrimaryYmd, nextPrimaryYmd);
   const nextCompletedCount = (normalized.completedCount ?? 0) + 1;
   const ended =
+    nextPrimaryYmd <= baseYmd || !parseYmd(nextPrimaryYmd) ||
     (normalized.maxCount !== undefined && nextCompletedCount >= normalized.maxCount) ||
     (normalized.endDate !== undefined && nextPrimaryYmd > normalized.endDate);
 

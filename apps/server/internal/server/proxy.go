@@ -60,7 +60,6 @@ var (
 		"DAV",
 		"Allow",
 		"Retry-After",
-		"Cache-Control",
 		"Vary",
 		"WWW-Authenticate",
 	}
@@ -89,6 +88,7 @@ func newWebDavProxy(cfg Config, baseClient *http.Client, logger *slog.Logger) ht
 			)
 		}()
 
+		w.Header().Set("Cache-Control", "no-store")
 		corsMatched := applyProxyCORSHeaders(w, r, cfg.ProxyCORSOrigin)
 
 		if _, ok := allowedProxyMethods[r.Method]; !ok {
@@ -196,13 +196,14 @@ func newWebDavProxy(cfg Config, baseClient *http.Client, logger *slog.Logger) ht
 		}
 		defer resp.Body.Close()
 
-		copyProxyResponseHeaders(w.Header(), resp.Header)
-		w.Header().Set("Access-Control-Expose-Headers", exposedProxyHeaders)
-		if cfg.ProxyCORSOrigin != "" && corsMatched {
-			appendVaryOrigin(w.Header())
-		}
-
-		if r.Method == "PROPFIND" && resp.StatusCode == http.StatusMultiStatus && isXMLContentType(resp.Header.Get("Content-Type")) && resp.Header.Get("Content-Encoding") == "" {
+		if r.Method == "PROPFIND" && resp.StatusCode == http.StatusMultiStatus {
+			encoding := resp.Header.Get("Content-Encoding")
+			if !isXMLContentType(resp.Header.Get("Content-Type")) || (encoding != "" && !strings.EqualFold(encoding, "identity")) {
+				status = http.StatusBadGateway
+				outcome = "invalid_multistatus"
+				http.Error(w, "expected uncompressed WebDAV XML", status)
+				return
+			}
 			limited := io.LimitReader(resp.Body, maxPropfindRewriteBytes+1)
 			raw, readErr := io.ReadAll(limited)
 			if readErr != nil {
@@ -218,6 +219,7 @@ func newWebDavProxy(cfg Config, baseClient *http.Client, logger *slog.Logger) ht
 				return
 			}
 			rewritten := rewritePropfindHrefs(raw, cfg.ProxyPrefix, target)
+			copyProxyResponseHeaders(w.Header(), resp.Header)
 			w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 			status = resp.StatusCode
 			w.WriteHeader(status)
@@ -225,10 +227,15 @@ func newWebDavProxy(cfg Config, baseClient *http.Client, logger *slog.Logger) ht
 			return
 		}
 
+		copyProxyResponseHeaders(w.Header(), resp.Header)
 		status = resp.StatusCode
 		w.WriteHeader(status)
 		if r.Method != http.MethodHead {
-			_, _ = io.Copy(w, resp.Body)
+			if _, err := io.Copy(w, resp.Body); err != nil {
+				outcome = "response_interrupted"
+				// Headers are committed; do not terminate a partial snapshot as a successful response.
+				panic(http.ErrAbortHandler)
+			}
 		}
 	})
 }
@@ -241,16 +248,26 @@ func cloneClientWithRedirectGuard(cfg Config, base *http.Client) *http.Client {
 		c = http.Client{Timeout: cfg.ProxyTimeout}
 	}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxProxyRedirects {
+		if len(via) > maxProxyRedirects {
 			return errTooManyHops
+		}
+		// A 301/302 can turn a PUT or PROPFIND into a GET. Never report
+		// that GET's 200 as confirmation of the original WebDAV operation.
+		if req.Method != via[0].Method {
+			return errRedirectBlocked
 		}
 		if hasUnsafePathSegment(req.URL.EscapedPath()) || !isTargetAllowed(req.URL, cfg.ProxyAllow) {
 			return errRedirectBlocked
 		}
-		prev := via[len(via)-1].URL
-		if !strings.EqualFold(prev.Scheme, req.URL.Scheme) || !strings.EqualFold(prev.Host, req.URL.Host) {
-			req.Header.Del("Authorization")
+		// The HTTP client can rebuild headers from the initial request on
+		// every hop. Credentials may not reappear after crossing an origin.
+		for _, previous := range via {
+			if !strings.EqualFold(previous.URL.Scheme, req.URL.Scheme) || !strings.EqualFold(previous.URL.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				break
+			}
 		}
+		req.Header.Del("Referer")
 		req.Header.Del(proxyTokenHeader)
 		req.Header.Del("Cookie")
 		return nil
@@ -285,6 +302,7 @@ func appendVaryOrigin(h http.Header) {
 
 func copyProxyResponseHeaders(dst, src http.Header) {
 	copyAllowedHeaders(dst, src, forwardedResponseHeaders)
+	appendVaryOrigin(dst)
 }
 
 func copyAllowedHeaders(dst, src http.Header, names []string) {

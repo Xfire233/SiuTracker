@@ -2,14 +2,14 @@ import type { IdGenerator } from './ports';
 import type { AppState, Tag } from './types';
 
 export function normalizeTagName(raw: string): string {
-  return raw.trim().replace(/^#+/, '').trim();
+  return raw.trim().replace(/^(?:#\s*)+/, '');
 }
 
 export function findTagByName(tags: Readonly<Record<string, Tag>>, rawName: string): Tag | null {
   const needle = normalizeTagName(rawName).toLocaleLowerCase();
   if (!needle) return null;
   for (const tag of Object.values(tags)) {
-    if (tag.deletedAt === null && tag.name.toLocaleLowerCase() === needle) {
+    if (tag.deletedAt === null && normalizeTagName(tag.name).toLocaleLowerCase() === needle) {
       return tag;
     }
   }
@@ -29,13 +29,15 @@ export function createTag(
   const existing = findTagByName(state.tags, name);
   if (existing) return { state, tag: existing };
 
+  const id = nextId();
+  if (!id.trim() || id in state.tags) return { state, tag: null };
   let maxOrder = 0;
   for (const t of Object.values(state.tags)) {
     if (t.deletedAt === null && t.order > maxOrder) maxOrder = t.order;
   }
 
   const tag: Tag = {
-    id: nextId(),
+    id,
     name,
     color,
     order: maxOrder + 1000,
@@ -57,7 +59,7 @@ export function createTag(
 export function renameTag(state: AppState, tagId: string, rawName: string, now: string): AppState {
   const tag = state.tags[tagId];
   const name = normalizeTagName(rawName);
-  if (!tag || tag.deletedAt !== null || !name) return state;
+  if (!tag || tag.deletedAt !== null || !name || name === tag.name) return state;
 
   const conflict = findTagByName(state.tags, name);
   if (conflict && conflict.id !== tagId) return state;
@@ -80,11 +82,10 @@ export function deleteTag(state: AppState, tagId: string, now: string): AppState
   const tag = state.tags[tagId];
   if (!tag || tag.deletedAt !== null) return state;
 
-  let tasksChanged = false;
-  const nextTasks = { ...state.tasks };
+  let nextTasks = state.tasks;
   for (const task of Object.values(state.tasks)) {
     if (task.tagIds.includes(tagId)) {
-      tasksChanged = true;
+      if (nextTasks === state.tasks) nextTasks = { ...state.tasks };
       nextTasks[task.id] = {
         ...task,
         tagIds: task.tagIds.filter((id) => id !== tagId),
@@ -97,7 +98,7 @@ export function deleteTag(state: AppState, tagId: string, now: string): AppState
   const nextRecent = state.viewConfig.recentTargets.filter((r) => !(r.kind === 'tag' && r.id === tagId));
 
   return {
-    tasks: tasksChanged ? nextTasks : state.tasks,
+    tasks: nextTasks,
     tags: {
       ...state.tags,
       [tagId]: {
@@ -107,10 +108,9 @@ export function deleteTag(state: AppState, tagId: string, now: string): AppState
         rev: tag.rev + 1,
       },
     },
-    viewConfig: {
-      ...state.viewConfig,
-      recentTargets: nextRecent,
-    },
+    viewConfig: nextRecent.length === state.viewConfig.recentTargets.length
+      ? state.viewConfig
+      : { ...state.viewConfig, recentTargets: nextRecent },
   };
 }
 

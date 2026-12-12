@@ -1,9 +1,9 @@
-import { AI_TOOL_DEFINITIONS, executeAiTool, isPlainObject } from '@siutracker/core';
+import { once } from 'node:events';
+import { AI_TOOL_DEFINITIONS, isPlainObject } from '@siutracker/core';
 import {
-  createToolContext,
+  runExternalTool,
   parseDatasourceFlags,
   requireDatasource,
-  withSerializedExecution,
   type ExternalDatasource,
 } from '../../cli/src/datasource';
 
@@ -22,6 +22,7 @@ Datasource options:
   --webdav-passphrase <pass>   WebDAV E2EE passphrase (env: SIUTRACKER_WEBDAV_PASSPHRASE)
   --webdav-device-id <id>      Device id for WebDAV snapshots (env: SIUTRACKER_WEBDAV_DEVICE_ID)
   --allow-write                Explicitly permit mutations (default: false)
+  --dry-run                    Force apply_changes to preview only, even with --allow-write
   --help, -h                   Show this usage message on stderr and exit
 `;
 
@@ -42,7 +43,7 @@ function makeToolDefinitions() {
     inputSchema: def.inputSchema,
     annotations: {
       readOnlyHint: def.mode === 'read',
-      destructiveHint: false,
+      destructiveHint: def.mode === 'write',
       idempotentHint: def.mode === 'read',
     },
   }));
@@ -53,7 +54,7 @@ async function handleRpcMessage(
   framing: FramingMode,
   datasource: ExternalDatasource,
   allowWrite: boolean,
-  enqueue: <T>(fn: () => Promise<T>) => Promise<T>,
+  dryRun: boolean,
 ): Promise<void> {
   let msg: unknown;
   try {
@@ -70,44 +71,23 @@ async function handleRpcMessage(
     return;
   }
 
-  if (!isPlainObject(msg) || typeof msg.method !== 'string') {
-    if (isPlainObject(msg) && 'id' in msg && msg.id !== undefined) {
-      sendJsonRpc(
-        {
-          jsonrpc: '2.0',
-          id: msg.id,
-          error: { code: -32600, message: 'Invalid Request' },
-        },
-        framing,
-      );
-    } else if (!isPlainObject(msg)) {
-      sendJsonRpc(
-        {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32600, message: 'Invalid Request' },
-        },
-        framing,
-      );
-    }
+  if (!isPlainObject(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method ||
+      ('id' in msg && typeof msg.id !== 'string' && !Number.isSafeInteger(msg.id))) {
+    sendJsonRpc({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }, framing);
     return;
   }
 
-  const hasId = 'id' in msg && msg.id !== undefined;
-  const id = msg.id;
-  const method = msg.method;
-  const params = msg.params;
-
-  if (method === 'notifications/initialized' || (!hasId && method.startsWith('notifications/'))) {
+  // MCP tool calls are requests, never notifications. Do not execute unacknowledged writes.
+  if (!('id' in msg)) return;
+  const { id, method, params } = msg;
+  if (params !== undefined && !isPlainObject(params)) {
+    sendJsonRpc({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params' } }, framing);
     return;
   }
 
   if (method === 'initialize') {
-    if (!hasId) return;
     const requestedVersion =
-      isPlainObject(params) && typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
-        ? params.protocolVersion.trim()
-        : '2025-03-26';
+      params?.protocolVersion === '2024-11-05' ? '2024-11-05' : '2025-03-26';
     sendJsonRpc(
       {
         jsonrpc: '2.0',
@@ -131,13 +111,11 @@ async function handleRpcMessage(
   }
 
   if (method === 'ping') {
-    if (!hasId) return;
     sendJsonRpc({ jsonrpc: '2.0', id, result: {} }, framing);
     return;
   }
 
   if (method === 'tools/list') {
-    if (!hasId) return;
     sendJsonRpc(
       {
         jsonrpc: '2.0',
@@ -152,94 +130,100 @@ async function handleRpcMessage(
   }
 
   if (method === 'tools/call') {
-    if (!isPlainObject(params) || typeof params.name !== 'string' || !params.name.trim()) {
-      if (hasId) {
-        sendJsonRpc(
-          {
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32602, message: 'Invalid params: "name" must be a non-empty string.' },
-          },
-          framing,
-        );
-      }
+    if (typeof params?.name !== 'string' || !params.name.trim() ||
+        (params.arguments !== undefined && !isPlainObject(params.arguments))) {
+      sendJsonRpc({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Expected a tool name and argument object.' } }, framing);
       return;
     }
-    const toolName = params.name.trim();
-    const rawArgs = params.arguments;
-
-    const toolResult = await enqueue(async () => {
-      try {
-        const ctx = createToolContext(allowWrite);
-        const loaded = await datasource.load();
-        const res = executeAiTool(loaded.state, toolName, rawArgs, ctx);
-        if (res.ok && res.mutated && res.nextState) {
-          await datasource.save(res.nextState, loaded, ctx.nowIso);
-        }
-        const payload = res.ok
-          ? { ok: true, data: res.data }
-          : {
-              ok: false,
-              code: res.code,
-              message: res.message,
-              ...(res.details ? { details: res.details } : {}),
-            };
-        return {
-          content: [{ type: 'text', text: JSON.stringify(payload) }],
-          isError: !res.ok,
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                ok: false,
-                code: 'DATASOURCE_ERROR',
-                message,
-              }),
-            },
-          ],
-          isError: true,
-        };
-      }
-    });
-
-    if (hasId) {
-      sendJsonRpc(
-        {
-          jsonrpc: '2.0',
-          id,
-          result: toolResult,
-        },
-        framing,
-      );
+    const name = params.name.trim();
+    const args: Record<string, unknown> = params.arguments ?? {};
+    if (dryRun && name === 'apply_changes') args.dryRun = true;
+    let payload;
+    try {
+      const res = await runExternalTool(datasource, name, args, allowWrite);
+      payload = res.ok ? { ok: true, data: res.data } : res;
+    } catch (err) {
+      payload = { ok: false, code: 'DATASOURCE_ERROR', message: err instanceof Error ? err.message : String(err) };
     }
+    sendJsonRpc({ jsonrpc: '2.0', id, result: {
+      content: [{ type: 'text', text: JSON.stringify(payload) }], isError: !payload.ok,
+    } }, framing);
     return;
   }
 
-  if (hasId) {
-    sendJsonRpc(
-      {
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Method not found: ${method}` },
-      },
-      framing,
-    );
-  }
+  sendJsonRpc({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } }, framing);
 }
 
-function skipLeadingNewlines(buf: Buffer): Buffer {
-  let idx = 0;
-  while (idx < buf.length && (buf[idx] === 0x0d || buf[idx] === 0x0a)) {
-    idx += 1;
+const MAX_FRAME = 1024 * 1024;
+const MAX_HEADERS = 8192;
+
+/** Consume each byte once. Only the current frame can accumulate while waiting for I/O. */
+async function* readFrames(): AsyncGenerator<{ json: string; framing: FramingMode }> {
+  let parts: Buffer[] = [];
+  let length = 0;
+  let headerBytes = 0;
+  let contentLength: number | null = null;
+  let readingBody = false;
+  const takeText = () => {
+    const text = (parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)).toString('utf8');
+    parts = [];
+    length = 0;
+    return text;
+  };
+  const fail = (framing: FramingMode) => {
+    sendJsonRpc({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Incomplete, invalid or oversized MCP frame.' } }, framing);
+  };
+  for await (const raw of process.stdin) {
+    const chunk = typeof raw === 'string' ? Buffer.from(raw) : raw;
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = readingBody ? -1 : chunk.indexOf(0x0a, offset);
+      const end = readingBody ? Math.min(chunk.length, offset + contentLength! - length)
+        : newline < 0 ? chunk.length : newline;
+      if (end > offset) parts.push(chunk.subarray(offset, end));
+      length += end - offset;
+      offset = newline < 0 ? end : end + 1;
+      if (length > MAX_FRAME || (headerBytes && headerBytes + length > MAX_HEADERS)) {
+        return fail(readingBody || headerBytes ? 'content-length' : 'ndjson');
+      }
+      if (readingBody) {
+        if (length !== contentLength) continue;
+        yield { json: takeText(), framing: 'content-length' };
+        contentLength = null;
+        readingBody = false;
+        continue;
+      }
+      if (newline < 0) continue;
+      const bytes = length + 1;
+      const line = takeText().trim();
+      if (!line) {
+        if (!headerBytes) continue;
+        if (!contentLength) return fail('content-length');
+        headerBytes = 0;
+        readingBody = true;
+        continue;
+      }
+      if (!headerBytes && !/^Content-(?:Length|Type)\s*:/i.test(line)) {
+        yield { json: line, framing: 'ndjson' };
+        continue;
+      }
+      headerBytes += bytes;
+      const header = /^([^:\s]+)\s*:\s*(.*)$/.exec(line);
+      if (!header || headerBytes > MAX_HEADERS) return fail('content-length');
+      if (header[1]!.toLowerCase() === 'content-length') {
+        const value = header[2]!;
+        if (contentLength !== null || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > MAX_FRAME) {
+          return fail('content-length');
+        }
+        contentLength = Number(value);
+      }
+    }
   }
-  return idx === 0 ? buf : buf.subarray(idx);
+  if (readingBody || headerBytes) return fail('content-length');
+  if (length) yield { json: takeText(), framing: 'ndjson' };
 }
 
-function startServer(): void {
+async function startServer(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   for (const arg of rawArgv) {
     if (arg === '--') break;
@@ -250,105 +234,16 @@ function startServer(): void {
   }
 
   const parsedFlags = parseDatasourceFlags(rawArgv);
+  if (parsedFlags.rest.some((arg) => arg !== '--dry-run')) throw new Error('Unknown MCP option. Run with --help for usage.');
   const datasource = requireDatasource(parsedFlags.config);
-  const allowWrite = parsedFlags.allowWrite;
-  const enqueue = withSerializedExecution();
-
-  let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-  let lastFraming: FramingMode = 'ndjson';
-  let dispatchChain: Promise<void> = Promise.resolve();
-
-  const dispatchMessage = (rawJson: string, framing: FramingMode) => {
-    dispatchChain = dispatchChain.then(() =>
-      handleRpcMessage(rawJson, framing, datasource, allowWrite, enqueue).catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`MCP internal error: ${msg}\n`);
-      }),
-    );
-  };
-
-  const drainBuffer = (eof: boolean) => {
-    while (buffer.length > 0) {
-      buffer = skipLeadingNewlines(buffer);
-      if (buffer.length === 0) break;
-
-      const nlIdx = buffer.indexOf(0x0a);
-      const firstLinePreview = (nlIdx === -1 ? buffer : buffer.subarray(0, nlIdx)).toString('ascii');
-      if (/^(?:Content-Length|Content-Type)\s*:/i.test(firstLinePreview)) {
-        let sepIdx = buffer.indexOf('\r\n\r\n');
-        let sepLen = 4;
-        if (sepIdx === -1) {
-          sepIdx = buffer.indexOf('\n\n');
-          sepLen = 2;
-        }
-        if (sepIdx === -1) {
-          if (eof) {
-            buffer = Buffer.alloc(0);
-          }
-          break;
-        }
-        const headerBlock = buffer.subarray(0, sepIdx).toString('ascii');
-        const lenMatch = /(?:^|\r?\n)Content-Length\s*:\s*(\d+)/i.exec(headerBlock);
-        if (!lenMatch) {
-          buffer = buffer.subarray(sepIdx + sepLen);
-          lastFraming = 'content-length';
-          sendJsonRpc(
-            {
-              jsonrpc: '2.0',
-              id: null,
-              error: { code: -32700, message: 'Parse error: missing Content-Length header.' },
-            },
-            lastFraming,
-          );
-          continue;
-        }
-        const bodyLen = Number.parseInt(lenMatch[1]!, 10);
-        const bodyStart = sepIdx + sepLen;
-        if (buffer.length < bodyStart + bodyLen) {
-          break;
-        }
-        const bodyText = buffer.subarray(bodyStart, bodyStart + bodyLen).toString('utf8');
-        buffer = buffer.subarray(bodyStart + bodyLen);
-        lastFraming = 'content-length';
-        dispatchMessage(bodyText, 'content-length');
-        continue;
-      }
-
-      if (nlIdx === -1) {
-        if (!eof) break;
-        const tailText = buffer.toString('utf8').trim();
-        buffer = Buffer.alloc(0);
-        if (tailText) {
-          lastFraming = 'ndjson';
-          dispatchMessage(tailText, 'ndjson');
-        }
-        break;
-      }
-
-      const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
-      buffer = buffer.subarray(nlIdx + 1);
-      if (!line) continue;
-      lastFraming = 'ndjson';
-      dispatchMessage(line, 'ndjson');
-    }
-  };
-
-  process.stdin.on('data', (chunk: Buffer | string) => {
-    const bufChunk = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-    buffer = Buffer.concat([buffer, bufChunk]);
-    drainBuffer(false);
-  });
-
-  process.stdin.on('end', () => {
-    drainBuffer(true);
-  });
-
-  process.stdin.resume();
+  const dryRun = parsedFlags.rest.includes('--dry-run');
+  for await (const frame of readFrames()) {
+    await handleRpcMessage(frame.json, frame.framing, datasource, parsedFlags.allowWrite, dryRun);
+    if (process.stdout.writableNeedDrain) await once(process.stdout, 'drain');
+  }
 }
 
-try {
-  startServer();
-} catch (err) {
-  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+startServer().catch((err) => {
+  process.stderr.write((err instanceof Error ? err.message : String(err)) + '\n');
   process.exitCode = 1;
-}
+});

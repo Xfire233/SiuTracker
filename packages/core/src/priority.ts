@@ -13,22 +13,34 @@ export const PRIORITY_ORDER: readonly EffectivePriority[] = ['urgent', 'high', '
 export function resolveEffectivePriority(
   taskId: string,
   tasks: Readonly<Record<string, Task>>,
+  memo?: Map<string, ResolvedPriority>,
 ): ResolvedPriority {
-  const visited = new Set<string>();
-  let cursorId: string | null = taskId;
+  const cached = memo?.get(taskId);
+  if (cached) return cached;
 
-  while (cursorId !== null && !visited.has(cursorId)) {
-    visited.add(cursorId);
-    const current: Task | undefined = tasks[cursorId];
-    if (!current) break;
-    if (current.priority !== 'inherit') {
-      return {
-        value: current.priority,
-        inherited: cursorId !== taskId,
-      };
+  // Cache the entire inheritance path in this task snapshot. Inherited explicit
+  // `none` must remain distinguishable from a chain with no explicit value.
+  let path: Set<string> | undefined;
+  let cursor: string | null = taskId;
+  let result: ResolvedPriority = { value: 'none', inherited: false };
+  while (cursor !== null && !path?.has(cursor)) {
+    const task: Task | undefined = tasks[cursor];
+    if (!task) break;
+    if (task.priority !== 'inherit') {
+      result = { value: task.priority, inherited: cursor !== taskId };
+      if (cursor === taskId) memo?.set(cursor, result);
+      break;
     }
-    cursorId = current.parentId;
+    const ancestor = memo?.get(cursor);
+    if (ancestor) {
+      result = ancestor;
+      break;
+    }
+    (path ??= new Set()).add(cursor);
+    cursor = task.parentId;
   }
-
-  return { value: 'none', inherited: false };
+  if (memo && path) {
+    for (const id of path) memo.set(id, result);
+  }
+  return result;
 }

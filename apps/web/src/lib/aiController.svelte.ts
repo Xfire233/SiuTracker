@@ -3,6 +3,7 @@ import {
   checkProposalStaleness,
   formatLocalIso,
   formatLocalYmd,
+  isValidAiBaseUrl,
   recomputeProposal,
   runAiScenario,
   testAiConnection,
@@ -27,7 +28,7 @@ import { isAndroidNative } from './androidBridge';
 import { generateId, store } from './store.svelte';
 import { webHttpPort } from './webHttp';
 
-const VALID_URL_RE = /^https?:\/\/[^/\s]+/i;
+const ENDPOINT_CHANGED = '已更改接口或服务地址，请重新输入对应密钥，或先清除旧密钥。';
 
 export class AiController {
   config = $state<StoredAiConfig>(
@@ -44,29 +45,41 @@ export class AiController {
   testStatus = $state<{ ok: boolean; message: string } | null>(null);
   error = $state<string | null>(null);
   answer = $state('');
-  proposal = $state<Proposal | null>(null);
+  proposal = $state.raw<Proposal | null>(null);
+  private blockedReasons = $state<string[]>([]);
+  storageError = $state<string | null>(null);
   proposalErrors = $state<string[]>([]);
   lastContextStats = $state<AiContextStats | null>(null);
 
   private initPromise: Promise<void> | null = null;
   private initialized = false;
   private requestEpoch = 0;
+  private request: AbortController | null = null;
 
   staleness = $derived<ProposalStaleness>(
-    this.proposal ? checkProposalStaleness(store.state, this.proposal.base) : { stale: false },
+    this.blockedReasons.length ? { stale: true, reasons: this.blockedReasons } :
+      this.proposal ? checkProposalStaleness(store.state, this.proposal.base) : { stale: false },
   );
 
-  previewContextStats = $derived.by<AiContextStats>(() => {
+  // Prompt edits only affect one JSON string. Do not sort the task tree on every keystroke.
+  private contextTemplate = $derived.by(() => {
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral snapshot for formatting local date
     const now = new Date();
-    return buildAiScenarioContext({
+    const { stats, instructionChars } = buildAiScenarioContext({
       state: store.state,
       scenario: this.scenario,
-      userPrompt: this.prompt,
+      userPrompt: '',
       targetTaskId: this.targetTaskId,
       todayYmd: store.todayYmd || formatLocalYmd(now),
       nowLocalIso: store.nowLocalIso || formatLocalIso(now),
-    }).stats;
+    });
+    return { stats, instructionChars };
+  });
+
+  previewContextStats = $derived.by<AiContextStats>(() => {
+    const { stats, instructionChars } = this.contextTemplate;
+    const prompt = this.prompt.trim();
+    return prompt ? { ...stats, approxChars: stats.approxChars - instructionChars + JSON.stringify(prompt).length } : stats;
   });
 
   constructor() {
@@ -96,10 +109,12 @@ export class AiController {
         this.initialized = true;
         return;
       }
-      this.config = loadAiConfig();
-      const loaded = await loadAiSecret(this.config);
-      this.apiKey = loaded;
-      this.hasSavedSecret = loaded.length > 0;
+      try {
+        this.apiKey = await loadAiSecret(this.config);
+        this.hasSavedSecret = this.apiKey.length > 0;
+      } catch {
+        this.storageError = '无法读取本机 AI 密钥，请检查存储权限后重新保存或清除密钥。';
+      }
       this.initialized = true;
     })();
     return this.initPromise;
@@ -110,30 +125,27 @@ export class AiController {
     options?: { targetTaskId?: string | null; prompt?: string },
   ): boolean {
     if (!this.config.enabled) return false;
-    this.requestEpoch += 1;
-    this.busy = false;
+    this.resetRequest();
     this.scenario = scenario;
     this.targetTaskId = options?.targetTaskId ?? null;
     this.prompt = options?.prompt ?? '';
-    this.error = null;
-    this.answer = '';
-    this.proposal = null;
-    this.proposalErrors = [];
-    this.lastContextStats = null;
     this.dialogOpen = true;
     return true;
   }
 
   closeDialog(): void {
-    this.requestEpoch += 1;
-    this.busy = false;
+    this.resetRequest();
     this.dialogOpen = false;
+    this.prompt = '';
+    this.targetTaskId = null;
   }
 
-  setScenario(nextScenario: AiScenario): void {
-    this.requestEpoch += 1;
+  private resetRequest(): void {
+    this.requestEpoch++;
+    this.request?.abort();
+    this.request = null;
     this.busy = false;
-    this.scenario = nextScenario;
+    this.blockedReasons = [];
     this.error = null;
     this.answer = '';
     this.proposal = null;
@@ -141,17 +153,33 @@ export class AiController {
     this.lastContextStats = null;
   }
 
+  setScenario(nextScenario: AiScenario): void {
+    if (this.scenario === nextScenario) return;
+    this.resetRequest();
+    this.scenario = nextScenario;
+    this.targetTaskId = null;
+  }
+
   clearTargetTask(): void {
+    this.resetRequest();
     this.targetTaskId = null;
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
     await this.init();
-    const next = saveAiConfig({ ...this.config, enabled });
-    this.config = next;
-    if (!enabled && this.dialogOpen) {
-      this.closeDialog();
+    if (!enabled) this.closeDialog();
+    try {
+      this.config = saveAiConfig({ ...this.config, enabled });
+    } catch (err) {
+      // Disabling must take effect in memory even if durable storage is unavailable.
+      if (!enabled) this.config = { ...this.config, enabled: false };
+      throw err;
     }
+  }
+
+  private endpointChanged(config: Pick<AiEndpointConfig, 'baseUrl' | 'provider'>): boolean {
+    return config.provider !== this.config.provider ||
+      config.baseUrl.trim().replace(/\/+$/, '') !== this.config.baseUrl.replace(/\/+$/, '');
   }
 
   async saveSettings(
@@ -169,44 +197,50 @@ export class AiController {
       };
     }
 
-    if (nextConfig.enabled) {
-      if (!trimmedUrl || !VALID_URL_RE.test(trimmedUrl)) {
-        return { ok: false, message: '请填写有效的 http:// 或 https:// Base URL。' };
-      }
-      if (!trimmedModel) {
-        return { ok: false, message: '请填写模型名称。' };
-      }
+    if (!isValidAiBaseUrl(trimmedUrl)) {
+      return { ok: false, message: '请填写有效的 http(s) 服务地址，不要包含用户凭据、查询参数或片段。' };
     }
+    if (!trimmedModel) return { ok: false, message: '请填写模型名称。' };
 
     const typedKey = nextApiKeyInput.trim();
-    const effectiveKey = typedKey || this.apiKey.trim();
+    if (!typedKey && this.hasActiveKey && this.endpointChanged(nextConfig)) {
+      return { ok: false, message: ENDPOINT_CHANGED };
+    }
+    if (!typedKey && this.storageError) return { ok: false, message: this.storageError };
+    // A key typed into the assistant (not settings) is strictly session-only.
+    const effectiveKey = typedKey || (this.hasSavedSecret ? this.apiKey.trim() : '');
 
     const candidate: StoredAiConfig = {
       enabled: Boolean(nextConfig.enabled),
       provider: nextConfig.provider,
-      baseUrl: trimmedUrl || nextConfig.baseUrl,
-      model: trimmedModel || nextConfig.model,
+      baseUrl: trimmedUrl,
+      model: trimmedModel,
       secretMode: nextConfig.secretMode,
       webLocalRiskAccepted: Boolean(nextConfig.webLocalRiskAccepted),
     };
 
+    let saved: StoredAiConfig;
+    try {
+      saved = saveAiConfig(candidate);
+    } catch {
+      return { ok: false, message: '保存 AI 设置失败，请检查本机存储权限与剩余空间。' };
+    }
     try {
       await saveAiSecret(effectiveKey, candidate);
-    } catch (err) {
-      return {
-        ok: false,
-        message: err instanceof Error ? err.message : '保存密钥失败。',
-      };
+    } catch {
+      try {
+        saveAiConfig(this.config);
+      } catch {
+        this.storageError = '密钥与设置未能一起保存，请检查本机存储并重新输入密钥。';
+      }
+      return { ok: false, message: '未能保存或移除本机密钥，请检查存储权限后重试。' };
     }
-
-    const saved = saveAiConfig(candidate);
     this.config = saved;
-    this.apiKey = effectiveKey;
+    if (effectiveKey || this.hasSavedSecret) this.apiKey = effectiveKey;
     this.hasSavedSecret = effectiveKey.length > 0;
+    this.storageError = null;
     this.testStatus = null;
-    if (!saved.enabled && this.dialogOpen) {
-      this.closeDialog();
-    }
+    if (this.dialogOpen) this.closeDialog();
     return { ok: true };
   }
 
@@ -215,6 +249,10 @@ export class AiController {
     draftApiKeyInput: string,
   ): Promise<{ ok: boolean; message: string }> {
     await this.init();
+    if (!draftApiKeyInput.trim() && this.hasActiveKey && this.endpointChanged(draftConfig)) {
+      this.testStatus = { ok: false, message: ENDPOINT_CHANGED };
+      return this.testStatus;
+    }
     const key = draftApiKeyInput.trim() || this.apiKey.trim();
     this.testing = true;
     this.testStatus = null;
@@ -230,14 +268,20 @@ export class AiController {
       );
       this.testStatus = res;
       return res;
+    } catch {
+      this.testStatus = { ok: false, message: '测试连接失败，请检查服务地址和模型配置后重试。' };
+      return this.testStatus;
     } finally {
       this.testing = false;
     }
   }
 
   async submit(sessionKeyOverride?: string): Promise<void> {
+    if (this.busy || !this.dialogOpen) return;
+    this.resetRequest();
+    const epoch = this.requestEpoch;
     await this.init();
-    if (this.busy) return;
+    if (epoch !== this.requestEpoch || !this.dialogOpen || this.busy) return;
     if (!this.config.enabled) {
       this.error = '应用内 AI 助手当前处于关闭状态，请先在设置中启用。';
       return;
@@ -254,17 +298,18 @@ export class AiController {
       this.targetTaskId && store.state.tasks[this.targetTaskId]?.deletedAt === null
         ? store.state.tasks[this.targetTaskId]!
         : null;
+    if (this.scenario === 'capture-breakdown' && this.targetTaskId && !liveTarget) {
+      this.error = '拆解目标已删除，请清除目标后创建新待办，或重新选择要拆解的待办。';
+      return;
+    }
     if (this.scenario === 'capture-breakdown' && !liveTarget && !this.prompt.trim()) {
       this.error = '请输入要创建的待办描述，或先从待办详情中选择要拆解的目标待办。';
       return;
     }
 
-    const epoch = ++this.requestEpoch;
+    const controller = new AbortController();
+    this.request = controller;
     this.busy = true;
-    this.error = null;
-    this.answer = '';
-    this.proposal = null;
-    this.proposalErrors = [];
 
     try {
       // eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral timestamp snapshot for request
@@ -280,7 +325,7 @@ export class AiController {
         nowLocalIso: store.nowLocalIso || formatLocalIso(now),
         nowIso: now.toISOString(),
         nextId: generateId,
-        http: webHttpPort,
+        http: { request: (req) => webHttpPort.request({ ...req, signal: controller.signal }) },
       });
 
       if (epoch !== this.requestEpoch) return;
@@ -295,8 +340,11 @@ export class AiController {
       this.answer = res.answer;
       this.proposal = res.proposal;
       this.proposalErrors = res.proposalErrors;
+    } catch {
+      if (epoch === this.requestEpoch) this.error = '无法生成建议，请检查模型配置或稍后重试。';
     } finally {
       if (epoch === this.requestEpoch) {
+        this.request = null;
         this.busy = false;
       }
     }
@@ -304,6 +352,7 @@ export class AiController {
 
   recomputeCurrentProposal(): void {
     if (!this.proposal) return;
+    this.blockedReasons = [];
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral timestamp snapshot for recompute
     const now = new Date();
     const rebuilt = recomputeProposal(store.state, this.proposal, {
@@ -323,18 +372,15 @@ export class AiController {
   }
 
   confirmProposal(): ProposalCommitResult | null {
-    if (!this.proposal) return null;
+    if (!this.dialogOpen || !this.enabled || this.busy || !this.proposal || this.blockedReasons.length) return null;
     const currentProposal = this.proposal;
     const res = store.applyAiProposal(currentProposal);
     if (!res.ok) {
+      this.blockedReasons = res.reasons;
       this.error = res.message;
       return res;
     }
     const createdPageId = currentProposal.createdPageIds?.[0];
-    this.proposal = null;
-    this.proposalErrors = [];
-    this.answer = '';
-    this.error = null;
     this.closeDialog();
     if (createdPageId) {
       store.openNavEntry({
@@ -347,13 +393,14 @@ export class AiController {
   }
 
   discardProposal(): void {
-    this.proposal = null;
-    this.proposalErrors = [];
+    this.resetRequest();
   }
 
   async clearSecret(): Promise<void> {
     await this.init();
     await clearAiSecret();
+    this.resetRequest();
+    this.storageError = null;
     this.apiKey = '';
     this.hasSavedSecret = false;
     this.testStatus = null;

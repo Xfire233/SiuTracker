@@ -1,4 +1,4 @@
-import { sanitizeDeviceId } from './hlc';
+import { hlcWallMs, sanitizeDeviceId } from './hlc';
 import type { CryptoPort, HttpPort, HttpResponse, IdGenerator, SymmetricKeyHandle } from './ports';
 import {
   base64Encode,
@@ -7,10 +7,12 @@ import {
   parseVaultManifest,
   sealDeviceEnvelope,
   utf8Encode,
+  verifyVaultKey,
 } from './syncCrypto';
 import {
   buildDevicePayload,
   createEmptySyncMeta,
+  deepEqual,
   ensureSyncMetadata,
   mergeDevicePayloads,
   pruneExpiredTombstones,
@@ -159,12 +161,11 @@ async function safeRequest(
   try {
     const res = await http.request({ method, url, headers, body });
     return { ok: true, res };
-  } catch (err) {
-    const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+  } catch {
     return {
       ok: false,
       code: 'NETWORK',
-      message: `无法连接 WebDAV 服务器${detail}；在浏览器直连时也可能是服务端未放行 CORS。`,
+      message: '无法连接 WebDAV 服务器；在浏览器直连时也可能是服务端未放行 CORS。',
     };
   }
 }
@@ -189,7 +190,11 @@ async function propfindDir(
   );
   if (!req.ok) return req;
   if (req.res.status === 207) {
-    return { ok: true, entries: parsePropfindXml(req.res.body, url) };
+    try {
+      return { ok: true, entries: parsePropfindXml(req.res.body, url) };
+    } catch {
+      return { ok: false, code: 'HTTP_ERROR', status: 207, message: 'WebDAV 目录响应不完整或包含失败项，已暂停同步。' };
+    }
   }
   return mapHttpError(req.res, deps.nowMs(), '列举远端目录失败');
 }
@@ -207,7 +212,7 @@ async function ensureCollection(
   }
   if (req.res.status === 301 || req.res.status === 302 || req.res.status === 409) {
     const probe = await propfindDir(endpoint, url, deps, '0');
-    if (probe.ok) return { ok: true };
+    return probe.ok ? { ok: true } : probe;
   }
   return mapHttpError(req.res, deps.nowMs(), '创建远端目录失败');
 }
@@ -219,21 +224,34 @@ async function fetchManifest(
   const url = `${normalizeBaseUrl(endpoint.baseUrl)}/${VAULT_FILE}`;
   const req = await safeRequest(deps.http, 'GET', url, buildAuthHeaders(endpoint));
   if (!req.ok) return req;
-  if (req.res.status >= 200 && req.res.status < 300) {
+  if (req.res.status === 200) {
     return parseVaultManifest(req.res.body);
   }
   return mapHttpError(req.res, deps.nowMs(), '读取 vault.json 失败');
 }
 
+async function verifyRemoteManifest(endpoint: WebDavEndpoint, expected: VaultManifest, deps: WebDavSyncDeps): Promise<SyncError | null> {
+  const current = await fetchManifest(endpoint, deps);
+  if (!current.ok) return current;
+  if (current.manifest.vaultId !== expected.vaultId || !deepEqual(current.manifest.encryption, expected.encryption)) {
+    return { ok: false, code: 'VAULT_MISMATCH', message: '远端仓库或加密设置已变更，请断开后重新绑定。' };
+  }
+  return null;
+}
+
+function completedWrite(res: HttpResponse): boolean {
+  // A 202 is not durable; a 207 can contain failed writes. Login pages
+  // returned by a redirecting proxy are not a successful DAV update either.
+  return res.status === 201 || res.status === 204 ||
+    (res.status === 200 && !/text\/html/i.test(getHeader(res.headers, 'content-type') ?? ''));
+}
+
 function sameRemoteFingerprint(file: RemoteFileMeta, cached: PeerCacheEntry | undefined): boolean {
   if (!cached) return false;
-  if (file.etag !== null && cached.etag !== null) {
-    return file.etag === cached.etag && file.contentLength === cached.contentLength;
+  if (file.etag !== cached.etag || file.lastModified !== cached.lastModified || file.contentLength !== cached.contentLength) {
+    return false;
   }
-  if (file.lastModified !== null && cached.lastModified !== null && file.contentLength !== null && cached.contentLength !== null) {
-    return file.lastModified === cached.lastModified && file.contentLength === cached.contentLength;
-  }
-  return false;
+  return file.etag !== null || (file.lastModified !== null && file.contentLength !== null);
 }
 
 function filterDeviceFiles(entries: readonly RemoteFileMeta[]): Array<{ file: RemoteFileMeta; deviceId: string }> {
@@ -253,16 +271,26 @@ async function fetchAndOpenPeers(
   targets: ReadonlyArray<{ file: RemoteFileMeta; deviceId: string }>,
   existingCache: Readonly<Record<string, PeerCacheEntry>>,
   deps: WebDavSyncDeps,
-): Promise<{ ok: true; payloads: DevicePayload[]; updatedCache: Record<string, PeerCacheEntry> } | SyncError> {
+  retainBodies = false,
+): Promise<{
+  ok: true;
+  payloads: DevicePayload[];
+  updatedCache: Record<string, PeerCacheEntry>;
+  bodies: Map<string, string>;
+} | SyncError> {
+  const bodies = new Map<string, string>();
   const base = normalizeBaseUrl(endpoint.baseUrl);
   const payloads: DevicePayload[] = [];
   const updatedCache: Record<string, PeerCacheEntry> = {};
 
   for (const { file, deviceId } of targets) {
+    if (Object.hasOwn(Object.prototype, deviceId)) {
+      return { ok: false, code: 'INVALID_ENVELOPE', message: '设备编号无效。' };
+    }
     const url = `${base}/${DEVICES_DIR}/${file.name}`;
     const req = await safeRequest(deps.http, 'GET', url, buildAuthHeaders(endpoint));
     if (!req.ok) return { ...req, peerDeviceId: deviceId };
-    if (req.res.status < 200 || req.res.status >= 300) {
+    if (req.res.status !== 200 || /text\/html/i.test(getHeader(req.res.headers, 'content-type') ?? '')) {
       return { ...mapHttpError(req.res, deps.nowMs(), `读取设备 ${deviceId} 快照失败`), peerDeviceId: deviceId };
     }
     const opened = await openDeviceEnvelope({
@@ -279,23 +307,23 @@ async function fetchAndOpenPeers(
     }
     const etag = getHeader(req.res.headers, 'etag') ?? file.etag;
     const lastModified = getHeader(req.res.headers, 'last-modified') ?? file.lastModified;
+    if (retainBodies) bodies.set(deviceId, req.res.body);
     payloads.push(opened.payload);
     updatedCache[deviceId] = {
       deviceId,
       fileName: file.name,
       etag,
       lastModified,
-      contentLength: file.contentLength ?? utf8Encode(req.res.body).length,
+      contentLength: file.contentLength,
       deviceLabel: opened.payload.deviceLabel,
-      lastSyncedAt: opened.payload.syncedAt || deps.nowIso(),
+      lastSyncedAt: opened.payload.syncedAt,
     };
   }
 
-  return { ok: true, payloads, updatedCache };
+  return { ok: true, payloads, updatedCache, bodies };
 }
 
-async function publishSelfSnapshot(
-  endpoint: WebDavEndpoint,
+async function prepareSelfSnapshot(
   manifest: VaultManifest,
   key: SymmetricKeyHandle | null,
   deviceId: string,
@@ -303,7 +331,7 @@ async function publishSelfSnapshot(
   state: AppState,
   meta: SyncMetadata,
   deps: WebDavSyncDeps,
-): Promise<{ ok: true; syncedAt: string } | SyncError> {
+): Promise<{ syncedAt: string; body: string }> {
   const syncedAt = deps.nowIso();
   const payload = buildDevicePayload(state, meta, deviceId, deviceLabel, syncedAt, CURRENT_SCHEMA_VERSION);
   const body = await sealDeviceEnvelope({
@@ -314,6 +342,16 @@ async function publishSelfSnapshot(
     key,
     crypto: deps.crypto,
   });
+  return { syncedAt, body };
+}
+
+async function publishSelfSnapshot(
+  endpoint: WebDavEndpoint,
+  deviceId: string,
+  snapshot: { syncedAt: string; body: string },
+  deps: WebDavSyncDeps,
+): Promise<{ ok: true; syncedAt: string } | SyncError> {
+  const { syncedAt, body } = snapshot;
   const url = `${normalizeBaseUrl(endpoint.baseUrl)}/${DEVICES_DIR}/${deviceFileName(deviceId)}`;
   const req = await safeRequest(
     deps.http,
@@ -326,10 +364,35 @@ async function publishSelfSnapshot(
     body,
   );
   if (!req.ok) return req;
-  if (req.res.status >= 200 && req.res.status < 300) {
+  if (completedWrite(req.res)) {
     return { ok: true, syncedAt };
   }
   return mapHttpError(req.res, deps.nowMs(), '上传本机快照失败');
+}
+
+/** Do not retire a newer snapshot than the one we merged or inspected. */
+async function deleteUnchangedPeer(
+  endpoint: WebDavEndpoint, peerId: string, previousBody: string, deps: WebDavSyncDeps,
+): Promise<SyncError | null> {
+  const url = `${normalizeBaseUrl(endpoint.baseUrl)}/${DEVICES_DIR}/${deviceFileName(peerId)}`;
+  const headers = buildAuthHeaders(endpoint);
+  const latest = await safeRequest(deps.http, 'GET', url, headers);
+  if (!latest.ok) return latest;
+  if (latest.res.status === 404) return null;
+  if (latest.res.status !== 200) return mapHttpError(latest.res, deps.nowMs(), `复查设备 ${peerId} 失败`);
+  if (latest.res.body !== previousBody) {
+    return { ok: false, code: 'HTTP_ERROR', message: `设备 ${peerId} 正在更新，已停止删除。请重新同步。` };
+  }
+  const etag = getHeader(latest.res.headers, 'etag');
+  if (etag?.startsWith('"')) headers['If-Match'] = etag;
+  const del = await safeRequest(deps.http, 'DELETE', url, headers);
+  if (!del.ok) return del;
+  if (del.res.status === 404 || (del.res.status !== 201 && completedWrite(del.res))) return null;
+  return mapHttpError(del.res, deps.nowMs(), `删除旧设备快照 ${peerId} 失败`);
+}
+
+export function isCorruptPeerError(err: SyncError): boolean {
+  return err.code === 'INVALID_ENVELOPE' || err.code === 'CHECKSUM_MISMATCH' || err.code === 'DECRYPT_FAILED';
 }
 
 /**
@@ -408,6 +471,14 @@ export async function initializeRemoteVault(input: {
     iterations: deps.pbkdf2Iterations,
   });
 
+  const meta = ensureSyncMetadata(input.localState, input.localMeta, self, deps.nowMs());
+  const snapshot = await prepareSelfSnapshot(manifest, key, self, input.deviceLabel, input.localState, meta, deps);
+  // The directory can change while the user is reading the confirmation prompt.
+  const listing = await propfindDir(endpoint, base, deps);
+  if (!listing.ok) return listing;
+  if (listing.entries.length) {
+    return { ok: false, code: 'NON_EMPTY_UNINITIALIZED', message: '远端目录已非空，请重新检测后再绑定。' };
+  }
   const putManifest = await safeRequest(
     deps.http,
     'PUT',
@@ -427,15 +498,16 @@ export async function initializeRemoteVault(input: {
       message: '检测到另一台设备刚刚初始化了该目录，请重新检测并加入仓库。',
     };
   }
-  if (putManifest.res.status < 200 || putManifest.res.status >= 300) {
+  if (!completedWrite(putManifest.res)) {
     return mapHttpError(putManifest.res, deps.nowMs(), '写入 vault.json 失败');
   }
 
   const mk = await ensureCollection(endpoint, `${base}/${DEVICES_DIR}`, deps);
   if (!mk.ok) return mk;
 
-  const meta = ensureSyncMetadata(input.localState, input.localMeta, self, deps.nowMs());
-  const pub = await publishSelfSnapshot(endpoint, manifest, key, self, input.deviceLabel, input.localState, meta, deps);
+  const check = await verifyRemoteManifest(endpoint, manifest, deps);
+  if (check) return check.code === 'VAULT_MISMATCH' ? { ...check, code: 'CONCURRENT_INIT' } : check;
+  const pub = await publishSelfSnapshot(endpoint, self, snapshot, deps);
   if (!pub.ok) return pub;
 
   // Re-read vault.json to catch simultaneous initialization on servers ignoring `If-None-Match: *`.
@@ -478,15 +550,20 @@ export async function joinRemoteVault(input: {
   const base = normalizeBaseUrl(endpoint.baseUrl);
   const self = sanitizeDeviceId(input.deviceId);
 
-  const mk = await ensureCollection(endpoint, `${base}/${DEVICES_DIR}`, deps);
-  if (!mk.ok) return mk;
-
+  const keyError = await verifyVaultKey(manifest, key, deps.crypto);
+  if (keyError) return keyError;
   const listing = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps, '1');
-  if (!listing.ok) return listing;
-  const deviceFiles = filterDeviceFiles(listing.entries).filter((d) => d.deviceId !== self);
+  if (!listing.ok && listing.code !== 'NOT_FOUND') return listing;
+  // Rebinding after a restore can have only our own old file left. It is
+  // still part of the remote library and must not be silently overwritten.
+  const deviceFiles = listing.ok ? filterDeviceFiles(listing.entries) : [];
+  if (input.resolution === 'remote-overwrite' && !deviceFiles.length) {
+    return { ok: false, code: 'NOT_FOUND', message: '远端已没有可用的设备快照，已阻止覆盖本机。' };
+  }
 
   const fetched = await fetchAndOpenPeers(endpoint, manifest, key, deviceFiles, {}, deps);
   if (!fetched.ok) return fetched;
+  delete fetched.updatedCache[self];
 
   const baseState = input.resolution === 'remote-overwrite' ? createEmptyState() : input.localState;
   const baseMeta =
@@ -504,7 +581,17 @@ export async function joinRemoteVault(input: {
     nextId: deps.nextId,
   });
 
-  const pub = await publishSelfSnapshot(endpoint, manifest, key, self, input.deviceLabel, merged.state, merged.meta, deps);
+  if (input.resolution === 'remote-overwrite') {
+    merged.state.viewConfig.icsSubscriptions = input.localState.viewConfig.icsSubscriptions;
+  }
+  const snapshot = await prepareSelfSnapshot(manifest, key, self, input.deviceLabel, merged.state, merged.meta, deps);
+  const check = await verifyRemoteManifest(endpoint, manifest, deps);
+  if (check) return check;
+  if (!listing.ok) {
+    const mk = await ensureCollection(endpoint, `${base}/${DEVICES_DIR}`, deps);
+    if (!mk.ok) return mk;
+  }
+  const pub = await publishSelfSnapshot(endpoint, self, snapshot, deps);
   if (!pub.ok) return pub;
 
   return {
@@ -622,17 +709,8 @@ export async function syncOnce(input: {
   const self = sanitizeDeviceId(binding.deviceId);
   const selfName = deviceFileName(self);
 
-  if (input.verifyManifest) {
-    const manifestRes = await fetchManifest(endpoint, deps);
-    if (!manifestRes.ok) return manifestRes;
-    if (manifestRes.manifest.vaultId !== binding.manifest.vaultId) {
-      return {
-        ok: false,
-        code: 'VAULT_MISMATCH',
-        message: '远端仓库加密配置已更新或已重建（vaultId 变化），请断开后重新绑定。',
-      };
-    }
-  }
+  const keyError = await verifyVaultKey(binding.manifest, input.key, deps.crypto);
+  if (keyError) return keyError;
 
   const listing = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps, '1');
   if (!listing.ok) return listing;
@@ -643,9 +721,21 @@ export async function syncOnce(input: {
 
   const nextPeerCache: Record<string, PeerCacheEntry> = {};
   const toFetch: Array<{ file: RemoteFileMeta; deviceId: string }> = [];
+  let cutoff = deps.nowMs() - TOMBSTONE_RETENTION_DAYS * 86_400_000;
+  for (const { deviceId, file } of remotePeers) {
+    const cached = input.peerCache[deviceId];
+    if (cached && sameRemoteFingerprint(file, cached)) {
+      cutoff = Math.min(cutoff, Date.parse(cached.lastSyncedAt) - 1);
+    }
+  }
+  // A fast wall clock is not an acknowledgement of a deletion. Before GC,
+  // inspect the actual snapshots rather than trusting cached syncedAt alone.
+  const gcDue = Object.values(input.localMeta.tombstones).some((group: Record<string, HlcString>) =>
+    Object.values(group).some((clock) => hlcWallMs(clock) <= cutoff),
+  );
   for (const item of remotePeers) {
     const cached = input.peerCache[item.deviceId];
-    if (sameRemoteFingerprint(item.file, cached)) {
+    if (!input.verifyManifest && !gcDue && sameRemoteFingerprint(item.file, cached)) {
       nextPeerCache[item.deviceId] = cached!;
     } else {
       toFetch.push(item);
@@ -661,11 +751,23 @@ export async function syncOnce(input: {
   }
 
   let finalState = input.localState;
-  let finalMeta = ensureSyncMetadata(input.localState, input.localMeta, self, deps.nowMs());
+  let finalMeta = input.localMeta;
   let conflicts: ConflictRecord[] = [];
   let changed = false;
 
-  if (payloads.length > 0) {
+  const hasDeadEntries = Object.keys(finalMeta.tombstones.tasks).some((id) => input.localState.tasks[id]) ||
+    Object.keys(finalMeta.tombstones.tags).some((id) => input.localState.tags[id]) ||
+    input.localState.viewConfig.customPages.some((p) => finalMeta.tombstones.customPages[p.id]);
+  if (!payloads.length && !input.verifyManifest && !input.localDirty && !gcDue && !hasDeadEntries &&
+      selfExists && finalMeta.hlc && finalMeta.hlc === input.lastPublishedHlc &&
+      remotePeers.length === Object.keys(input.peerCache).length) {
+    return {
+      ok: true, state: finalState, meta: finalMeta, peerCache: input.peerCache, conflicts,
+      changed: false, pulledPeers: 0, pushed: false, prunedTombstones: 0,
+      lastPublishedHlc: input.lastPublishedHlc, syncedAt: deps.nowIso(),
+    };
+  }
+  if (payloads.length > 0 || hasDeadEntries) {
     const merged = mergeDevicePayloads({
       localState: input.localState,
       localMeta: finalMeta,
@@ -679,41 +781,44 @@ export async function syncOnce(input: {
     finalMeta = merged.meta;
     conflicts = merged.conflicts;
     changed = merged.changed;
+  } else {
+    finalMeta = ensureSyncMetadata(finalState, finalMeta, self, deps.nowMs());
   }
 
   const activePeerSyncTimes = Object.values(nextPeerCache).map((p) => ({
     deviceId: p.deviceId,
     syncedAt: p.lastSyncedAt,
   }));
+  // A partial fetch cannot prove every peer has dropped the entity.
   const pruned = pruneExpiredTombstones(
     finalMeta,
     self,
     activePeerSyncTimes,
     deps.nowMs(),
     TOMBSTONE_RETENTION_DAYS,
+    payloads,
   );
   finalMeta = pruned.meta;
 
   const needsPush =
     input.localDirty ||
     changed ||
+    !deepEqual(input.localMeta.tombstones, finalMeta.tombstones) ||
     pruned.prunedCount > 0 ||
     !selfExists ||
     input.lastPublishedHlc !== finalMeta.hlc;
 
   let syncedAt = deps.nowIso();
   let lastPublishedHlc = input.lastPublishedHlc;
-  if (needsPush) {
-    const pub = await publishSelfSnapshot(
-      endpoint,
-      binding.manifest,
-      input.key,
-      self,
-      input.deviceLabel,
-      finalState,
-      finalMeta,
-      deps,
-    );
+  const snapshot = needsPush
+    ? await prepareSelfSnapshot(binding.manifest, input.key, self, input.deviceLabel, finalState, finalMeta, deps)
+    : null;
+  if (snapshot || input.verifyManifest || payloads.length) {
+    const check = await verifyRemoteManifest(endpoint, binding.manifest, deps);
+    if (check) return check;
+  }
+  if (snapshot) {
+    const pub = await publishSelfSnapshot(endpoint, self, snapshot, deps);
     if (!pub.ok) return pub;
     syncedAt = pub.syncedAt;
     lastPublishedHlc = finalMeta.hlc;
@@ -756,12 +861,14 @@ export async function rekeyRemoteVault(input: {
   };
   const base = normalizeBaseUrl(binding.baseUrl);
   const self = sanitizeDeviceId(binding.deviceId);
+  const keyError = await verifyVaultKey(binding.manifest, input.currentKey, deps.crypto);
+  if (keyError) return keyError;
 
   const listing = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps, '1');
   if (!listing.ok) return listing;
   const peers = filterDeviceFiles(listing.entries).filter((d) => d.deviceId !== self);
 
-  const fetched = await fetchAndOpenPeers(endpoint, binding.manifest, input.currentKey, peers, {}, deps);
+  const fetched = await fetchAndOpenPeers(endpoint, binding.manifest, input.currentKey, peers, {}, deps, true);
   if (!fetched.ok) return fetched;
 
   const baseMeta = ensureSyncMetadata(input.localState, input.localMeta, self, deps.nowMs());
@@ -784,6 +891,16 @@ export async function rekeyRemoteVault(input: {
     iterations: deps.pbkdf2Iterations,
   });
 
+  const snapshot = await prepareSelfSnapshot(nextManifest, nextKey, self, input.deviceLabel, merged.state, merged.meta, deps);
+  const refreshed = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps);
+  if (!refreshed.ok) return refreshed;
+  const currentPeers = filterDeviceFiles(refreshed.entries).filter((p) => p.deviceId !== self);
+  const initialFiles = new Map(peers.map((p) => [p.deviceId, p.file]));
+  if (currentPeers.length !== peers.length || currentPeers.some((p) => !deepEqual(initialFiles.get(p.deviceId), p.file))) {
+    return { ok: false, code: 'HTTP_ERROR', message: '其他设备正在更新，请待同步完成后再更改加密设置。' };
+  }
+  const check = await verifyRemoteManifest(endpoint, binding.manifest, deps);
+  if (check) return check;
   // Delete obsolete peer snapshots sealed under the previous vaultId/key after writing new manifest & self file.
   const putManifest = await safeRequest(
     deps.http,
@@ -796,33 +913,18 @@ export async function rekeyRemoteVault(input: {
     JSON.stringify(nextManifest),
   );
   if (!putManifest.ok) return putManifest;
-  if (putManifest.res.status < 200 || putManifest.res.status >= 300) {
+  if (!completedWrite(putManifest.res)) {
     return mapHttpError(putManifest.res, deps.nowMs(), '更新 vault.json 失败');
   }
 
-  const pub = await publishSelfSnapshot(
-    endpoint,
-    nextManifest,
-    nextKey,
-    self,
-    input.deviceLabel,
-    merged.state,
-    merged.meta,
-    deps,
-  );
-  if (!pub.ok) return pub;
+  const verified = await verifyRemoteManifest(endpoint, nextManifest, deps);
+  if (verified) return verified;
+  const pub = await publishSelfSnapshot(endpoint, self, snapshot, deps);
+  if (!pub.ok) return { ...pub, message: `远端加密设置已更改但上传未完成，请保留本机数据和新旧口令。${pub.message}` };
 
   for (const peer of peers) {
-    const del = await safeRequest(
-      deps.http,
-      'DELETE',
-      `${base}/${DEVICES_DIR}/${peer.file.name}`,
-      buildAuthHeaders(endpoint),
-    );
-    if (!del.ok) return del;
-    if (del.res.status !== 404 && (del.res.status < 200 || del.res.status >= 300)) {
-      return mapHttpError(del.res, deps.nowMs(), `清理旧设备快照 ${peer.deviceId} 失败`);
-    }
+    const failure = await deleteUnchangedPeer(endpoint, peer.deviceId, fetched.bodies.get(peer.deviceId)!, deps);
+    if (failure) return { ...failure, message: `远端已切换加密设置，旧快照未清理完，请检查网盘。${failure.message}` };
   }
 
   return {
@@ -873,50 +975,53 @@ export async function removeRemotePeer(input: {
   const base = normalizeBaseUrl(binding.baseUrl);
   const peerId = sanitizeDeviceId(input.peerDeviceId);
   const self = sanitizeDeviceId(binding.deviceId);
-  const fileName = deviceFileName(peerId);
-
-  let state = input.localState;
-  let meta = ensureSyncMetadata(input.localState, input.localMeta, self, deps.nowMs());
-  let conflicts: ConflictRecord[] = [];
-  let lastPublishedHlc: HlcString | undefined;
-
-  if (!input.forceCorrupt) {
-    const fileMeta: RemoteFileMeta = {
-      href: `${base}/${DEVICES_DIR}/${fileName}`,
-      name: fileName,
-      isCollection: false,
-      etag: null,
-      lastModified: null,
-      contentLength: null,
-    };
-    const fetched = await fetchAndOpenPeers(endpoint, binding.manifest, input.key, [{ file: fileMeta, deviceId: peerId }], input.peerCache, deps);
-    if (!fetched.ok && fetched.code !== 'NOT_FOUND') return fetched;
-    if (fetched.ok && fetched.payloads.length > 0) {
-      const merged = mergeDevicePayloads({
-        localState: state,
-        localMeta: meta,
-        localDeviceId: self,
-        peers: fetched.payloads,
-        nowIso: deps.nowIso(),
-        nowMs: deps.nowMs(),
-        nextId: deps.nextId,
-      });
-      state = merged.state;
-      meta = merged.meta;
-      conflicts = merged.conflicts;
-      const pub = await publishSelfSnapshot(endpoint, binding.manifest, input.key, self, input.deviceLabel, state, meta, deps);
-      if (!pub.ok) return pub;
-      lastPublishedHlc = meta.hlc;
-    }
+  if (peerId === self || peerId !== input.peerDeviceId || Object.hasOwn(Object.prototype, peerId)) {
+    return { ok: false, code: 'INVALID_ENVELOPE', message: '不能移除本机或无效设备编号。' };
   }
-
-  const del = await safeRequest(deps.http, 'DELETE', `${base}/${DEVICES_DIR}/${fileName}`, buildAuthHeaders(endpoint));
-  if (!del.ok) return del;
-  if (del.res.status !== 404 && (del.res.status < 200 || del.res.status >= 300)) {
-    return mapHttpError(del.res, deps.nowMs(), `删除旧设备快照 ${peerId} 失败`);
-  }
-
+  const keyError = await verifyVaultKey(binding.manifest, input.key, deps.crypto);
+  if (keyError) return keyError;
+  const check = await verifyRemoteManifest(endpoint, binding.manifest, deps);
+  if (check) return check;
   const nextCache = { ...input.peerCache };
   delete nextCache[peerId];
-  return { ok: true, state, meta, peerCache: nextCache, conflicts, lastPublishedHlc };
+  const unchanged = {
+    ok: true as const, state: input.localState, meta: input.localMeta, peerCache: nextCache, conflicts: [],
+  };
+  if (input.forceCorrupt) {
+    // Never turn a transient read failure, new format or a repaired file into data loss.
+    const url = `${base}/${DEVICES_DIR}/${deviceFileName(peerId)}`;
+    const req = await safeRequest(deps.http, 'GET', url, buildAuthHeaders(endpoint));
+    if (!req.ok) return req;
+    if (req.res.status === 404) return unchanged;
+    if (req.res.status !== 200 || /text\/html/i.test(getHeader(req.res.headers, 'content-type') ?? '')) {
+      return mapHttpError(req.res, deps.nowMs(), `复查设备 ${peerId} 失败`);
+    }
+    const opened = await openDeviceEnvelope({
+      rawText: req.res.body, expectedDeviceId: peerId, manifest: binding.manifest, key: input.key, crypto: deps.crypto,
+    });
+    if (opened.ok) return { ok: false, code: 'HTTP_ERROR', message: '该设备快照已可读取，请先合并再移除。' };
+    if (!isCorruptPeerError(opened)) return opened;
+    const failure = await deleteUnchangedPeer(endpoint, peerId, req.res.body, deps);
+    return failure ?? unchanged;
+  }
+
+  const listing = await propfindDir(endpoint, `${base}/${DEVICES_DIR}`, deps);
+  if (!listing.ok) return listing;
+  const peers = filterDeviceFiles(listing.entries).filter((d) => d.deviceId !== self);
+  if (!peers.some((p) => p.deviceId === peerId)) return unchanged;
+  const fetched = await fetchAndOpenPeers(endpoint, binding.manifest, input.key, peers, input.peerCache, deps, true);
+  if (!fetched.ok) return fetched;
+  const merged = mergeDevicePayloads({
+    localState: input.localState, localMeta: input.localMeta, localDeviceId: self, peers: fetched.payloads,
+    nowIso: deps.nowIso(), nowMs: deps.nowMs(), nextId: deps.nextId,
+  });
+  const snapshot = await prepareSelfSnapshot(binding.manifest, input.key, self, input.deviceLabel, merged.state, merged.meta, deps);
+  const recheck = await verifyRemoteManifest(endpoint, binding.manifest, deps);
+  if (recheck) return recheck;
+  const pub = await publishSelfSnapshot(endpoint, self, snapshot, deps);
+  if (!pub.ok) return pub;
+  const failure = await deleteUnchangedPeer(endpoint, peerId, fetched.bodies.get(peerId)!, deps);
+  if (failure) return failure;
+  delete fetched.updatedCache[peerId];
+  return { ok: true, ...merged, peerCache: fetched.updatedCache, lastPublishedHlc: merged.meta.hlc };
 }

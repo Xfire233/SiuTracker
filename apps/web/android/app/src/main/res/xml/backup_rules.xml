@@ -5,6 +5,10 @@
     <exclude domain="sharedpref" path="siutracker_calendar_map.xml" />
     <exclude domain="sharedpref" path="siutracker_reminders.xml" />
     <exclude domain="file" path="siutracker_capture_queue.json" />
+    <exclude domain="file" path="siutracker_capture_queue.json.tmp" />
+    <exclude domain="file" path="siutracker_reminder_actions.json" />
+    <exclude domain="file" path="siutracker_reminder_actions.json.tmp" />
+    <exclude domain="file" path="siutracker_widget_summary.json.tmp" />
     <exclude domain="file" path="siutracker_widget_summary.json" />
     <exclude domain="root" path="app_webview/Default/Local Storage" />
 </full-backup-content>

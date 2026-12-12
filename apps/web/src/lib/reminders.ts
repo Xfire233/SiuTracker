@@ -1,4 +1,4 @@
-import { computeNextReminder, findDueReminders, type ScheduledReminder, type Task } from '@siutracker/core';
+import { scanReminderWindow, type ScheduledReminder, type Task } from '@siutracker/core';
 
 const MAX_TIMEOUT_MS = 2_147_483_000;
 
@@ -22,7 +22,7 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
 /** Single-shot timer scheduler — zero setInterval polling while idle. */
 export class WebReminderScheduler {
   private timer: number | null = null;
-  private lastCheckedMs = Date.now();
+  private lastCheckedMs: number | null = null;
   private onFire: (items: ScheduledReminder[]) => void;
 
   constructor(onFire: (items: ScheduledReminder[]) => void) {
@@ -37,22 +37,20 @@ export class WebReminderScheduler {
     this.clear();
     const nowMs = Date.now();
     if (!enabled) {
-      this.lastCheckedMs = nowMs;
+      this.lastCheckedMs = null;
       return;
     }
 
-    const due = findDueReminders(tasks, defaultDateReminderTime, this.lastCheckedMs, nowMs);
+    const { due, next } = scanReminderWindow(tasks, defaultDateReminderTime, this.lastCheckedMs ?? nowMs, nowMs);
     this.lastCheckedMs = nowMs;
-    if (due.length > 0) {
-      this.onFire(due);
+    if (next && typeof window !== 'undefined') {
+      const delay = Math.min(MAX_TIMEOUT_MS, Math.max(500, next.fireAtMs - nowMs + 100));
+      this.timer = window.setTimeout(() => {
+        this.timer = null;
+        this.sync(tasks, defaultDateReminderTime, enabled);
+      }, delay);
     }
-
-    const next = computeNextReminder(tasks, defaultDateReminderTime, nowMs);
-    if (!next || typeof window === 'undefined') return;
-    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(500, next.fireAtMs - nowMs + 100));
-    this.timer = window.setTimeout(() => {
-      this.sync(tasks, defaultDateReminderTime, enabled);
-    }, delay);
+    if (due.length > 0) this.onFire(due);
   }
 
   clear(): void {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     PRIORITY_ORDER,
+    hasTaskFilter,
     projectFilteredTasks,
     type DateFilterState,
     type DueFilterState,
@@ -16,6 +17,7 @@
     { value: 'active', label: '进行中' },
     { value: 'inbox', label: '收集箱' },
     { value: 'done', label: '已完成' },
+    { value: 'abandoned', label: '不再做' },
   ];
 
   const DUE_OPTIONS: readonly { value: DueFilterState; label: string }[] = [
@@ -23,6 +25,8 @@
     { value: 'overdue', label: '已逾期' },
     { value: 'today', label: '今天' },
     { value: 'week', label: '未来 7 天' },
+    { value: 'due-soon', label: '已逾期或 7 天内' },
+    { value: 'later-or-none', label: '7 天后或无截止' },
     { value: 'has-due', label: '有截止' },
     { value: 'no-due', label: '无截止' },
   ];
@@ -35,29 +39,19 @@
 
   let result = $derived(
     projectFilteredTasks(store.state, {
+      index: store.treeIndex,
       filter: store.searchFilter,
       sortField: store.viewConfig.defaultSort,
       expandedIds: store.expandedIds,
       expandedDoneGroupKeys: store.expandedDoneGroupKeys,
-      showCompleted: true,
+      showCompleted: store.viewConfig.showCompleted,
       todayYmd: store.todayYmd,
       nowLocalIso: store.nowLocalIso,
       keyPrefix: 'search:',
     }),
   );
 
-  let hasFilter = $derived(
-    Boolean(
-      store.searchFilter.query?.trim() ||
-        store.searchFilter.statuses?.length ||
-        store.searchFilter.priorities?.length ||
-        store.searchFilter.tagIds?.length ||
-        (store.searchFilter.dueState && store.searchFilter.dueState !== 'any') ||
-        (store.searchFilter.dateState && store.searchFilter.dateState !== 'any') ||
-        store.searchFilter.focusedOnly ||
-        store.searchFilter.pinnedOnly,
-    ),
-  );
+  let hasFilter = $derived(hasTaskFilter(store.searchFilter));
 
   function togglePriority(p: EffectivePriority): void {
     const cur = store.searchFilter.priorities ?? [];
@@ -141,6 +135,13 @@
       >
         仅置顶
       </m3e-filter-chip>
+      <m3e-filter-chip
+        value="leaves"
+        selected={Boolean(store.searchFilter.leavesOnly)}
+        onclick={() => (store.searchFilter = { ...store.searchFilter, leavesOnly: !store.searchFilter.leavesOnly })}
+      >
+        仅末级待办
+      </m3e-filter-chip>
     </m3e-filter-chip-set>
   </div>
 
@@ -206,7 +207,7 @@
         <option value={o.value}>{o.label}</option>
       {/each}
     </select>
-    <span class="trash-meta" style="margin-inline-start: auto;">共 {result.totalMatched} 条</span>
+    <span class="trash-meta" style="margin-inline-start: auto;" role="status">共 {result.totalMatched} 条</span>
   </div>
 </div>
 
@@ -215,7 +216,12 @@
 {:else}
   <div class="empty-state">
     <Icon name="search" size={32} />
-    <p class="empty-title">没有匹配的待办</p>
-    <p class="empty-hint">调整关键词或放宽筛选条件。</p>
+    <p class="empty-title">{hasFilter ? '没有匹配的待办' : '暂无可显示的待办'}</p>
+    <p class="empty-hint">
+      {hasFilter ? '调整关键词或重置筛选条件。' : '前往待办或收集箱添加第一条待办。'}
+      {#if !store.viewConfig.showCompleted && !store.searchFilter.statuses?.length}
+        选择「已完成」或「不再做」可查找已隐藏的待办。
+      {/if}
+    </p>
   </div>
 {/if}

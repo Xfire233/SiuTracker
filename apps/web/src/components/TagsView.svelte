@@ -48,9 +48,10 @@
         <m3e-icon-button
           size="extra-small"
           aria-label={collapsed ? '展开分组' : '折叠分组'}
+          aria-expanded={!collapsed}
           onclick={() => store.toggleTagGroupCollapse(groupKey)}
         >
-          <Icon name={collapsed ? 'chevronRight' : 'expandMore'} size={18} />
+          <Icon name="chevronRight" class="disclosure-icon" size={18} />
         </m3e-icon-button>
         {#if group.tag}
           <span class="tag-dot" style={group.tag.color ? `--tag-color: ${group.tag.color};` : undefined}></span>
@@ -112,7 +113,7 @@
           keyPrefix={`tag:${groupKey}:`}
         />
       {:else}
-        <div class="trash-meta" style="padding: 4px 38px 8px;">暂无待办</div>
+        <div class="trash-meta" style="padding: 4px 38px 8px;">{store.taskDisplayMatches ? '没有符合筛选的待办' : '暂无待办'}</div>
       {/if}
     {/if}
   </section>

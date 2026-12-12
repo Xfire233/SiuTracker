@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.view.View
 import android.widget.RemoteViews
+import android.widget.Toast
 
 /** Event-driven home-screen widget updated only on foreground commits and native quick-capture enqueue. */
 class SiuTrackerWidgetProvider : AppWidgetProvider() {
@@ -36,24 +37,35 @@ class SiuTrackerWidgetProvider : AppWidgetProvider() {
 
         fun refreshAll(context: Context) {
             val appCtx = context.applicationContext
-            val manager = AppWidgetManager.getInstance(appCtx)
-            val ids = manager.getAppWidgetIds(ComponentName(appCtx, SiuTrackerWidgetProvider::class.java))
-            if (ids.isEmpty()) return
-            for (id in ids) {
-                manager.updateAppWidget(id, buildViews(appCtx))
+            try {
+                val manager = AppWidgetManager.getInstance(appCtx)
+                val ids = manager.getAppWidgetIds(ComponentName(appCtx, SiuTrackerWidgetProvider::class.java))
+                if (ids.isEmpty()) return
+                manager.updateAppWidget(ids, buildViews(appCtx))
+            } catch (_: Exception) {
+                // A failed launcher refresh must not turn a committed enqueue or ACK into a retry.
+                android.os.Handler(appCtx.mainLooper).post {
+                    Toast.makeText(appCtx, "桌面小组件未刷新，请重新打开应用。", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
         private fun buildViews(context: Context): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_siutracker)
             val summary = CaptureQueueStore.loadWidgetSummary(context)
-            val queued = CaptureQueueStore.count(context)
+            val queued = try {
+                CaptureQueueStore.count(context)
+            } catch (_: Exception) {
+                null
+            }
             val countsText = buildString {
                 append("焦点 ")
                 append(summary.focusCount)
                 append(" · 收集箱 ")
-                append(summary.inboxCount + queued)
-                if (queued > 0) {
+                append(summary.inboxCount + (queued ?: 0))
+                if (queued == null) {
+                    append("（快录队列读取失败）")
+                } else if (queued > 0) {
                     append("（待合入 ")
                     append(queued)
                     append("）")
@@ -105,7 +117,7 @@ class SiuTrackerWidgetProvider : AppWidgetProvider() {
                     views.setViewVisibility(META_IDS[i], if (item.meta.isEmpty()) View.GONE else View.VISIBLE)
 
                     val rowIntent = Intent(context, MainActivity::class.java).apply {
-                        action = "app.siutracker.android.WIDGET_OPEN_$i"
+                        action = "app.siutracker.android.WIDGET_OPEN_${item.id}"
                         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
                         putExtra(ReminderScheduler.EXTRA_TASK_ID, item.id)
                     }
@@ -123,9 +135,6 @@ class SiuTrackerWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val views = buildViews(context.applicationContext)
-        for (id in appWidgetIds) {
-            appWidgetManager.updateAppWidget(id, views)
-        }
+        if (appWidgetIds.isNotEmpty()) appWidgetManager.updateAppWidget(appWidgetIds, buildViews(context.applicationContext))
     }
 }

@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { AI_TOOL_DEFINITIONS, executeAiTool, type AiToolExecutionResult } from '@siutracker/core';
-import { createToolContext, withSerializedExecution, type ExternalDatasource } from './datasource';
+import { AI_TOOL_DEFINITIONS, type AiToolExecutionResult } from '@siutracker/core';
+import { runExternalTool, withSerializedExecution, type ExternalDatasource } from './datasource';
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
 const DEFAULT_HOST = '127.0.0.1';
@@ -61,9 +61,6 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const fail = (err: Error) => {
     if (settled) return;
     settled = true;
-    req.removeAllListeners('data');
-    req.removeAllListeners('end');
-    req.removeAllListeners('error');
     reject(err);
   };
 
@@ -128,6 +125,14 @@ function parseQueryCsv(sp: URLSearchParams, key: string): string[] | undefined {
     .filter(Boolean);
 }
 
+function checkParsedQuery(sp: URLSearchParams, args: Record<string, unknown>): void {
+  for (const key of sp.keys()) {
+    if (!Object.hasOwn(args, key) || sp.getAll(key).length !== 1) {
+      throw new HttpError(400, 'INVALID_ARGS', 'Unknown or repeated query parameter: ' + key);
+    }
+  }
+}
+
 function mapToolErrorStatus(code: Extract<AiToolExecutionResult, { ok: false }>['code']): number {
   switch (code) {
     case 'WRITE_DISABLED':
@@ -148,7 +153,7 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
   if (!isLoopbackHost(rawHost)) {
     throw new Error(`Refusing to bind non-loopback host "${rawHost}". Only 127.0.0.1, localhost, or ::1 is allowed.`);
   }
-  const listenHost = rawHost.replace(/^\[|\]$/g, '');
+  const listenHost = rawHost.toLowerCase() === 'localhost' ? DEFAULT_HOST : rawHost.replace(/^\[|\]$/g, '');
   const port = options.port ?? DEFAULT_PORT;
 
   let allowedCorsOrigin: string | null = null;
@@ -158,11 +163,17 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
       throw new Error('Refusing wildcard CORS origin "*". Pass an explicit origin or omit corsOrigin.');
     }
     if (trimmedCors.length > 0) {
-      allowedCorsOrigin = trimmedCors;
+      const url = URL.canParse(trimmedCors) ? new URL(trimmedCors) : null;
+      if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+          url.pathname !== '/' || /[?#\\\s]/.test(trimmedCors)) {
+        throw new Error('Expected a single bare http(s) CORS origin.');
+      }
+      allowedCorsOrigin = url.origin;
     }
   }
 
   const trimmedToken = options.token?.trim() ?? '';
+  if (/[^!-~]/.test(trimmedToken)) throw new Error('Bearer token must contain only visible ASCII without spaces.');
   const tokenGenerated = trimmedToken.length === 0;
   const token = tokenGenerated ? randomBytes(32).toString('hex') : trimmedToken;
   const enqueue = withSerializedExecution();
@@ -192,12 +203,7 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
     serialize: boolean,
   ): Promise<{ status: number; body: unknown }> => {
     const exec = async () => {
-      const ctx = createToolContext(options.allowWrite);
-      const loaded = await options.datasource.load();
-      const result = executeAiTool(loaded.state, toolName, args, ctx);
-      if (result.ok && result.mutated && result.nextState) {
-        await options.datasource.save(result.nextState, loaded, ctx.nowIso);
-      }
+      const result = await runExternalTool(options.datasource, toolName, args, options.allowWrite);
       if (!result.ok) {
         return {
           status: mapToolErrorStatus(result.code),
@@ -228,7 +234,11 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
       return;
     }
 
-    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const target = req.url ?? '/';
+    if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\')) {
+      throw new HttpError(400, 'INVALID_ARGS', 'Invalid request target.');
+    }
+    const parsedUrl = new URL(target, 'http://127.0.0.1');
     const pathname = parsedUrl.pathname;
     const sp = parsedUrl.searchParams;
 
@@ -247,6 +257,10 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
         message: 'Missing or invalid Bearer token.',
       });
       return;
+    }
+
+    if (method === 'POST' && parsedUrl.search) {
+      throw new HttpError(400, 'INVALID_ARGS', 'Pass tool options, including dryRun, in the JSON body, not the query string.');
     }
 
     if (method === 'GET' && pathname === '/v1/tools') {
@@ -273,6 +287,7 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
         ...(sp.has('includeDeleted') ? { includeDeleted: parseQueryBool(sp, 'includeDeleted') } : {}),
         ...(sp.has('limit') ? { limit: parseQueryInt(sp, 'limit') } : {}),
       };
+      checkParsedQuery(sp, args);
       const out = await runTool('list_tasks', args, false);
       sendJson(res, out.status, out.body);
       return;
@@ -313,6 +328,7 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
         ...(sp.has('pinnedOnly') ? { pinnedOnly: parseQueryBool(sp, 'pinnedOnly') } : {}),
         ...(sp.has('limit') ? { limit: parseQueryInt(sp, 'limit') } : {}),
       };
+      checkParsedQuery(sp, args);
       const out = await runTool('search_tasks', args, false);
       sendJson(res, out.status, out.body);
       return;
@@ -328,6 +344,7 @@ export async function startLocalHttpServer(options: LocalHttpServerOptions): Pro
       const args: Record<string, unknown> = {
         ...(sp.has('days') ? { days: parseQueryInt(sp, 'days') } : {}),
       };
+      checkParsedQuery(sp, args);
       const out = await runTool('get_overdue_and_upcoming', args, false);
       sendJson(res, out.status, out.body);
       return;

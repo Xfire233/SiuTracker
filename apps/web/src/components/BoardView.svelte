@@ -3,14 +3,16 @@
   import { M3eSnackbar } from '@m3e/web/snackbar';
   import {
     BOARD_TEMPLATES,
-    isDescendant,
+    getEffectiveSort,
     isTaskClosed,
     projectBoardColumns,
     resolveEffectiveRowDisplay,
     stripMarkdownSummary,
     type BoardColumn,
     type BoardDimension,
+    type BoardProjection,
     type BoardTemplateId,
+    type CreateTaskInput,
     type RowDisplayOverride,
     type SortField,
     type Tag,
@@ -29,6 +31,8 @@
   interface Props {
     embedded?: boolean;
     tasks?: readonly Task[];
+    projected?: BoardProjection;
+    contextDefaults?: Omit<CreateTaskInput, 'title'>;
     forcedDimension?: BoardDimension;
     forcedParentId?: string | null;
     sortField?: SortField;
@@ -39,6 +43,8 @@
   let {
     embedded = false,
     tasks,
+    projected,
+    contextDefaults,
     forcedDimension,
     forcedParentId,
     sortField,
@@ -77,6 +83,7 @@
   let effectiveSort = $derived(sortField ?? store.viewConfig.defaultSort);
   let effectiveRowDisplay = $derived(resolveEffectiveRowDisplay(store.rowDisplay, rowDisplayOverride));
   let effectiveKeyPrefix = $derived(keyPrefix ?? `board:${dimension}:`);
+  let dragContext = $derived(`${effectiveKeyPrefix}${dimension}`);
 
   let guideOpen = $state(!readGuideDismissed());
   let hideEmpty = $derived(!embedded && store.boardHideEmpty);
@@ -100,10 +107,9 @@
   let touchDragPos = $state<{ x: number; y: number } | null>(null);
 
   let parentOptions = $derived(
-    Object.values(store.state.tasks)
+    store.treeIndex.liveTasks
       .filter(
         (t) =>
-          t.deletedAt === null &&
           ((t.status !== 'inbox' && Boolean(t.isList || t.nonCompletable)) ||
             (parentId !== null && t.id === parentId)),
       )
@@ -111,7 +117,8 @@
   );
 
   let projection = $derived(
-    projectBoardColumns(store.state, {
+    projected ?? projectBoardColumns(store.state, {
+      index: store.treeIndex,
       dimension,
       tasks,
       selectedTagIds: embedded ? undefined : store.boardTagFilter,
@@ -127,11 +134,13 @@
     }),
   );
   let actionCardOtherCols = $derived(
-    actionCard ? projection.columns.filter((c) => c.id !== actionCard?.colId) : [],
+    actionCard && actionTask && !isTaskClosed(actionTask.status)
+      ? projection.columns.filter((c) => c.id !== actionCard?.colId) : [],
   );
 
   let nonEmptyColumns = $derived(projection.columns.filter((c) => c.rows.length > 0));
   let allColumnsEmpty = $derived(projection.columns.length > 0 && nonEmptyColumns.length === 0);
+  let noMatches = $derived(Boolean(store.taskDisplayMatches) && nonEmptyColumns.length === 0);
   let visibleColumns = $derived(
     !embedded && hideEmpty && !allColumnsEmpty ? nonEmptyColumns : projection.columns,
   );
@@ -158,7 +167,7 @@
 
   onDestroy(() => {
     resetTouchDrag();
-    if (store.draggingBoardColId !== null) {
+    if (store.draggingBoardColId !== null && store.draggingContext === dragContext) {
       store.endDrag();
     }
   });
@@ -234,7 +243,10 @@
     const cols = trackEl.querySelectorAll<HTMLElement>('section.kb-col[data-board-col-id]');
     for (const el of cols) {
       if (el.dataset.boardColId === colId) {
-        el.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+        el.scrollIntoView({
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+          inline: 'start', block: 'nearest',
+        });
         break;
       }
     }
@@ -256,14 +268,17 @@
     addingNewCol = false;
   }
 
-  function getCardTags(task: Task, colId: string, dim: BoardDimension): Tag[] {
-    const out: Tag[] = [];
+  function getCardTags(task: Task, colId: string, dim: BoardDimension) {
+    const visible: Tag[] = [];
+    let hidden = 0;
     for (const id of task.tagIds) {
       if (dim === 'tag' && id === colId) continue;
-      const t = store.state.tags[id];
-      if (t && t.deletedAt === null) out.push(t);
+      const tag = store.state.tags[id];
+      if (tag?.deletedAt !== null) continue;
+      if (visible.length < 3) visible.push(tag);
+      else hidden++;
     }
-    return out;
+    return { visible, hidden };
   }
 
   function handleCardCheckChange(e: Event, task: Task): void {
@@ -274,7 +289,7 @@
     store.toggleDone(task.id);
     if (task.recurrence !== null && wantDone) {
       queueMicrotask(() => {
-        target.checked = false;
+        target.checked = store.state.tasks[task.id]?.status === 'done';
       });
     }
   }
@@ -297,31 +312,26 @@
     ) {
       return;
     }
-    if (dimension !== 'parent' && dragged.parentId !== target.parentId) {
-      M3eSnackbar.open('不同清单的待办请在同一清单内或「按子清单」看板调整上下顺序', {
+    if (dragged.parentId !== target.parentId) {
+      M3eSnackbar.open('仅可在同一父级内调序。要更换父级，请跨列移动或在详情中选择清单。', {
         duration: 2800,
       });
       return;
     }
-    if (
-      target.parentId !== null &&
-      (target.parentId === draggedId || isDescendant(store.state.tasks, draggedId, target.parentId))
-    ) {
-      M3eSnackbar.open('不能将待办移动到自身或其子项下。', { duration: 3000 });
+    if (dragged.isPinned !== target.isPinned) {
+      M3eSnackbar.open('置顶待办和普通待办分别排序。', { duration: 2600 });
       return;
     }
-    const switchedToManual = !embedded && effectiveSort !== 'manual';
-    if (switchedToManual) {
-      store.patchViewConfig({ defaultSort: 'manual' });
+    const sort = dimension === 'parent' ? getEffectiveSort(target.parentId, store.state.tasks, effectiveSort) : effectiveSort;
+    if (!dragged.isPinned && sort !== 'manual') {
+      M3eSnackbar.open('请先将卡片排序改为手动排序。', { duration: 2600 });
+      return;
     }
-    const moved = store.move(
+    store.move(
       draggedId,
       target.parentId,
       position === 'before' ? { beforeId: targetTaskId } : { afterId: targetTaskId },
     );
-    if (moved && switchedToManual) {
-      M3eSnackbar.open('已切换为手动排序', { duration: 1800 });
-    }
   }
 
   function handleCardDragStart(e: DragEvent, taskId: string, colId: string): void {
@@ -331,7 +341,7 @@
     }
     cardDropTarget = null;
     store.draggingTaskId = taskId;
-    store.draggingContext = `board:${dimension}`;
+    store.draggingContext = dragContext;
     store.draggingBoardColId = colId;
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
@@ -347,6 +357,7 @@
   ): void {
     if (
       !store.draggingTaskId ||
+      store.draggingContext !== dragContext ||
       store.draggingBoardColId !== colId ||
       store.draggingTaskId === taskId ||
       isClosed
@@ -385,7 +396,7 @@
   ): void {
     const draggedId = store.draggingTaskId;
     const sourceColId = store.draggingBoardColId;
-    if (!draggedId || sourceColId !== colId) {
+    if (!draggedId || store.draggingContext !== dragContext || sourceColId !== colId) {
       return;
     }
     e.preventDefault();
@@ -412,7 +423,7 @@
   }
 
   function handleColumnDragOver(e: DragEvent, colId: string): void {
-    if (!store.draggingTaskId || !store.draggingBoardColId) return;
+    if (!store.draggingTaskId || !store.draggingBoardColId || store.draggingContext !== dragContext) return;
     if (store.draggingBoardColId === colId) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
@@ -427,6 +438,7 @@
   }
 
   function handleColumnDrop(e: DragEvent, colId: string): void {
+    if (store.draggingContext !== dragContext) return;
     e.preventDefault();
     const taskId = store.draggingTaskId;
     const sourceColumnId = store.draggingBoardColId;
@@ -462,7 +474,7 @@
     let hitColId: string | null = null;
     for (const el of elements) {
       const colHost = (el as HTMLElement).closest?.('[data-board-col-id]') as HTMLElement | null;
-      if (colHost?.dataset.boardColId) {
+      if (colHost?.dataset.boardColId && trackEl?.contains(colHost)) {
         hitColId = colHost.dataset.boardColId;
         break;
       }
@@ -472,7 +484,7 @@
     if (hitColId !== null && hitColId === touchDragFromColId) {
       for (const el of elements) {
         const cardEl = (el as HTMLElement).closest?.('.kb-card[data-task-id]') as HTMLElement | null;
-        if (!cardEl) continue;
+        if (!cardEl || !trackEl?.contains(cardEl)) continue;
         const targetTaskId = cardEl.dataset.taskId;
         const targetColId = cardEl.dataset.boardColId;
         if (!targetTaskId || targetColId !== hitColId || targetTaskId === touchDragTaskId) {
@@ -695,7 +707,7 @@
     onDetach={() => (store.boardParentId = null)}
   />
 {:else}
-  {#if !embedded && (guideOpen || projection.columns.length === 0)}
+  {#if !embedded && !noMatches && (guideOpen || projection.columns.length === 0)}
     <section class="kb-guide" aria-label="看板引导与模板">
       <div class="kb-guide-head">
         <div class="kb-guide-title-wrap">
@@ -736,7 +748,7 @@
     </section>
   {/if}
 
-  {#if !embedded && visibleColumns.length >= 2}
+  {#if !embedded && !noMatches && visibleColumns.length >= 2}
     <nav class="kb-jumper" aria-label="快速跳转到列">
       {#each visibleColumns as col (col.id)}
         {@const accent = columnAccent(col, dimension)}
@@ -754,7 +766,12 @@
     </nav>
   {/if}
 
-  {#if visibleColumns.length === 0 && (embedded || (dimension !== 'parent' && dimension !== 'tag'))}
+  {#if noMatches}
+    <div class="setting-row">
+      <span class="trash-meta" role="status">当前看板没有符合筛选条件的待办。</span>
+      <m3e-button variant="text" size="extra-small" onclick={() => store.setTaskDisplayFilter({})}>清除筛选</m3e-button>
+    </div>
+  {:else if visibleColumns.length === 0 && (embedded || (dimension !== 'parent' && dimension !== 'tag'))}
     <div class="empty-state">
       <Icon name="viewKanban" size={32} />
       <p class="empty-title">当前维度没有可显示的列</p>
@@ -801,7 +818,7 @@
             </m3e-icon-button>
           </header>
 
-          <div class="kb-col-body">
+          <div class="kb-col-body" class:long-list={col.rows.length > 50}>
             {#if col.rows.length === 0}
               <div class="kb-empty-slot">{store.taskDisplayMatches ? '没有符合筛选条件的待办' : '暂无待办'}</div>
             {:else}
@@ -810,6 +827,7 @@
                   <button
                     type="button"
                     class="kb-done-toggle"
+                    aria-expanded={row.isExpanded}
                     onclick={() => store.toggleDoneGroup(row.parentKey)}
                   >
                     <Icon name={row.isExpanded ? 'expandMore' : 'chevronRight'} size={15} />
@@ -820,35 +838,29 @@
                   {@const isAbandoned = row.task.status === 'abandoned'}
                   {@const isClosed = isDone || isAbandoned}
                   {@const isNonCompletable = Boolean(row.task.nonCompletable)}
-                  {@const expandKey = `${effectiveKeyPrefix}${col.id}:${row.task.id}`}
                   {@const noteSummary =
                     effectiveRowDisplay.visibleFields.note && row.task.note.trim().length > 0
                       ? stripMarkdownSummary(row.task.note, 72)
                       : ''}
-                  {@const showDue = row.effectiveDue !== null}
+                  {@const showDue = effectiveRowDisplay.visibleFields.due && row.effectiveDue !== null}
                   {@const showScheduled =
-                    row.task.scheduledAt !== null &&
-                    !row.effectiveDue?.fromSchedule &&
-                    (!row.effectiveDue ||
-                      row.task.scheduledAt.slice(0, 10) !== row.effectiveDue.value.slice(0, 10))}
+                    effectiveRowDisplay.visibleFields.scheduled && row.task.scheduledAt !== null &&
+                    (!showDue || !row.effectiveDue?.fromSchedule)}
                   {@const showPriority =
-                    dimension !== 'priority' && !isClosed && row.effectivePriority !== 'none'}
-                  {@const cardTags = getCardTags(row.task, col.id, dimension)}
-                  {@const visibleTags = cardTags.slice(0, 3)}
-                  {@const hiddenTagCount = Math.max(0, cardTags.length - 3)}
-                  {@const showPin = row.task.isPinned && !isClosed}
+                    effectiveRowDisplay.visibleFields.priority && !isClosed && row.effectivePriority !== 'none' &&
+                    (dimension !== 'priority' || row.effectivePriority !== col.priority)}
+                  {@const cardTags = effectiveRowDisplay.visibleFields.tags && row.task.tagIds.length
+                    ? getCardTags(row.task, col.id, dimension) : null}
+                  {@const showPin = effectiveRowDisplay.visibleFields.pin && row.task.isPinned && !isClosed}
                   {@const showFocus = row.task.isFocused && !isClosed}
-                  {@const showBreadcrumb =
-                    effectiveRowDisplay.showBreadcrumb &&
-                    row.breadcrumb.length > 0 &&
-                    dimension !== 'parent'}
+                  {@const showBreadcrumb = effectiveRowDisplay.showBreadcrumb && row.breadcrumb.length > 0}
                   {@const hasMeta =
                     showDue ||
                     showScheduled ||
                     showPriority ||
                     isAbandoned ||
                     row.hasChildren ||
-                    visibleTags.length > 0 ||
+                    cardTags?.visible.length ||
                     showPin ||
                     showFocus ||
                     showBreadcrumb}
@@ -880,9 +892,9 @@
                     ondragend={handleCardDragEnd}
                   >
                     <div class="kb-card-top">
-                      {#if isNonCompletable}
-                        <span class="kb-card-list-icon" title="持久清单（不可完成）" aria-label="持久清单">
-                          <Icon name="folder" size={16} />
+                      {#if isNonCompletable || isAbandoned}
+                        <span class="kb-card-list-icon" aria-label={isAbandoned ? '不再做' : '持久清单'}>
+                          <Icon name={isAbandoned ? 'stopCircle' : 'folder'} size={16} />
                         </span>
                       {:else}
                         <m3e-checkbox
@@ -1003,15 +1015,17 @@
                             aria-expanded={row.isExpanded}
                             onclick={(e) => {
                               e.stopPropagation();
-                              store.toggleExpand(expandKey);
+                              store.toggleExpand(row.rowKey);
                             }}
                           >
                             <Icon name={row.isExpanded ? 'expandMore' : 'chevronRight'} size={13} />
-                            <span>{row.childDone}/{row.childTotal}</span>
+                            {#if effectiveRowDisplay.visibleFields.progress}
+                              <span>{row.childDone}/{row.childTotal}</span>
+                            {/if}
                           </button>
                         {/if}
 
-                        {#each visibleTags as tag (tag.id)}
+                        {#each cardTags?.visible ?? [] as tag (tag.id)}
                           <span
                             class="meta-pill tag-pill"
                             style={tag.color ? `--tag-color: ${tag.color};` : undefined}
@@ -1021,8 +1035,8 @@
                           </span>
                         {/each}
 
-                        {#if hiddenTagCount > 0}
-                          <span class="meta-pill kb-tag-more">+{hiddenTagCount}</span>
+                        {#if cardTags?.hidden}
+                          <span class="meta-pill kb-tag-more">+{cardTags.hidden}</span>
                         {/if}
 
                         {#if showPin}
@@ -1043,15 +1057,16 @@
 
                         {#if showBreadcrumb}
                           {@const parent = row.breadcrumb[row.breadcrumb.length - 1]!}
+                          {@const path = row.breadcrumb.map((b) => b.title).join(' / ')}
                           <span
                             class="meta-pill kb-crumb-pill"
-                            title={row.breadcrumb.map((b) => b.title).join(' / ')}
+                            title={path}
                           >
                             <span class="kb-crumb-icon" style:color={store.state.tasks[parent.id]?.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}>
                               <Icon name="folder" size={11} />
                             </span>
                             <span class="kb-crumb-text">
-                              {row.breadcrumb.map((b) => b.title).join(' / ')}
+                              {path}
                             </span>
                           </span>
                         {/if}
@@ -1065,16 +1080,18 @@
 
           <footer class="kb-col-foot">
             {#if addingColId === col.id}
+              {@const defaults = col.createDefaults}
               <QuickAdd
                 compact
                 autofocus
-                parentId={col.createDefaults.parentId ?? null}
-                status={col.createDefaults.status ?? 'active'}
-                tagIds={col.createDefaults.tagIds ?? []}
-                defaultPriority={col.createDefaults.priority ?? 'inherit'}
-                defaultDueAt={col.createDefaults.dueAt ?? null}
-                defaultFocused={Boolean(col.createDefaults.isFocused)}
-                expandParentKey={col.createDefaults.parentId ?? undefined}
+                parentId={defaults.parentId ?? contextDefaults?.parentId ?? null}
+                status={contextDefaults?.status ?? defaults.status ?? 'active'}
+                tagIds={contextDefaults?.tagIds ? [...new Set([...contextDefaults.tagIds, ...(defaults.tagIds ?? [])])] : defaults.tagIds ?? []}
+                defaultPriority={defaults.priority ?? contextDefaults?.priority ?? 'inherit'}
+                defaultDueAt={defaults.dueAt ?? contextDefaults?.dueAt ?? null}
+                defaultFocused={Boolean(contextDefaults?.isFocused ?? defaults.isFocused)}
+                defaultPinned={Boolean(contextDefaults?.isPinned)}
+                expandParentKey={defaults.parentId ?? contextDefaults?.parentId ?? undefined}
                 placeholder={`添加到「${col.title}」，回车继续…`}
                 onCancel={() => (addingColId = null)}
               />
@@ -1282,6 +1299,12 @@
 </m3e-dialog>
 
 <style>
+  .long-list > .kb-card:not(.drop-before, .drop-after, .is-touch-dragging) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 76px;
+    flex-shrink: 0;
+  }
+
   .kb-card-check {
     --_status-color: var(--task-icon-color, var(--md-sys-color-on-surface-variant));
     --m3e-checkbox-unselected-outline-color: var(--_status-color);

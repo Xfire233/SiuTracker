@@ -7,6 +7,7 @@ import {
   buildCustomPageFromTemplate,
   compareDue,
   completeAllChildren,
+  countOutlineNodes,
   countTasksByStatus,
   createEmptyState,
   createDefaultViewConfig,
@@ -37,6 +38,7 @@ import {
   resolveSectionSource,
   resolveEffectivePriority,
   restoreTask,
+  setTaskAbandoned,
   softDeleteTask,
   toggleTaskDone,
   triageInboxTask,
@@ -44,6 +46,7 @@ import {
   updateTask,
   type AppSnapshot,
   type AppState,
+  type OutlineNode,
   type ProjectedTaskRow,
 } from '../index';
 
@@ -183,6 +186,59 @@ describe('due time fallback, clearDue, and pure-date semantics', () => {
 });
 
 describe('tree completion, pin persistence, auto-sort boundary, and inbox triage', () => {
+  it('keeps child scope consistent even with a stale destination, and refuses ID collisions', () => {
+    const id = makeIdGen();
+    const parent = addTask(createEmptyState(), id, { title: 'Inbox', status: 'inbox' });
+    const child = addTask(parent.state, id, {
+      title: 'Child', parentId: parent.id, status: 'active', scheduledEndAt: TODAY,
+      scheduledHasTime: true, dueAt: TODAY, dueHasTime: true, clearDue: true,
+    });
+    expect(child.state.tasks[child.id]).toMatchObject({
+      status: 'inbox', scheduledEndAt: null, scheduledHasTime: false, dueAt: null, dueHasTime: false,
+    });
+    const collision = createTask(child.state, { title: 'Overwrite', parentId: child.id }, NOW, TODAY, () => parent.id);
+    expect(collision.task).toBeNull();
+    expect(collision.state).toBe(child.state);
+    const closed = toggleTaskDone(child.state, child.id, NOW).state;
+    const list = updateTask(closed, child.id, { nonCompletable: true }, NOW, TODAY);
+    expect(list.tasks[child.id]).toMatchObject({ status: 'inbox', completedAt: null, isList: true });
+  });
+
+  it('moves a pin before another list’s pin and restores a trashed branch into its new scope', () => {
+    const id = makeIdGen();
+    const inbox = addTask(createEmptyState(), id, { title: 'Inbox', status: 'inbox' });
+    const pin = addTask(inbox.state, id, { title: 'Pin', parentId: inbox.id, isPinned: true });
+    const branch = addTask(pin.state, id, { title: 'Branch', status: 'active', isPinned: true });
+    const child = addTask(branch.state, id, { title: 'Child', parentId: branch.id });
+    const leaf = addTask(child.state, id, { title: 'Leaf', parentId: child.id });
+    const retired = addTask(leaf.state, id, { title: 'Dropped', parentId: child.id, status: 'abandoned' });
+    const deleted = softDeleteTask(retired.state, child.id, NOW);
+    const moved = moveTask(deleted, branch.id, inbox.id, { beforeId: pin.id }, NOW);
+    expect(moved.ok).toBe(true);
+    if (!moved.ok) return;
+    expect(moved.state.tasks[branch.id]!.pinnedOrder!).toBeLessThan(moved.state.tasks[pin.id]!.pinnedOrder!);
+    expect(moved.state.tasks[child.id]).toBe(deleted.tasks[child.id]);
+    const restored = restoreTask(moved.state, child.id, NOW);
+    expect(restored.tasks[child.id]).toMatchObject({ parentId: branch.id, status: 'inbox' });
+    expect(restored.tasks[leaf.id]!.status).toBe('inbox');
+    expect(restored.tasks[retired.id]).toMatchObject({ status: 'abandoned', abandonedAt: NOW });
+    const reopened = setTaskAbandoned(restored, retired.id, false, NOW);
+    expect(reopened.state.tasks[retired.id]).toMatchObject({ status: 'inbox', abandonedAt: null });
+  });
+
+  it('does not file an item with a stale tag, into another inbox list, or from outside the inbox', () => {
+    const id = makeIdGen();
+    const tag = createTag(createEmptyState(), 'Work', null, NOW, id);
+    const one = addTask(tag.state, id, { title: 'One', status: 'inbox' });
+    const two = addTask(one.state, id, { title: 'Two', status: 'inbox' });
+    const active = addTask(two.state, id, { title: 'Filed', status: 'active' });
+    const state = deleteTag(active.state, tag.tag!.id, NOW);
+    const missing = { ok: false, reason: 'NOT_FOUND' };
+    expect(triageInboxTask(state, one.id, { parentId: active.id, addTagId: tag.tag!.id }, NOW, TODAY)).toEqual(missing);
+    expect(triageInboxTask(state, one.id, { parentId: two.id }, NOW, TODAY)).toEqual(missing);
+    expect(triageInboxTask(state, active.id, { parentId: null }, NOW, TODAY)).toEqual(missing);
+  });
+
   it('keeps parent/child completion independent, flags last done child, and supports completeAllChildren', () => {
     const id = makeIdGen();
     let s = createEmptyState();
@@ -358,6 +414,11 @@ describe('projections: collapsed pruning, context-only done parent, focus, tags,
     expect(taskIds(rows)).toEqual([todayF.id, oldF.id]);
     expect((rows[1] as ProjectedTaskRow).isCarriedFocus).toBe(true);
 
+    const filtered = clearFocus(s, 'all', TODAY, NOW, (task) => task.id === todayF.id);
+    expect(filtered.tasks[todayF.id]!.isFocused).toBe(false);
+    expect(filtered.tasks[oldF.id]).toBe(s.tasks[oldF.id]);
+    expect(clearFocus(s, 'carried', TODAY, NOW, (task) => task.id === todayF.id)).toBe(s);
+
     const afterCarried = clearFocus(s, 'carried', TODAY, NOW);
     expect(afterCarried.tasks[oldF.id]!.isFocused).toBe(false);
     expect(afterCarried.tasks[todayF.id]!.isFocused).toBe(true);
@@ -403,6 +464,36 @@ describe('projections: collapsed pruning, context-only done parent, focus, tags,
     s = emptyTrash(s);
     expect(Object.keys(s.tasks)).toHaveLength(0);
   });
+
+  it('respects contiguous deletion groups when a timestamp occurs twice on the same path', () => {
+    const id = makeIdGen();
+    const root = addTask(createEmptyState(), id, { title: 'Root' });
+    const branch = addTask(root.state, id, { title: 'Branch', parentId: root.id });
+    const leaf = addTask(branch.state, id, { title: 'Leaf', parentId: branch.id });
+    const first = softDeleteTask(leaf.state, leaf.id, NOW);
+    const second = softDeleteTask(first, branch.id, '2026-12-10T09:01:00.000Z');
+    const trash = softDeleteTask(second, root.id, NOW);
+    const restored = restoreTask(trash, root.id, NOW);
+    expect(restored.tasks[root.id]!.deletedAt).toBeNull();
+    expect(restored.tasks[leaf.id]).toBe(trash.tasks[leaf.id]);
+    const purged = purgeTask(trash, root.id);
+    expect(purged.tasks[root.id]).toBeUndefined();
+    expect(purged.tasks[branch.id]!.parentId).toBeNull();
+    expect(purged.tasks[leaf.id]).toBe(trash.tasks[leaf.id]);
+    expect(createUndoEntry('Purge', trash, purged, id)).toBeNull();
+  });
+
+  it('detaches a live child introduced by sync instead of losing it when trash is cleared', () => {
+    const id = makeIdGen();
+    const parent = addTask(createEmptyState(), id, { title: 'Parent' });
+    const child = addTask(parent.state, id, { title: 'Live', parentId: parent.id });
+    const deleted = softDeleteTask(child.state, parent.id, NOW);
+    const mixed = { ...deleted, tasks: { ...deleted.tasks, [child.id]: child.state.tasks[child.id]! } };
+    for (const state of [emptyTrash(mixed), purgeTask(mixed, parent.id)]) {
+      expect(state.tasks[parent.id]).toBeUndefined();
+      expect(state.tasks[child.id]).toMatchObject({ parentId: null, title: 'Live', deletedAt: null });
+    }
+  });
 });
 
 describe('outline paste parser, conflict-safe undo, and versioned backup', () => {
@@ -429,6 +520,35 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
     expect(state.tasks[createdIds[1]!]!.status).toBe('done');
   });
 
+  it('ignores empty list markers and inserts deep outlines without recursive stack limits', () => {
+    expect(parseOutlineText('- [ ]\n  - [x]\n1. Only real item')).toBeNull();
+    let node: OutlineNode = { title: 'Leaf', done: false, children: [] };
+    const depth = 12_000;
+    for (let i = 1; i < depth; i++) node = { title: `Level ${i}`, done: false, children: [node] };
+    expect(countOutlineNodes([node])).toBe(depth);
+    const result = createTasksFromOutline(createEmptyState(), [node], { status: 'inbox' }, NOW, TODAY, makeIdGen());
+    expect(result.createdIds).toHaveLength(depth);
+    expect(result.state.tasks[result.createdIds[depth - 1]!]).toMatchObject({
+      parentId: result.createdIds[depth - 2], title: 'Leaf', status: 'inbox',
+    });
+  });
+
+  it('keeps pasted roots ordered after existing siblings and rolls back a duplicate generated ID', () => {
+    const id = makeIdGen();
+    const existing = addTask(createEmptyState(), id, { title: 'Before', isFocused: true, isPinned: true });
+    const nodes = parseOutlineText('A\n  [x] Child\nB')!;
+    const result = createTasksFromOutline(existing.state, nodes, { isPinned: true, isFocused: true }, NOW, TODAY, id);
+    const [a, child, b] = result.createdIds.map((key) => result.state.tasks[key]!);
+    expect(a).toMatchObject({ title: 'A', isList: true });
+    expect(child).toMatchObject({ parentId: a!.id, isPinned: false, isFocused: false, status: 'done' });
+    expect(a!.order).toBeGreaterThan(existing.state.tasks[existing.id]!.order);
+    expect(b!.pinnedOrder!).toBeGreaterThan(a!.pinnedOrder!);
+    expect(b!.focusOrder!).toBeGreaterThan(a!.focusOrder!);
+    const duplicate = createTasksFromOutline(existing.state, nodes, {}, NOW, TODAY, () => 'repeat');
+    expect(duplicate.createdIds).toEqual([]);
+    expect(duplicate.state).toBe(existing.state);
+  });
+
   it('reverts changes when revs match and returns CONFLICT when record diverged', () => {
     const id = makeIdGen();
     const s0 = createEmptyState();
@@ -443,6 +563,83 @@ describe('outline paste parser, conflict-safe undo, and versioned backup', () =>
 
     const s3 = updateTask(s2, created.id, { title: 'Edited again' }, NOW, TODAY);
     expect(applyUndo(s3, entry, NOW)).toEqual({ ok: false, reason: 'CONFLICT' });
+  });
+
+  it('allows successive local undos without rolling back rev or accepting same-rev remote edits', () => {
+    const id = makeIdGen();
+    const created = addTask(createEmptyState(), id, { title: 'Initial' });
+    const one = updateTask(created.state, created.id, { title: 'First' }, NOW, TODAY);
+    const two = updateTask(one, created.id, { title: 'Second' }, NOW, TODAY);
+    const undoFirst = createUndoEntry('First', created.state, one, id)!;
+    const undoSecond = createUndoEntry('Second', one, two, id)!;
+    const remote = { ...two.tasks[created.id]!, note: 'Concurrent edit' };
+    expect(applyUndo({ ...two, tasks: { [created.id]: remote } }, undoSecond, NOW).ok).toBe(false);
+    const first = applyUndo(two, undoSecond, NOW);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const final = applyUndo(first.state, undoFirst, '2026-12-10T09:02:00.000Z');
+    expect(final.ok).toBe(true);
+    if (!final.ok) return;
+    expect(final.state.tasks[created.id]!.title).toBe('Initial');
+    expect(final.state.tasks[created.id]!.rev).toBeGreaterThan(first.state.tasks[created.id]!.rev);
+  });
+
+  it('refuses inverses that would orphan newer tasks, restore under a deleted parent or form a cycle', () => {
+    const id = makeIdGen();
+    const empty = createEmptyState();
+    const parent = addTask(empty, id, { title: 'Parent', isList: true, status: 'active' });
+    const child = addTask(parent.state, id, { title: 'Child', isList: true, parentId: parent.id });
+    const createParent = createUndoEntry('Parent', empty, parent.state, id)!;
+    expect(applyUndo(child.state, createParent, NOW).ok).toBe(false);
+    const out = moveTask(child.state, child.id, null, {}, NOW);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    const undo = createUndoEntry('Move', child.state, out.state, id)!;
+    const deleted = softDeleteTask(out.state, parent.id, NOW);
+    expect(applyUndo(deleted, undo, NOW).ok).toBe(false);
+    const inverted = moveTask(out.state, parent.id, child.id, {}, NOW);
+    expect(inverted.ok).toBe(true);
+    if (inverted.ok) expect(applyUndo(inverted.state, undo, NOW).ok).toBe(false);
+  });
+
+  it('checks tag references and normalized name reuse before undoing tag lifecycle changes', () => {
+    const id = makeIdGen();
+    const empty = createEmptyState();
+    const tag = createTag(empty, '# #Work', null, NOW, id);
+    const tagId = tag.tag!.id;
+    expect(createTag(tag.state, 'work', null, NOW, id).tag?.id).toBe(tagId);
+    expect(createTag(tag.state, 'Other', null, NOW, () => tagId).tag).toBeNull();
+    const item = addTask(tag.state, id, { title: 'Task', tagIds: [tagId] });
+    expect(applyUndo(item.state, createUndoEntry('Tag', empty, tag.state, id)!, NOW).ok).toBe(false);
+    const deleted = deleteTag(item.state, tagId, NOW);
+    const undoDelete = createUndoEntry('Delete', item.state, deleted, id)!;
+    const reused = createTag(deleted, 'WORK', null, NOW, id);
+    expect(applyUndo(reused.state, undoDelete, NOW).ok).toBe(false);
+    const restored = applyUndo(updateViewConfig(deleted, { theme: 'dark' }), undoDelete, NOW);
+    expect(restored.ok).toBe(true);
+    if (restored.ok) {
+      expect(restored.state.tasks[item.id]!.tagIds).toEqual([tagId]);
+      expect(restored.state.viewConfig.theme).toBe('dark');
+    }
+  });
+
+  it('allows equivalent rehydrated config but rejects changed config when undoing triage', () => {
+    const id = makeIdGen();
+    const target = addTask(createEmptyState(), id, { title: 'Filed', status: 'active' });
+    const item = addTask(target.state, id, { title: 'Inbox', status: 'inbox' });
+    const filed = triageInboxTask(item.state, item.id, { parentId: target.id }, NOW, TODAY);
+    expect(filed.ok).toBe(true);
+    if (!filed.ok) return;
+    const undo = createUndoEntry('File', item.state, filed.state, id)!;
+    const current = updateViewConfig(filed.state, { theme: 'dark' });
+    const reverted = applyUndo(current, undo, NOW);
+    expect(reverted.ok).toBe(true);
+    if (reverted.ok) {
+      expect(reverted.state.tasks[item.id]).toMatchObject({ status: 'inbox', parentId: null });
+      expect(reverted.state.viewConfig.recentTargets).toEqual([]);
+      expect(reverted.state.viewConfig.theme).toBe('dark');
+    }
+    expect(applyUndo(updateViewConfig(current, { recentTargets: [] }), undo, NOW).ok).toBe(false);
   });
 
   it('exports, previews, and restores snapshots while rejecting invalid or newer schema versions', () => {

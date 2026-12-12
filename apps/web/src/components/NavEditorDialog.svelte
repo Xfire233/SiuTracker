@@ -10,7 +10,7 @@
   import { generateId, store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
 
-  let tab = $state<'desktop' | 'mobile' | 'menu'>('desktop');
+  let tab = $state<'desktop' | 'mobile' | 'menu'>(window.innerWidth <= 760 ? 'mobile' : 'desktop');
   let targetGroupId = $state('group-views');
   let newGroupTitle = $state('');
   let addKind = $state<'builtin' | 'action' | 'page' | 'tag' | 'task'>('builtin');
@@ -22,8 +22,8 @@
   const BUILTIN_IDS = Object.keys(BUILTIN_VIEW_META) as BuiltinViewId[];
 
   let activeTasks = $derived(
-    Object.values(store.state.tasks)
-      .filter((t) => t.deletedAt === null && Boolean(t.isList || t.nonCompletable))
+    addKind !== 'task' ? [] : Object.values(store.state.tasks)
+      .filter((t) => t.deletedAt === null)
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)),
   );
 
@@ -31,10 +31,10 @@
     if (!store.viewConfig.menu.some((g) => g.id === targetGroupId) && store.viewConfig.menu[0]) {
       targetGroupId = store.viewConfig.menu[0].id;
     }
-    if (!pickedPageId && store.viewConfig.customPages[0]) {
+    if (addKind === 'page' && !store.viewConfig.customPages.some((page) => page.id === pickedPageId) && store.viewConfig.customPages[0]) {
       pickedPageId = store.viewConfig.customPages[0].id;
     }
-    if (!pickedTagId && store.tags[0]) {
+    if (addKind === 'tag' && !store.tags.some((tag) => tag.id === pickedTagId) && store.tags[0]) {
       pickedTagId = store.tags[0].id;
     }
     if ((!pickedTaskId || !activeTasks.some((t) => t.id === pickedTaskId)) && activeTasks[0]) {
@@ -51,15 +51,22 @@
     }
     if (addKind === 'page') {
       const page = store.viewConfig.customPages.find((p) => p.id === pickedPageId);
-      return page ? { id: generateId(), kind: 'custom-page', pageId: page.id, label: page.title } : null;
+      return page ? { id: generateId(), kind: 'custom-page', pageId: page.id } : null;
     }
     if (addKind === 'tag') {
       const tag = store.tags.find((t) => t.id === pickedTagId);
-      return tag ? { id: generateId(), kind: 'tag', tagId: tag.id, label: tag.name } : null;
+      return tag ? { id: generateId(), kind: 'tag', tagId: tag.id } : null;
     }
     const task = activeTasks.find((t) => t.id === pickedTaskId);
-    return task ? { id: generateId(), kind: 'task', taskId: task.id, label: task.title } : null;
+    return task ? { id: generateId(), kind: 'task', taskId: task.id } : null;
   }
+
+  let missingTarget = $derived(
+    addKind === 'page' && !store.viewConfig.customPages.length ? '请先从菜单新建页面'
+      : addKind === 'tag' && !store.tags.length ? '请先新建标签'
+      : addKind === 'task' && !activeTasks.length ? '请先添加待办或清单'
+      : tab === 'menu' && !store.viewConfig.menu.length ? '请先添加菜单分组' : '',
+  );
 
   function addEntry(): void {
     const entry = buildEntry();
@@ -285,7 +292,8 @@
       {/if}
 
       <div>
-        <m3e-button variant="filled" size="small" onclick={addEntry}>
+        {#if missingTarget}<p role="status" class="setting-desc">{missingTarget}</p>{/if}
+        <m3e-button variant="filled" size="small" disabled={Boolean(missingTarget)} onclick={addEntry}>
           <Icon slot="icon" name="add" size={18} />
           添加到{tab === 'desktop' ? '桌面侧栏' : tab === 'mobile' ? '移动底栏' : '「更多」菜单'}
         </m3e-button>

@@ -56,6 +56,28 @@ function makeIdGen(prefix = 'w') {
   return () => `${prefix}-${++n}`;
 }
 
+describe('Restored navigation and scoped pages', () => {
+  it('keeps the recovery slot usable even if another entry reused its ID', () => {
+    const collision = { id: 'nav-menu', kind: 'builtin-view', view: 'inbox' };
+    const config = normalizeViewConfig({ nav: { mobile: [collision], desktop: [collision, { id: 'nav-menu', kind: 'persistent-menu' }] } });
+    for (const entries of [config.nav.mobile, config.nav.desktop]) {
+      expect(entries.map((e) => e.kind)).toEqual(['persistent-menu']);
+    }
+  });
+
+  it('keeps a missing list reference out of the full task library and removes duplicate keys', () => {
+    const section = { id: 's1', source: { kind: 'parent' }, filter: { query: 4, priorities: ['high', 'inherit'], tagIds: 'bad' } };
+    const page = { id: 'p1', sections: [section, section] };
+    const config = normalizeViewConfig({ customPages: [page, page], defaultSort: 'constructor' });
+    expect(config.defaultSort).toBe('manual');
+    expect(config.customPages).toHaveLength(1);
+    const sections = config.customPages[0]!.sections;
+    expect(sections).toHaveLength(1);
+    expect(resolveSectionSource(sections[0]!.source, createEmptyState()).status).toBe('deleted');
+    expect(sections[0]!.filter).toEqual({ priorities: ['high'] });
+  });
+});
+
 function buildCompositeScenario() {
   const id = makeIdGen();
   let state: AppState = createEmptyState();

@@ -1,5 +1,5 @@
 import { resolveEffectivePriority } from './priority';
-import { buildTreeIndex, makeTaskRow, sortUndoneSiblings } from './project';
+import { buildTreeIndex, makeTaskRow, sortUndoneSiblings, type TreeIndex } from './project';
 import { addMonthsClamped } from './recurrence';
 import {
   addDaysYmd,
@@ -27,6 +27,7 @@ import type {
 } from './types';
 
 export interface ProjectCalendarOptions {
+  index?: TreeIndex;
   mode: CalendarMode;
   anchorYmd: string;
   todayYmd: string;
@@ -59,12 +60,12 @@ function buildRange(mode: CalendarMode, anchorYmd: string, agendaDays: number): 
     const rangeLabel =
       sp.month === end.month
         ? `${sp.year}年${sp.month}月${sp.day}日 – ${end.day}日`
-        : `${sp.year}年${sp.month}月${sp.day}日 – ${end.month}月${end.day}日`;
+        : `${sp.year}年${sp.month}月${sp.day}日 – ${sp.year !== end.year ? `${end.year}年` : ''}${end.month}月${end.day}日`;
     return { dates, currentMonth: parsed.month, rangeLabel };
   }
 
   if (mode === 'agenda') {
-    const count = Math.max(1, agendaDays);
+    const count = Number.isFinite(agendaDays) ? Math.max(1, Math.trunc(agendaDays)) : 14;
     const dates = Array.from({ length: count }, (_, i) => addDaysYmd(anchorYmd, i));
     const end = parseYmd(dates[dates.length - 1]!)!;
     return {
@@ -89,42 +90,52 @@ function buildRange(mode: CalendarMode, anchorYmd: string, agendaDays: number): 
   };
 }
 
-export function shiftCalendarAnchor(anchorYmd: string, mode: CalendarMode, direction: -1 | 1): string {
+export function shiftCalendarAnchor(anchorYmd: string, mode: CalendarMode, direction: -1 | 1, agendaDays = 14): string {
   if (mode === 'month') return addMonthsClamped(anchorYmd, direction, 1);
   if (mode === 'week') return addDaysYmd(anchorYmd, direction * 7);
-  if (mode === 'agenda') return addDaysYmd(anchorYmd, direction * 14);
+  if (mode === 'agenda') {
+    const count = Number.isFinite(agendaDays) ? Math.max(1, Math.trunc(agendaDays)) : 14;
+    return addDaysYmd(anchorYmd, direction * count);
+  }
   return addDaysYmd(anchorYmd, direction);
 }
 
-export function projectCalendar(state: AppState, options: ProjectCalendarOptions): CalendarProjection {
+export function projectCalendar(
+  state: AppState,
+  options: ProjectCalendarOptions,
+): CalendarProjection & { unscheduledCount: number } {
+  const index = options.index ?? buildTreeIndex(state.tasks);
+  const anchorYmd = parseYmd(options.anchorYmd) ? options.anchorYmd.slice(0, 10) : options.todayYmd;
   const { dates, currentMonth, rangeLabel } = buildRange(
     options.mode,
-    options.anchorYmd,
+    anchorYmd,
     options.agendaDays ?? 14,
   );
   const entriesByDate = new Map<string, CalendarEntry[]>();
   for (const ymd of dates) entriesByDate.set(ymd, []);
 
-  const unscheduledTasks = [];
-  for (const task of Object.values(state.tasks)) {
-    if (task.deletedAt !== null || task.status === 'inbox') continue;
-    if (!options.showCompleted && isTaskClosed(task.status)) continue;
-    if (options.matchesTask && !options.matchesTask(task)) continue;
-
-    const prio = resolveEffectivePriority(task.id, state.tasks);
-    const effectiveDue = resolveDue(task);
-    const overdue = !isTaskClosed(task.status) && isDueOverdue(effectiveDue, options.todayYmd, options.nowLocalIso);
+  const unscheduledTasks: Task[] = [];
+  for (const task of index.liveTasks) {
+    const closed = isTaskClosed(task.status);
+    if (task.status === 'inbox' || (closed && (!options.showCompleted || index.inboxIds.has(task.id)))) continue;
 
     const schedYmd = task.scheduledAt ? task.scheduledAt.slice(0, 10) : null;
     const explicitDueYmd = task.dueAt ? task.dueAt.slice(0, 10) : null;
 
     if (schedYmd === null && explicitDueYmd === null) {
-      if (!isTaskClosed(task.status)) unscheduledTasks.push(task);
+      if (!closed && (!options.matchesTask || options.matchesTask(task))) unscheduledTasks.push(task);
       continue;
     }
 
     const primaryYmd = schedYmd ?? explicitDueYmd!;
     const primaryBucket = entriesByDate.get(primaryYmd);
+    const dueBucket = schedYmd && explicitDueYmd && explicitDueYmd !== schedYmd
+      ? entriesByDate.get(explicitDueYmd) : undefined;
+    if (!primaryBucket && !dueBucket) continue;
+    if (options.matchesTask && !options.matchesTask(task)) continue;
+    const prio = resolveEffectivePriority(task.id, state.tasks, index.priorityMemo);
+    const effectiveDue = resolveDue(task);
+    const overdue = !closed && isDueOverdue(effectiveDue, options.todayYmd, options.nowLocalIso);
     if (primaryBucket) {
       const hasTime = schedYmd !== null ? task.scheduledHasTime : task.dueHasTime;
       const startVal = schedYmd !== null ? task.scheduledAt : task.dueAt;
@@ -145,24 +156,21 @@ export function projectCalendar(state: AppState, options: ProjectCalendarOptions
     }
 
     // When both scheduledAt and explicit dueAt exist on distinct days, pin a due-marker on dueAt day.
-    if (schedYmd !== null && explicitDueYmd !== null && explicitDueYmd !== schedYmd) {
-      const dueBucket = entriesByDate.get(explicitDueYmd);
-      if (dueBucket) {
-        dueBucket.push({
-          key: `due:${task.id}:${explicitDueYmd}`,
-          task,
-          dateYmd: explicitDueYmd,
-          kind: 'due-marker',
-          hasTime: task.dueHasTime,
-          timeLabel: extractTimeHm(task.dueAt, task.dueHasTime),
-          endTimeLabel: null,
-          overdue,
-          effectivePriority: prio.value,
-          priorityInherited: prio.inherited,
-          effectiveDue,
-          sameDayExplicitDue: false,
-        });
-      }
+    if (dueBucket && explicitDueYmd) {
+      dueBucket.push({
+        key: `due:${task.id}:${explicitDueYmd}`,
+        task,
+        dateYmd: explicitDueYmd,
+        kind: 'due-marker',
+        hasTime: task.dueHasTime,
+        timeLabel: extractTimeHm(task.dueAt, task.dueHasTime),
+        endTimeLabel: null,
+        overdue,
+        effectivePriority: prio.value,
+        priorityInherited: prio.inherited,
+        effectiveDue,
+        sameDayExplicitDue: false,
+      });
     }
   }
 
@@ -192,30 +200,21 @@ export function projectCalendar(state: AppState, options: ProjectCalendarOptions
     };
   });
 
-  const index = buildTreeIndex(state.tasks);
-  const unscheduled = sortUndoneSiblings(unscheduledTasks, state.viewConfig.defaultSort, state.tasks).map(
-    (task) =>
-      makeTaskRow(
-        task,
-        'cal-unsched:',
-        0,
-        false,
-        false,
-        true,
-        state.viewConfig.defaultSort,
-        index,
-        state.tasks,
-        options.todayYmd,
-        options.nowLocalIso,
-      ),
-  );
+  // The closed sidebar only displays its count. Avoid sorting and projecting
+  // the entire undated backlog on each change of month or filter.
+  let unscheduled: CalendarProjection['unscheduled'] | undefined;
 
   return {
     mode: options.mode,
-    anchorYmd: options.anchorYmd,
+    anchorYmd,
     rangeLabel,
     days,
-    unscheduled,
+    unscheduledCount: unscheduledTasks.length,
+    get unscheduled() {
+      return unscheduled ??= sortUndoneSiblings(unscheduledTasks, state.viewConfig.defaultSort, state.tasks, index)
+        .map((task) => makeTaskRow(task, 'cal-unsched:', 0, false, false, true, state.viewConfig.defaultSort,
+          index, state.tasks, options.todayYmd, options.nowLocalIso, true));
+    },
   };
 }
 
@@ -232,9 +231,10 @@ export function rescheduleCalendarEntry(
   todayYmd: string,
 ): AppState {
   const task = state.tasks[taskId];
-  if (!task || task.deletedAt !== null) return state;
+  if (!task || task.deletedAt !== null || targetYmd.length !== 10 || !parseYmd(targetYmd)) return state;
 
   if (entryKind === 'due-marker') {
+    if (!task.dueAt || !task.scheduledAt || task.dueAt.slice(0, 10) === targetYmd) return state;
     const timeHm = extractTimeHm(task.dueAt, task.dueHasTime);
     return updateTask(
       state,
@@ -262,10 +262,14 @@ export function rescheduleCalendarEntry(
     );
   }
 
+  // A due-only primary has not yet been scheduled. Dropping it back on its
+  // own day must not create a schedule or bump the revision.
+  if (task.dueAt?.slice(0, 10) === targetYmd) return state;
+  const timeHm = extractTimeHm(task.dueAt, task.dueHasTime);
   return updateTask(
     state,
     task.id,
-    { scheduledAt: targetYmd, scheduledEndAt: null, scheduledHasTime: false },
+    { scheduledAt: combineDateAndTime(targetYmd, timeHm), scheduledEndAt: null, scheduledHasTime: timeHm !== null },
     now,
     todayYmd,
   );

@@ -34,7 +34,7 @@
   let canShowInlineChildAdd = $derived(allowInlineChildAdd ?? (!boardColumnId && context !== 'focus'));
 
   let trailingChildAddParents = $derived.by(() => {
-    const out: ParentAddTarget[][] = rows.map(() => []);
+    const out: ParentAddTarget[][] = [];
     if (!canShowInlineChildAdd || store.selectionMode || rows.length === 0) return out;
     const stack: ParentAddTarget[] = [];
     for (let i = 0; i < rows.length; i++) {
@@ -51,23 +51,24 @@
         ) {
           continue;
         }
-        out[i]!.push(parent);
+        (out[i] ??= []).push(parent);
       }
     }
     return out;
   });
 </script>
 
-<div class="tree-list" role="list">
+<div class="tree-list" class:long-list={rows.length > 50}>
   {#each rows as row, i (row.rowKey)}
     {#if row.kind === 'done-toggle'}
       <div class="done-toggle-row" style={`--depth: ${row.depth};`}>
         <m3e-button
           variant="text"
           size="extra-small"
+          aria-expanded={row.isExpanded}
           onclick={() => store.toggleDoneGroup(row.parentKey)}
         >
-          <Icon slot="icon" name={row.isExpanded ? 'expandMore' : 'chevronRight'} size={16} />
+          <Icon slot="icon" name="chevronRight" class="disclosure-icon" size={16} />
           已完成 ({row.count})
         </m3e-button>
       </div>

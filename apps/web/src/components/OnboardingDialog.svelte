@@ -21,7 +21,7 @@
       icon: 'inbox',
       title: '随时记下，有空再整理',
       body: '点底栏「新建」会从底部弹出输入框，单手就能写。暂时不想分类的先放「收集箱」，点右下角「开始整理」逐条放好。',
-      hints: ['@明天 !高 #标签', '多行粘贴自动拆条'],
+      hints: ['@明天 !高 #标签', '多行粘贴可选拆分'],
     },
     {
       icon: 'star',
@@ -39,24 +39,18 @@
 
   let stepIndex = $state(0);
 
-  $effect(() => {
-    if (store.onboardingOpen) {
-      stepIndex = 0;
-    }
-  });
-
   let currentStep = $derived(STEPS[stepIndex] ?? STEPS[0]!);
   let isLastStep = $derived(stepIndex >= STEPS.length - 1);
 </script>
 
 <m3e-dialog
   class="onboarding-dialog"
-  open={store.onboardingOpen}
+  open
   onclosed={() => store.dismissOnboarding()}
 >
   <span slot="header">欢迎使用 SiuTracker</span>
 
-  <div class="onboarding-body">
+  <div class="onboarding-body" aria-live="polite" aria-atomic="true">
     <div class="onboarding-hero">
       <div class="onboarding-icon-badge">
         <Icon name={currentStep.icon} size={28} />
@@ -85,12 +79,12 @@
       跳过
     </m3e-button>
     {#if stepIndex > 0}
-      <m3e-button variant="text" onclick={() => (stepIndex -= 1)}>上一步</m3e-button>
+      <m3e-button variant="text" onclick={() => { if (stepIndex > 0) stepIndex -= 1; }}>上一步</m3e-button>
     {/if}
     {#if isLastStep}
       <m3e-button variant="filled" onclick={() => store.dismissOnboarding()}>开始使用</m3e-button>
     {:else}
-      <m3e-button variant="filled" onclick={() => (stepIndex += 1)}>下一步</m3e-button>
+      <m3e-button variant="filled" onclick={() => { if (!isLastStep) stepIndex += 1; }}>下一步</m3e-button>
     {/if}
   </div>
 </m3e-dialog>

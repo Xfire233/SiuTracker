@@ -1,4 +1,4 @@
-<script lang="ts">
+<script module lang="ts">
   import autoAwesome from '@ktibow/iconset-material-symbols/auto-awesome-rounded';
   import gridView from '@ktibow/iconset-material-symbols/grid-view-rounded';
   import helpOutline from '@ktibow/iconset-material-symbols/help-outline-rounded';
@@ -11,6 +11,9 @@
   } as const;
 
   type ExtraIconName = keyof typeof EXTRA_GLYPHS;
+</script>
+
+<script lang="ts">
 
   interface Props {
     name: IconName | ExtraIconName;

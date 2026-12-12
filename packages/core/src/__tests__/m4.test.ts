@@ -10,6 +10,7 @@ import {
   createTask,
   createUndoEntry,
   executeAiTool,
+  extractProviderText,
   readRemoteVaultSnapshot,
   recomputeProposal,
   runAiScenario,
@@ -115,6 +116,24 @@ describe('M4 Proposal engine, invariants, staleness, and undo', () => {
     }
   });
 
+  it('rejects schedules that invalidate backups, including an end inherited from a previous date', () => {
+    const state = updateTask(makeSampleState(), 't-child', {
+      scheduledAt: TODAY, scheduledEndAt: '2026-12-11',
+    }, NOW_ISO, TODAY);
+    const ctx = { nowIso: NOW_ISO, todayYmd: TODAY, nowLocalIso: NOW_LOCAL, nextId, allowWrite: true };
+    for (const op of [
+      { op: 'create_task', title: '无效时段', scheduledAt: TODAY, scheduledEndAt: '2026-12-09' },
+      { op: 'update_task', taskId: 't-child', patch: { scheduledAt: '2026-12-12' } },
+      { op: 'triage_inbox', taskId: 't-inbox', targetParentId: null, scheduledAt: TODAY, scheduledEndAt: NOW_LOCAL },
+    ]) {
+      expect(executeAiTool(state, 'apply_changes', { operations: [op] }, ctx)).toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    }
+    const clear = executeAiTool(state, 'apply_changes', {
+      operations: [{ op: 'update_task', taskId: 't-child', patch: { scheduledAt: null } }],
+    }, ctx);
+    expect(clear).toMatchObject({ ok: true, nextState: { tasks: { 't-child': { scheduledEndAt: null } } } });
+  });
+
   it('blocks stale proposal commits and succeeds after recompute', () => {
     const initial = makeSampleState();
     const built = buildProposal(
@@ -143,6 +162,65 @@ describe('M4 Proposal engine, invariants, staleness, and undo', () => {
       expect(applied.state.tasks['t-child']?.title).toBe('写详细更新说明');
       expect(applied.state.tasks['t-child']?.isFocused).toBe(true);
     }
+  });
+
+  it('commits only the reviewed changes and preserves unrelated edits, new records, and view settings through undo', () => {
+    const initial = makeSampleState();
+    const ctx = { nowIso: NOW_ISO, todayYmd: TODAY, nextId };
+    const built = buildProposal(initial, { operations: [
+      { op: 'update_task', taskId: 't-child', patch: { isFocused: true } },
+      { op: 'create_task', title: '新待办' },
+      { op: 'create_custom_page', title: '新页面', sections: [
+        { title: '概览', presentation: 'list', source: { kind: 'all-active' } },
+      ] },
+    ] }, ctx);
+    if (!built.ok) throw new Error(built.errors.join());
+    let live = updateTask(initial, 't-urgent', { note: '同期编辑' }, NOW_ISO, TODAY);
+    live = createTask(live, { title: '同时新增' }, NOW_ISO, TODAY, nextId).state;
+    live = createTag(live, '同时新增标签', null, NOW_ISO, nextId).state;
+    live = { ...live, viewConfig: { ...live.viewConfig, defaultSort: 'priority' } };
+    const result = commitProposal(live, built.proposal);
+    if (!result.ok) throw new Error(result.message);
+    const after = result.state;
+    expect(after.tasks['t-urgent']).toBe(live.tasks['t-urgent']);
+    expect(after.tags).toBe(live.tags);
+    expect(after.viewConfig.defaultSort).toBe('priority');
+    expect(after.viewConfig.customPages[0]?.id).toBe(built.proposal.createdPageIds?.[0]);
+    expect(after.tasks[built.proposal.diffs[1]!.targetId!]?.title).toBe('新待办');
+    expect(Object.values(after.tasks).some((t) => t.title === '同时新增')).toBe(true);
+    const undo = createUndoEntry(result.undoLabel, live, after, nextId)!;
+    expect(Object.keys(undo.tasksBefore).sort()).toEqual([built.proposal.diffs[1]!.targetId, 't-child'].sort());
+    expect(applyUndo(after, undo, NOW_ISO)).toMatchObject({ ok: true, state: { viewConfig: live.viewConfig } });
+  });
+
+  it('blocks edits and additions to a subtree pending deletion, including external expectedBase apply', () => {
+    const initial = makeSampleState();
+    const ctx = { nowIso: NOW_ISO, todayYmd: TODAY, nextId, nowLocalIso: NOW_LOCAL, allowWrite: true };
+    const operations = [{ op: 'soft_delete_task' as const, taskId: 't-root' }];
+    const built = buildProposal(initial, { operations }, ctx);
+    if (!built.ok) throw new Error(built.errors.join());
+    expect(built.proposal.base.taskRevs['t-child']).toBe(initial.tasks['t-child']!.rev);
+    expect(built.proposal.warnings.join()).toContain('写更新说明');
+    for (const live of [
+      updateTask(initial, 't-child', { title: '同期修改' }, NOW_ISO, TODAY),
+      createTask(initial, { parentId: 't-root', title: '同期新增' }, NOW_ISO, TODAY, nextId).state,
+    ]) {
+      expect(commitProposal(live, built.proposal)).toMatchObject({ ok: false, reason: 'STALE' });
+      expect(executeAiTool(live, 'apply_changes', { operations, expectedBase: built.proposal.base }, ctx))
+        .toMatchObject({ ok: false, code: 'STALE' });
+    }
+  });
+
+  it('shows reminders, calendar delivery, full note changes, and newly created recurrence before confirmation', () => {
+    const note = `${'内容'.repeat(32)}结尾有改动`;
+    const result = buildProposal(makeSampleState(), { operations: [
+      { op: 'update_task', taskId: 't-root', patch: { syncToDeviceCalendar: true, reminderTime: '13:30', note } },
+      { op: 'create_task', title: '晨练', isPinned: true, scheduledAt: TODAY,
+        recurrence: { freq: 'daily', interval: 1, basis: 'scheduled', resetChildrenOnRepeat: false } },
+    ] }, { nextId, nowIso: NOW_ISO, todayYmd: TODAY });
+    if (!result.ok) throw new Error(result.errors.join());
+    expect(result.proposal.diffs[0]!.changes.map((c) => c.after)).toEqual(expect.arrayContaining([note, '13:30', '是']));
+    expect(result.proposal.diffs[1]!.changes.map((c) => c.field)).toEqual(expect.arrayContaining(['重复规则', '置顶']));
   });
 });
 
@@ -244,6 +322,31 @@ describe('M4 unified tool dispatcher (read-only default, dryRun, dateless high-p
       todayYmd: TODAY, nowLocalIso: NOW_LOCAL,
     });
     expect(JSON.parse(scenario.userMessage)).toMatchObject({ existingChildren: [{ id: 't-child', iconColor: '#C0DE75' }] });
+  });
+
+  it('fails closed for malformed write controls, unsupported updates and invalid filters', () => {
+    const state = makeSampleState();
+    const ctx = { nowIso: NOW_ISO, todayYmd: TODAY, nowLocalIso: NOW_LOCAL, nextId, allowWrite: true };
+    const operations = [{ op: 'create_task', title: '不得写入' }];
+    for (const options of [{ dryRun: 'true' }, { dryRun: null }, { dry_run: true }, { expectedbase: {} }]) {
+      expect(executeAiTool(state, 'apply_changes', { operations, ...options }, ctx))
+        .toMatchObject({ ok: false, code: 'INVALID_ARGS' });
+    }
+    for (const invalid of [
+      { op: 'create_task', title: '无效', isFocused: 'false' },
+      { op: 'move_task', taskId: 't-child', newParentTempId: 10 },
+      { op: 'update_task', taskId: 't-child', patch: { status: 'done' } },
+      { op: 'update_task', taskId: 't-child', patch: { recurrence: { freq: 'daily', interval: -1 } } },
+      { op: 'create_custom_page', title: '无效', sections: [
+        { title: '无效', source: { kind: 'focus' }, presentation: 'constructor' },
+      ] },
+    ]) {
+      expect(executeAiTool(state, 'apply_changes', { operations: [...operations, invalid] }, ctx))
+        .toMatchObject({ ok: false, code: 'VALIDATION_FAILED' });
+    }
+    expect(executeAiTool(state, 'list_tasks', { status: 'invalid' }, ctx)).toMatchObject({ ok: false, code: 'INVALID_ARGS' });
+    expect(executeAiTool(state, 'search_tasks', { statuses: ['active', 'invalid'] }, ctx)).toMatchObject({ ok: false, code: 'INVALID_ARGS' });
+    expect(executeAiTool(state, 'get_task', { taskId: 'constructor' }, ctx)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
   });
 });
 
@@ -380,6 +483,25 @@ describe('M4 minimal context, provider protocols, and secret redaction', () => {
       http: errHttp,
     });
     expect(disabled.ok).toBe(false);
+  });
+
+  it('reports malformed or empty provider responses and never interprets JSON examples in prose as actions', async () => {
+    for (const provider of ['openai-compatible', 'anthropic', 'gemini'] as const) {
+      expect(extractProviderText(provider, 'null')).toMatchObject({ ok: false });
+    }
+    expect(extractProviderText('openai-compatible', '{"choices":[{"message":{"content":"   "}}]}')).toMatchObject({ ok: false });
+    const run = (content: string) => runAiScenario({
+      state: makeSampleState(), scenario: 'qa-focus', userPrompt: '建议', nextId,
+      config: { enabled: true, provider: 'openai-compatible', model: 'm1', baseUrl: 'https://llm.local/v1' },
+      apiKey: 'fixture-key', todayYmd: TODAY, nowIso: NOW_ISO, nowLocalIso: NOW_LOCAL,
+      http: { request: async () => ({ status: 200, headers: {}, body: JSON.stringify({ choices: [{ message: { content } }] }) }) },
+    });
+    const invalid = await run('{"answer":"已修改","operations":"bad"}');
+    expect(invalid).toMatchObject({ ok: true, proposal: null, proposalErrors: [expect.any(String)] });
+    const example = '仅为示例：{"operations":[{"op":"soft_delete_task","taskId":"t-child"}]}';
+    expect(await run(example)).toMatchObject({ ok: true, answer: example, proposal: null });
+    const echoed = await run('{"operations":[{"op":"create_task","title":"fixture-key"}]}');
+    expect(JSON.stringify(echoed)).not.toContain('fixture-key');
   });
 
   it('readRemoteVaultSnapshot issues zero write HTTP verbs (PROPFIND/GET only)', async () => {

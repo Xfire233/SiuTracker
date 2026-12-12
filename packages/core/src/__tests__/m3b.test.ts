@@ -5,6 +5,7 @@ import {
   listUpcomingReminders,
   projectCalendarPushItems,
   projectWidgetSummary,
+  scanReminderWindow,
   softDeleteTask,
   toggleTaskDone,
   updateTask,
@@ -34,6 +35,37 @@ describe('M3b core projections (reminders, calendar push, widget summary)', () =
 
     const withDefault = listUpcomingReminders(state.tasks, '09:00', nowMs, 10);
     expect(withDefault.map((x) => x.taskId)).toEqual(['t-early', 't-late', 't-date']);
+  });
+
+  it('delivers snooze once, suppresses offsets through it and keeps the next deadline', () => {
+    const { state } = createTask(createEmptyState(), {
+      title: '多次提醒', status: 'active', dueAt: `${TODAY}T10:00`, dueHasTime: true,
+      reminderOffsets: [0, 15, 30, 60], snoozedUntil: `${TODAY}T09:30`,
+    }, NOW_ISO, TODAY, () => 'alarm');
+    const at = (minutes: number) => new Date(2026, 11, 10, 9, minutes).getTime();
+    const first = scanReminderWindow(state.tasks, null, at(-1), at(30));
+    expect(first.due.map((item) => [item.fireAtMs, item.isSnooze])).toEqual([[at(30), true]]);
+    expect(first.next?.fireAtMs).toBe(at(45));
+    const afterResume = scanReminderWindow(state.tasks, null, at(30), at(65));
+    expect(afterResume.due.map((item) => item.fireAtMs)).toEqual([at(45), at(60)]);
+    expect(afterResume.next).toBeNull();
+    const done = toggleTaskDone(state, 'alarm', NOW_ISO, TODAY).state;
+    expect(scanReminderWindow(done.tasks, null, at(0), at(35))).toEqual({ due: [], next: null });
+  });
+
+  it('pushes only remaining occurrences and never invents excluded future events', () => {
+    const { state } = createTask(createEmptyState(), {
+      title: '每日复盘', status: 'active', scheduledAt: `${TODAY}T23:30`, scheduledHasTime: true,
+      recurrence: { freq: 'daily', interval: 1, basis: 'scheduled', maxCount: 3, resetChildrenOnRepeat: false },
+    }, NOW_ISO, TODAY, () => 'daily');
+    const advanced = toggleTaskDone(state, 'daily', NOW_ISO, TODAY).state;
+    expect(projectCalendarPushItems(advanced.tasks)[0]).toMatchObject({
+      startYmd: '2026-12-11', endYmd: '2026-12-12', endTimeHm: '00:30', rrule: 'FREQ=DAILY;COUNT=2',
+    });
+    const skipped = updateTask(advanced, 'daily', {
+      recurrence: { ...advanced.tasks.daily!.recurrence!, skipDates: ['2026-12-12'] },
+    }, NOW_ISO, TODAY);
+    expect(projectCalendarPushItems(skipped.tasks)[0]?.rrule).toBeNull();
   });
 
   it('updates syncToDeviceCalendar via updateTask cleanly', () => {
@@ -154,5 +186,12 @@ describe('M3b core projections (reminders, calendar push, widget summary)', () =
     expect(summary.inboxCount).toBe(1);
     expect(summary.items.map((x) => x.id)).toEqual(['f1', 'p1', 'a1']);
     expect(summary.items[0]?.meta).toBe('延续 · 今天 16:00');
+
+    const limited = projectWidgetSummary(state, TODAY, 1);
+    expect(limited.items.map((row) => row.id)).toEqual(['f1']);
+    expect(limited.inboxCount).toBe(1);
+    const done = toggleTaskDone(state, 'f1', NOW_ISO, TODAY).state;
+    const removed = softDeleteTask(done, 'p1', NOW_ISO);
+    expect(projectWidgetSummary(removed, TODAY, 1).items.map((row) => row.id)).toEqual(['a1']);
   });
 });

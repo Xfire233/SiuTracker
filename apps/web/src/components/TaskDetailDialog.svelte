@@ -6,10 +6,14 @@
     combineDateAndTime,
     diffDaysYmd,
     extractTimeHm,
+    findTagByName,
     formatRecurrenceLabel,
     getLunarDateParts,
     isTaskClosed,
     normalizeReminderOffsets,
+    normalizeTagName,
+    type ExplicitPriority,
+    type TaskPatch,
     parseYmd,
     type MonthDayNth,
     type RecurrenceBasis,
@@ -18,7 +22,8 @@
     type RecurrenceRule,
   } from '@siutracker/core';
   import { formatDueLabel, formatDurationLabel, getQuickDatePresets } from '../lib/dateFormat';
-  import { EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
+  import { EFFECTIVE_PRIORITY_META, EXPLICIT_PRIORITY_OPTIONS } from '../lib/priorityMeta';
+  import type { M3eMenuElement } from '@m3e/web/menu';
   import { store } from '../lib/store.svelte';
   import { aiController } from '../lib/aiController.svelte';
   import Icon from './Icon.svelte';
@@ -51,7 +56,7 @@
     { minutes: 60, label: '提前 1 小时' },
     { minutes: 1440, label: '提前 1 天' },
   ];
-  const PRESET_OFFSET_MINUTES = [0, 10, 15, 30, 60, 1440];
+  const PRESET_OFFSET_MINUTES = REMINDER_OFFSET_PRESETS.map((p) => p.minutes);
 
   const LUNAR_MONTH_OPTIONS = [
     '正月',
@@ -114,141 +119,91 @@
     return out.sort();
   }
 
-  let task = $derived(
-    store.detailTaskId && store.state.tasks[store.detailTaskId]?.deletedAt === null
-      ? store.state.tasks[store.detailTaskId]!
-      : null,
-  );
-
-  let hasLiveChildren = $derived(
-    task ? Object.values(store.state.tasks).some((t) => t.deletedAt === null && t.parentId === task.id) : false,
-  );
-
-  let loadedTaskId = $state<string | null>(null);
-  let titleDraft = $state('');
-  let noteDraft = $state('');
+  // Overlays keys this editor by task ID. Keep the original immutable snapshot until save.
+  const task = store.getTaskById(store.detailTaskId!)!;
+  const recurrence = task.recurrence;
+  function hasChildren(): boolean {
+    const tasks = store.state.tasks;
+    for (const id in tasks) {
+      const child = tasks[id]!;
+      if (child.parentId === task.id && child.deletedAt === null) return true;
+    }
+    return false;
+  }
+  const hasLiveChildren = hasChildren();
+  let detailBody = $state<HTMLDivElement>();
+  let composing = false;
+  let priorityMenu = $state<M3eMenuElement>();
+  let priorityDraft = $state<ExplicitPriority>(task.priority);
+  let pinnedDraft = $state(task.isPinned);
+  let focusedDraft = $state(task.isFocused);
+  let snoozeDraft = $state(task.snoozedUntil ?? null);
+  let tagIds = $state.raw(task.tagIds);
+  let tagNames = $state.raw<string[]>([]);
+  let editingTagIds = $state.raw<string[] | null>(null);
+  let editingTagNames = $state.raw<string[]>([]);
+  let tagInput = $state('');
+  let titleDraft = $state(task.title);
+  let noteDraft = $state(task.note);
   let notePreview = $state(false);
-  let iconColorDraft = $state<string | null>(null);
-  let nonCompletableDraft = $state(false);
-  let isListDraft = $state(false);
+  let iconColorDraft = $state<string | null>(task.iconColor ?? null);
+  let nonCompletableDraft = $state(Boolean(task.nonCompletable));
+  let isListDraft = $state(Boolean(task.isList || task.nonCompletable || hasLiveChildren));
 
-  let schedDate = $state('');
-  let schedStart = $state('');
-  let schedEnd = $state('');
-  let schedEndDayOffset = $state(0);
+  const initialDate = task.scheduledAt?.slice(0, 10) ?? '';
+  let schedDate = $state(initialDate);
+  let schedStart = $state(extractTimeHm(task.scheduledAt, task.scheduledHasTime) ?? '');
+  let schedEnd = $state(extractTimeHm(task.scheduledEndAt, task.scheduledHasTime) ?? '');
+  let schedEndDayOffset = $state(task.scheduledEndAt && initialDate
+    ? diffDaysYmd(initialDate, task.scheduledEndAt.slice(0, 10)) : 0);
   let schedEndDate = $derived(schedDate && schedEndDayOffset ? addDaysYmd(schedDate, schedEndDayOffset) : schedDate);
   let invalidScheduleEnd = $derived(Boolean(
     schedDate &&
-      (schedEndDayOffset < 0 || (schedStart && schedEnd && schedEndDayOffset === 0 && schedEnd <= schedStart)),
+      (schedEndDate.length !== 10 || schedEndDayOffset < 0 ||
+       (schedStart && schedEnd && schedEndDayOffset === 0 && schedEnd <= schedStart)),
   ));
-  let dueDate = $state('');
-  let dueTime = $state('');
-  let clearDueFlag = $state(false);
-  let reminderTime = $state('');
-  let reminderOffsetsDraft = $state<number[]>([]);
-  let syncToDeviceCalendar = $state(false);
-
-  let recEnabled = $state(false);
-  let recFreq = $state<RecurrenceFreq>('daily');
-  let recInterval = $state(1);
-  let recWeekdays = $state<number[]>([]);
-  let recAnchorDay = $state<number | undefined>(undefined);
-  let recCalendar = $state<'gregorian' | 'lunar'>('gregorian');
-  let recLunarMonth = $state(1);
-  let recLunarDay = $state(1);
-  let recLunarLeap = $state(false);
-  let hasInitLunar = $state(false);
-  let recMonthlyMode = $state<'day' | 'nth'>('day');
-  let recMonthNthWeek = $state<MonthDayNth['week']>(1);
-  let recMonthNthWeekday = $state(1);
-  let recHolidayMode = $state<RecurrenceHolidayMode>('none');
-  let recEndDate = $state('');
-  let recMaxCount = $state('');
-  let recBasis = $state<RecurrenceBasis>('scheduled');
-  let recResetChildren = $state(false);
-  let recSkipWeekdays = $state<number[]>([]);
-  let recSkipDates = $state<string[]>([]);
-  let skipDateInput = $state('');
-
-  $effect(() => {
-    const nextId = task ? task.id : null;
-    if (nextId === loadedTaskId) return;
-    loadedTaskId = nextId;
-    if (!task) return;
-    titleDraft = task.title;
-    noteDraft = task.note;
-    notePreview = false;
-    iconColorDraft = task.iconColor ?? null;
-    const hasKids = Object.values(store.state.tasks).some((t) => t.deletedAt === null && t.parentId === task.id);
-    nonCompletableDraft = Boolean(task.nonCompletable);
-    isListDraft = Boolean(task.isList || task.nonCompletable || hasKids);
-    schedDate = task.scheduledAt ? task.scheduledAt.slice(0, 10) : '';
-    schedStart = extractTimeHm(task.scheduledAt, task.scheduledHasTime) ?? '';
-    schedEnd = extractTimeHm(task.scheduledEndAt, task.scheduledHasTime) ?? '';
-    schedEndDayOffset = task.scheduledEndAt && schedDate
-      ? diffDaysYmd(schedDate, task.scheduledEndAt.slice(0, 10))
-      : 0;
-    dueDate = task.dueAt ? task.dueAt.slice(0, 10) : '';
-    dueTime = extractTimeHm(task.dueAt, task.dueHasTime) ?? '';
-    clearDueFlag = Boolean(task.clearDue);
-    reminderTime = task.reminderTime ?? '';
-    reminderOffsetsDraft = normalizeReminderOffsets(task.reminderOffsets);
-    syncToDeviceCalendar = Boolean(task.syncToDeviceCalendar);
-
-    if (task.recurrence) {
-      recEnabled = true;
-      recFreq = task.recurrence.freq;
-      recInterval = task.recurrence.interval;
-      recWeekdays = task.recurrence.weekdays ? [...task.recurrence.weekdays] : [];
-      recAnchorDay = task.recurrence.anchorDay;
-      recCalendar = task.recurrence.calendar === 'lunar' ? 'lunar' : 'gregorian';
-      const fallbackLunar = getLunarDateParts(schedDate || dueDate || store.todayYmd);
-      recLunarMonth = task.recurrence.lunarMonth ?? fallbackLunar?.month ?? 1;
-      recLunarDay = task.recurrence.lunarDay ?? fallbackLunar?.day ?? 1;
-      recLunarLeap = Boolean(task.recurrence.lunarLeap);
-      hasInitLunar = recCalendar === 'lunar';
-      if (task.recurrence.monthDayNth) {
-        recMonthlyMode = 'nth';
-        recMonthNthWeek = task.recurrence.monthDayNth.week;
-        recMonthNthWeekday = task.recurrence.monthDayNth.weekday;
-      } else {
-        recMonthlyMode = 'day';
-        recMonthNthWeek = 1;
-        recMonthNthWeekday = 1;
-      }
-      recHolidayMode = task.recurrence.holidayMode ?? 'none';
-      recEndDate = task.recurrence.endDate ?? '';
-      recMaxCount = task.recurrence.maxCount !== undefined ? String(task.recurrence.maxCount) : '';
-      recBasis = task.recurrence.basis;
-      recResetChildren = task.recurrence.resetChildrenOnRepeat;
-      const rawSkipWeekdays = uniqueValidWeekdays(task.recurrence.skipWeekdays);
-      recSkipWeekdays = rawSkipWeekdays.length >= 7 ? [] : rawSkipWeekdays;
-      recSkipDates = uniqueValidYmds(task.recurrence.skipDates);
-      skipDateInput = '';
-    } else {
-      recEnabled = false;
-      recFreq = 'daily';
-      recInterval = 1;
-      recWeekdays = [];
-      recAnchorDay = undefined;
-      recCalendar = 'gregorian';
-      recLunarMonth = 1;
-      recLunarDay = 1;
-      recLunarLeap = false;
-      hasInitLunar = false;
-      recMonthlyMode = 'day';
-      recMonthNthWeek = 1;
-      recMonthNthWeekday = 1;
-      recHolidayMode = 'none';
-      recEndDate = '';
-      recMaxCount = '';
-      recBasis = 'scheduled';
-      recResetChildren = false;
-      recSkipWeekdays = [];
-      recSkipDates = [];
-      skipDateInput = '';
-    }
+  const initialDueDate = task.dueAt?.slice(0, 10) ?? '';
+  let dueDate = $state(initialDueDate);
+  let dueTime = $state(extractTimeHm(task.dueAt, task.dueHasTime) ?? '');
+  let clearDueFlag = $state(Boolean(task.clearDue));
+  let reminderTime = $state(task.reminderTime ?? '');
+  let reminderOffsetsDraft = $state.raw(normalizeReminderOffsets(task.reminderOffsets));
+  let syncToDeviceCalendar = $state(Boolean(task.syncToDeviceCalendar));
+  let effectiveSnooze = $derived.by(() => {
+    if (snoozeDraft && snoozeDraft === task.snoozedUntil && (
+      schedDate !== initialDate || dueDate !== initialDueDate ||
+      schedStart !== (extractTimeHm(task.scheduledAt, task.scheduledHasTime) ?? '') ||
+      schedEnd !== (extractTimeHm(task.scheduledEndAt, task.scheduledHasTime) ?? '') ||
+      (task.scheduledEndAt && schedEndDate !== task.scheduledEndAt.slice(0, 10)) ||
+      dueTime !== (extractTimeHm(task.dueAt, task.dueHasTime) ?? '') ||
+      clearDueFlag !== Boolean(task.clearDue)
+    )) return null;
+    return snoozeDraft;
   });
+
+  const fallbackLunar = recurrence?.calendar === 'lunar' && (!recurrence.lunarMonth || !recurrence.lunarDay)
+    ? getLunarDateParts(initialDate || initialDueDate || store.todayYmd) : null;
+  let recEnabled = $state(Boolean(recurrence));
+  let recFreq = $state<RecurrenceFreq>(recurrence?.freq ?? 'daily');
+  let recInterval = $state(recurrence?.interval ?? 1);
+  let recWeekdays = $state.raw(uniqueValidWeekdays(recurrence?.weekdays));
+  let recCalendar = $state<'gregorian' | 'lunar'>(recurrence?.calendar === 'lunar' ? 'lunar' : 'gregorian');
+  let recLunarMonth = $state(recurrence?.lunarMonth ?? fallbackLunar?.month ?? 1);
+  let recLunarDay = $state(recurrence?.lunarDay ?? fallbackLunar?.day ?? 1);
+  let recLunarLeap = $state(Boolean(recurrence?.lunarLeap));
+  let hasInitLunar = recurrence?.calendar === 'lunar';
+  let recMonthlyMode = $state<'day' | 'nth'>(recurrence?.monthDayNth ? 'nth' : 'day');
+  let recMonthNthWeek = $state<MonthDayNth['week']>(recurrence?.monthDayNth?.week ?? 1);
+  let recMonthNthWeekday = $state(recurrence?.monthDayNth?.weekday ?? 1);
+  let recHolidayMode = $state<RecurrenceHolidayMode>(recurrence?.holidayMode ?? 'none');
+  let recEndDate = $state(recurrence?.endDate ?? '');
+  let recMaxCount = $state(recurrence?.maxCount !== undefined ? String(recurrence.maxCount) : '');
+  let recBasis = $state<RecurrenceBasis>(recurrence?.basis ?? 'scheduled');
+  let recResetChildren = $state(recurrence?.resetChildrenOnRepeat ?? false);
+  const skipWeekdays = uniqueValidWeekdays(recurrence?.skipWeekdays);
+  let recSkipWeekdays = $state.raw(skipWeekdays.length >= 7 ? [] : skipWeekdays);
+  let recSkipDates = $state.raw(uniqueValidYmds(recurrence?.skipDates));
+  let skipDateInput = $state('');
 
   let presets = $derived(getQuickDatePresets(store.todayYmd, store.createDefaults.quickDateDays));
   let durations = $derived(store.createDefaults.quickDurationsMin);
@@ -297,6 +252,16 @@
       }
       hasInitLunar = true;
     }
+  }
+
+  function setStart(value: string): void {
+    if (!value) {
+      schedEnd = '';
+      schedEndDayOffset = 0;
+    } else if (!schedStart && schedEndDayOffset > 0) {
+      schedEnd = value;
+    }
+    schedStart = value;
   }
 
   function applyDuration(minutes: number): void {
@@ -354,6 +319,8 @@
   function buildRecurrenceRule(): RecurrenceRule {
     const baseForAnchor = schedDate || dueDate || store.todayYmd;
     const parsedAnchor = parseYmd(baseForAnchor)?.day;
+    const anchor = recurrence?.freq === recFreq && (initialDate || initialDueDate) === baseForAnchor
+      ? recurrence.anchorDay ?? parsedAnchor : parsedAnchor;
     const interval = Math.max(1, Math.min(365, Math.floor(Number(recInterval) || 1)));
     const isLunar = (recFreq === 'yearly' || recFreq === 'monthly') && effectiveCalendar === 'lunar';
     const rawMax = Number(recMaxCount);
@@ -381,7 +348,7 @@
         ? { monthDayNth: { week: recMonthNthWeek, weekday: recMonthNthWeekday } }
         : {}),
       ...(((recFreq === 'monthly' && recMonthlyMode === 'day') || recFreq === 'yearly') && !isLunar
-        ? { anchorDay: recAnchorDay ?? parsedAnchor }
+        ? { anchorDay: anchor }
         : {}),
       ...(isLunar
         ? {
@@ -404,95 +371,193 @@
     };
   }
 
-  let recSummaryLabel = $derived(recEnabled ? formatRecurrenceLabel(buildRecurrenceRule()) : '');
+  let draftRecurrence = $derived(recEnabled ? buildRecurrenceRule() : null);
+  let recSummaryLabel = $derived(draftRecurrence ? formatRecurrenceLabel(draftRecurrence) : '');
 
-  function save(): void {
-    if (!task) return;
-    const trimmed = titleDraft.trim();
-    if (!trimmed) return;
+  function openTags(): void {
+    editingTagIds = tagIds;
+    editingTagNames = tagNames;
+    tagInput = '';
+  }
 
-    const nextNonCompletable = isListDraft ? nonCompletableDraft : false;
+  function cancelTags(): void {
+    composing = false;
+    editingTagIds = null;
+  }
 
-    if (nextNonCompletable) {
-      store.patchTask(
-        task.id,
-        {
-          title: trimmed,
-          note: noteDraft,
-          iconColor: iconColorDraft,
-          isList: isListDraft,
-          nonCompletable: true,
-          scheduledAt: null,
-          scheduledEndAt: null,
-          scheduledHasTime: false,
-          dueAt: null,
-          dueHasTime: false,
-          clearDue: false,
-          recurrence: null,
-          reminderTime: null,
-          reminderOffsets: [],
-          syncToDeviceCalendar: false,
-        },
-        `更新「${trimmed}」`,
-      );
-      store.detailTaskId = null;
+  function addTag(): void {
+    const name = normalizeTagName(tagInput);
+    if (composing || !editingTagIds || !name) return;
+    const existing = findTagByName(store.state.tags, name);
+    if (existing) {
+      if (!editingTagIds.includes(existing.id)) editingTagIds = [...editingTagIds, existing.id];
+    } else if (!editingTagNames.some((n) => n.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      editingTagNames = [...editingTagNames, name];
+    }
+    tagInput = '';
+  }
+
+  function toggleTag(id: string): void {
+    if (!editingTagIds) return;
+    editingTagIds = editingTagIds.includes(id) ? editingTagIds.filter((t) => t !== id) : [...editingTagIds, id];
+  }
+
+  function confirmTags(): void {
+    if (!editingTagIds || composing) return;
+    addTag();
+    tagIds = editingTagIds;
+    tagNames = editingTagNames;
+    editingTagIds = null;
+  }
+
+  function draft(): TaskPatch {
+    const persistent = isListDraft && nonCompletableDraft;
+    const scheduled = !persistent && schedDate ? combineDateAndTime(schedDate, schedStart || null) : null;
+    const due = !persistent && dueDate ? combineDateAndTime(dueDate, dueTime || null) : null;
+    const hasEnd = schedStart ? Boolean(schedEnd) : schedEndDayOffset > 0;
+    return {
+      title: titleDraft.trim(),
+      note: noteDraft,
+      iconColor: iconColorDraft,
+      priority: priorityDraft,
+      tagIds,
+      isPinned: pinnedDraft,
+      isFocused: !persistent && focusedDraft,
+      isList: isListDraft,
+      nonCompletable: persistent,
+      scheduledAt: scheduled,
+      scheduledEndAt: scheduled && hasEnd ? combineDateAndTime(schedEndDate, schedEnd || null) : null,
+      scheduledHasTime: Boolean(scheduled && schedStart),
+      dueAt: due,
+      dueHasTime: Boolean(due && dueTime),
+      clearDue: !persistent && !due && clearDueFlag,
+      recurrence: persistent ? null : draftRecurrence,
+      reminderTime: persistent ? null : reminderTime || null,
+      reminderOffsets: persistent || (reminderOffsetsDraft.length === 1 && reminderOffsetsDraft[0] === 0)
+        ? [] : reminderOffsetsDraft,
+      snoozedUntil: persistent ? null : effectiveSnooze,
+      syncToDeviceCalendar: !persistent && syncToDeviceCalendar,
+    };
+  }
+
+  // Compare with the initial *editor* representation so unedited seconds, recurrence
+  // anchors and fields changed by another writer are not rewritten on a title edit.
+  const baseline = draft();
+  function changes(): TaskPatch {
+    const patch = draft();
+    for (const key of Object.keys(patch) as (keyof TaskPatch)[]) {
+      const value = patch[key];
+      if (value === baseline[key] || (typeof value === 'object' && JSON.stringify(value) === JSON.stringify(baseline[key]))) {
+        delete patch[key];
+      }
+    }
+    return patch;
+  }
+
+  function hasChanges(): boolean {
+    return tagNames.length > 0 || Object.keys(changes()).length > 0 || Boolean(detailBody?.querySelector('input:invalid'));
+  }
+
+  function cancel(): void {
+    if (store.detailTaskId === task.id) store.detailTaskId = null;
+  }
+
+  function requestClose(): void {
+    if (!hasChanges()) {
+      cancel();
       return;
     }
+    store.confirmDialog = {
+      title: '放弃更改？',
+      message: '未保存的修改将丢失。',
+      confirmLabel: '放弃',
+      onConfirm: cancel,
+    };
+  }
 
-    if (invalidScheduleEnd) return;
+  $effect(() => store.registerNativeBackHandler(() => {
+    if (store.saveTemplateTaskId || store.moveDialogTaskId || aiController.dialogOpen) return false;
+    if (editingTagIds) cancelTags();
+    else if (priorityMenu?.isOpen) priorityMenu.hide();
+    else requestClose();
+    return true;
+  }));
 
-    const scheduledHasTime = Boolean(schedDate && schedStart);
-    const scheduledAt = schedDate ? combineDateAndTime(schedDate, scheduledHasTime ? schedStart : null) : null;
-    const scheduledEndAt = !schedDate
-      ? null
-      : scheduledHasTime
-        ? (schedEnd ? combineDateAndTime(schedEndDate, schedEnd) : null)
-        : (schedEndDayOffset > 0 ? schedEndDate : null);
+  function save(then?: () => void, confirmedRev?: number): void {
+    if (composing || store.detailTaskId !== task.id || !titleDraft.trim()) return;
+    const invalid = detailBody?.querySelector<HTMLInputElement>('input:invalid');
+    if (invalid) {
+      const section = invalid.closest('details');
+      if (section) section.open = true;
+      invalid.reportValidity();
+      return;
+    }
+    if (!nonCompletableDraft && invalidScheduleEnd) return;
+    const current = store.getTaskById(task.id);
+    if (!current) return;
+    const patch = changes();
+    if (tagNames.length) patch.tagIds = tagIds;
+    const fields = Object.keys(patch) as (keyof TaskPatch)[];
+    if (current.rev !== task.rev && current.rev !== confirmedRev && fields.some((key) =>
+        current[key] !== task[key] && JSON.stringify(current[key]) !== JSON.stringify(task[key]))) {
+      store.confirmDialog = {
+        title: '这条待办已有新修改',
+        message: '继续保存会覆盖你编辑过的字段，其他修改将保留。',
+        confirmLabel: '仍然保存',
+        onConfirm: () => save(then, current.rev),
+      };
+      return;
+    }
+    if (fields.length) {
+      if (tagNames.length) patch.tagIds = [...tagIds, ...store.ensureTagsByNames(tagNames)];
+      if (patch.isFocused !== undefined) patch.focusedDate = patch.isFocused ? store.todayYmd : null;
+      store.patchTask(task.id, patch, `更新「${titleDraft.trim()}」`);
+      if (patch.snoozedUntil !== undefined) store.dismissActiveReminder(task.id);
+    }
+    cancel();
+    then?.();
+  }
 
-    const dueHasTime = Boolean(dueDate && dueTime);
-    const dueAt = dueDate ? combineDateAndTime(dueDate, dueHasTime ? dueTime : null) : null;
-
-    const recurrence = recEnabled ? buildRecurrenceRule() : null;
-    const nextReminderOffsets =
-      reminderOffsetsDraft.length === 1 && reminderOffsetsDraft[0] === 0 ? [] : [...reminderOffsetsDraft];
-
-    store.patchTask(
-      task.id,
-      {
-        title: trimmed,
-        note: noteDraft,
-        iconColor: iconColorDraft,
-        isList: isListDraft,
-        nonCompletable: nextNonCompletable,
-        scheduledAt,
-        scheduledEndAt,
-        scheduledHasTime,
-        dueAt,
-        dueHasTime,
-        clearDue: dueAt !== null ? false : clearDueFlag,
-        recurrence,
-        reminderTime: reminderTime.trim() || null,
-        reminderOffsets: nextReminderOffsets,
-        syncToDeviceCalendar,
-      },
-      `更新「${trimmed}」`,
-    );
-    store.detailTaskId = null;
+  function runAction(action: () => void, stayOpen = false): void {
+    if (!hasChanges()) {
+      if (!stayOpen) cancel();
+      action();
+      return;
+    }
+    store.confirmDialog = {
+      title: '先保存更改？',
+      message: '这条待办还有未保存的修改。',
+      confirmLabel: '保存并继续',
+      onConfirm: () => save(action),
+    };
   }
 </script>
 
 <m3e-dialog
   class="detail-dialog"
-  open={task !== null}
-  onclosed={() => (store.detailTaskId = null)}
+  open
+  onclosing={(e: Event) => {
+    e.preventDefault();
+    if (!composing) requestClose();
+  }}
 >
   <span slot="header">{nonCompletableDraft ? '持久清单设置' : isListDraft ? '清单详情' : '待办详情'}</span>
   {#if task}
-    <div class="detail-body">
+    <div class="detail-body" bind:this={detailBody}>
       <input
         type="text"
         class="bare-input detail-title-input"
         bind:value={titleDraft}
+        autocomplete="off"
+        required
+        oncompositionstart={() => (composing = true)}
+        oncompositionend={() => (composing = false)}
+        onblur={() => (composing = false)}
+        onkeydown={(e) => {
+          if (e.key !== 'Enter' || composing || e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          if (!e.repeat) save();
+        }}
         placeholder={isListDraft ? '清单名称' : '待办标题'}
         aria-label={isListDraft ? '清单名称' : '待办标题'}
       />
@@ -508,25 +573,36 @@
 
       <m3e-chip-set>
         <m3e-assist-chip
-          onclick={(e: MouseEvent) => store.openPriorityMenu(task.id, e.currentTarget as HTMLElement)}
+          aria-haspopup="menu"
+          onclick={(e: MouseEvent) => priorityMenu?.show(e.currentTarget as HTMLElement)}
         >
           <Icon
             slot="icon"
-            name={task.priority === 'inherit' ? 'flag' : EFFECTIVE_PRIORITY_META[task.priority].icon}
+            name={priorityDraft === 'inherit' ? 'flag' : EFFECTIVE_PRIORITY_META[priorityDraft].icon}
             size={16}
           />
-          {task.priority === 'inherit'
+          {priorityDraft === 'inherit'
             ? '优先级：跟随上级'
-            : task.priority === 'none'
+            : priorityDraft === 'none'
               ? '优先级：无（不随上级）'
-              : `优先级：${EFFECTIVE_PRIORITY_META[task.priority].label}`}
+              : `优先级：${EFFECTIVE_PRIORITY_META[priorityDraft].label}`}
         </m3e-assist-chip>
 
-        <m3e-assist-chip onclick={() => (store.tagDialogTaskId = task.id)}>
+        <m3e-assist-chip aria-haspopup="dialog" onclick={openTags}>
           <Icon slot="icon" name="label" size={16} />
-          {task.tagIds.length > 0 ? `标签 (${task.tagIds.length})` : '标签'}
+          {tagIds.length + tagNames.length ? `标签 (${tagIds.length + tagNames.length})` : '标签'}
         </m3e-assist-chip>
       </m3e-chip-set>
+      <m3e-menu bind:this={priorityMenu} position-x="after" position-y="below"
+        onkeydown={(e: KeyboardEvent) => e.stopPropagation()}>
+        {#each EXPLICIT_PRIORITY_OPTIONS as option (option.value)}
+          <m3e-menu-item-radio checked={priorityDraft === option.value}
+            onclick={() => { priorityDraft = option.value; priorityMenu?.hide(); }}>
+            <Icon slot="icon" name={option.icon} size={18} />
+            {option.label}
+          </m3e-menu-item-radio>
+        {/each}
+      </m3e-menu>
 
       <m3e-divider></m3e-divider>
 
@@ -606,7 +682,7 @@
             <div class="setting-row">
               <div class="setting-copy">
                 <span class="setting-label">持久清单（不允许完成）</span>
-                <span class="setting-desc">隐藏复选框、日期与重复，适合长期分组</span>
+                <span class="setting-desc">适合长期分组，保存时会清除日期、提醒、重复和今日焦点。</span>
               </div>
               <m3e-switch
                 checked={nonCompletableDraft}
@@ -650,10 +726,11 @@
                 id="detail-sched-date"
                 class="native-input"
                 type="date"
+                max="9999-12-31"
                 value={schedDate}
                 oninput={(e) => {
                   if (e.currentTarget.value) schedDate = e.currentTarget.value;
-                  else clearSchedule();
+                  else if (!e.currentTarget.validity.badInput) clearSchedule();
                 }}
               />
             </div>
@@ -668,12 +745,13 @@
                 id="detail-due-date"
                 class="native-input"
                 type="date"
+                max="9999-12-31"
                 value={dueDate}
                 oninput={(e) => {
                   if (e.currentTarget.value) {
                     dueDate = e.currentTarget.value;
                     clearDueFlag = false;
-                  } else {
+                  } else if (!e.currentTarget.validity.badInput) {
                     clearDue();
                   }
                 }}
@@ -693,28 +771,28 @@
             </span>
           {/if}
 
-          {#if !isTaskClosed(task.status) && (schedDate || dueDate || task.snoozedUntil)}
+          {#if !isTaskClosed(task.status) && (schedDate || dueDate || effectiveSnooze)}
             <div class="snooze-row">
-              {#if task.snoozedUntil}
+              {#if effectiveSnooze}
                 <span class="meta-pill">
                   <Icon name="schedule" size={12} />
-                  已推迟至 {formatDueLabel({ value: task.snoozedUntil, hasTime: true, fromSchedule: false }, store.todayYmd)}
+                  推迟至 {formatDueLabel({ value: effectiveSnooze, hasTime: true, fromSchedule: false }, store.todayYmd)}
                 </span>
                 <m3e-button
                   variant="text"
                   size="extra-small"
-                  onclick={() => store.patchTask(task.id, { snoozedUntil: null }, '取消推迟提醒')}
+                  onclick={() => (snoozeDraft = null)}
                 >
                   取消推迟
                 </m3e-button>
               {/if}
-              <m3e-button variant="outlined" size="extra-small" onclick={() => store.snoozeTask(task.id, '15m')}>
+              <m3e-button variant="outlined" size="extra-small" onclick={() => (snoozeDraft = store.getSnoozeTime('15m'))}>
                 推迟 15 分
               </m3e-button>
-              <m3e-button variant="outlined" size="extra-small" onclick={() => store.snoozeTask(task.id, '1h')}>
+              <m3e-button variant="outlined" size="extra-small" onclick={() => (snoozeDraft = store.getSnoozeTime('1h'))}>
                 推迟 1 小时
               </m3e-button>
-              <m3e-button variant="outlined" size="extra-small" onclick={() => store.snoozeTask(task.id, 'tomorrow')}>
+              <m3e-button variant="outlined" size="extra-small" onclick={() => (snoozeDraft = store.getSnoozeTime('tomorrow'))}>
                 明天 9:00
               </m3e-button>
             </div>
@@ -735,7 +813,8 @@
             <div class="time-grid-2">
               <label class="field-group">
                 <span>开始</span>
-                <input class="native-input" type="time" bind:value={schedStart} disabled={!schedDate} />
+                <input class="native-input" type="time" value={schedStart} disabled={!schedDate}
+                  oninput={(e) => { if (!e.currentTarget.validity.badInput) setStart(e.currentTarget.value); }} />
               </label>
               <label class="field-group">
                 <span>结束</span>
@@ -745,6 +824,7 @@
                   value={schedEnd}
                   disabled={!schedDate || !schedStart}
                   oninput={(e) => {
+                    if (e.currentTarget.validity.badInput) return;
                     schedEnd = e.currentTarget.value;
                     if (!schedEnd) schedEndDayOffset = 0;
                   }}
@@ -757,10 +837,13 @@
                     class="native-input"
                     type="date"
                     min={schedDate}
+                    max="9999-12-31"
                     value={schedEndDate}
-                    oninput={(e) => (schedEndDayOffset = e.currentTarget.value
-                      ? diffDaysYmd(schedDate, e.currentTarget.value)
-                      : 0)}
+                    oninput={(e) => {
+                      if (!e.currentTarget.validity.badInput) {
+                        schedEndDayOffset = e.currentTarget.value ? diffDaysYmd(schedDate, e.currentTarget.value) : 0;
+                      }
+                    }}
                   />
                 </label>
               {/if}
@@ -790,6 +873,7 @@
                     <m3e-filter-chip
                       value={String(preset.minutes)}
                       selected={isOffsetSelected(preset.minutes)}
+                      disabled={!isOffsetSelected(preset.minutes) && reminderOffsetsDraft.length >= 6}
                       onbeforeinput={(e: Event) => e.preventDefault()}
                       onclick={() => toggleReminderOffset(preset.minutes)}
                     >
@@ -869,7 +953,7 @@
                   </label>
                   <label class="field-group">
                     <span>间隔</span>
-                    <input class="native-input" type="number" min="1" max="365" bind:value={recInterval} />
+                    <input class="native-input" type="number" min="1" max="365" required bind:value={recInterval} />
                   </label>
                 </div>
 
@@ -989,12 +1073,12 @@
                         </m3e-button>
                       </div>
                     </div>
-                    <m3e-filter-chip-set multi>
+                    <m3e-filter-chip-set multi aria-label="重复星期">
                       {#each WEEKDAYS as wd (wd.value)}
                         <m3e-filter-chip
                           value={String(wd.value)}
                           selected={recWeekdays.includes(wd.value)}
-                          onclick={() => toggleWeekday(wd.value)}
+                          oninput={() => toggleWeekday(wd.value)}
                         >
                           {wd.label}
                         </m3e-filter-chip>
@@ -1031,14 +1115,14 @@
                         {/if}
                       </div>
                     </div>
-                    <m3e-filter-chip-set multi>
+                    <m3e-filter-chip-set multi aria-label="跳过星期">
                       {#each WEEKDAYS as wd (wd.value)}
                         {@const selected = recSkipWeekdays.includes(wd.value)}
                         <m3e-filter-chip
                           value={String(wd.value)}
                           {selected}
                           disabled={!selected && recSkipWeekdays.length >= 6}
-                          onclick={() => toggleSkipWeekday(wd.value)}
+                          oninput={() => toggleSkipWeekday(wd.value)}
                         >
                           {wd.label}
                         </m3e-filter-chip>
@@ -1053,10 +1137,11 @@
                     <input
                       class="native-input"
                       type="date"
+                      max="9999-12-31"
                       bind:value={skipDateInput}
                       aria-label="选择要跳过的日期"
                       onkeydown={(e) => {
-                        if (e.key === 'Enter' && skipDateInput) {
+                        if (e.key === 'Enter' && !e.repeat && !e.isComposing && e.keyCode !== 229 && skipDateInput) {
                           e.preventDefault();
                           addSkipDate();
                         }
@@ -1107,7 +1192,7 @@
                           <button type="button" class="inline-clear-link" onclick={() => (recEndDate = '')}>清除</button>
                         {/if}
                       </div>
-                      <input id="detail-rec-end-date" class="native-input" type="date" bind:value={recEndDate} />
+                      <input id="detail-rec-end-date" class="native-input" type="date" max="9999-12-31" bind:value={recEndDate} />
                     </div>
                     <label class="field-group">
                       <span>最多重复次数</span>
@@ -1129,15 +1214,12 @@
                   {/if}
                 </div>
 
-                {#if task.recurrence}
+                {#if task.recurrence && !isTaskClosed(task.status)}
                   <div>
                     <m3e-button
                       variant="outlined"
                       size="extra-small"
-                      onclick={() => {
-                        store.toggleDone(task.id, { stopRecurrence: true });
-                        store.detailTaskId = null;
-                      }}
+                      onclick={() => runAction(() => store.toggleDone(task.id, { stopRecurrence: true }))}
                     >
                       <Icon slot="icon" name="stopCircle" size={16} />
                       停止重复并完成
@@ -1170,6 +1252,9 @@
           <textarea
             class="native-input note-textarea"
             bind:value={noteDraft}
+            oncompositionstart={() => (composing = true)}
+            oncompositionend={() => (composing = false)}
+            onblur={() => (composing = false)}
             rows="4"
             placeholder="支持标题、列表、复选框、引用、代码块与安全链接（https/http/mailto）…"
             aria-label="Markdown 备注"
@@ -1180,31 +1265,27 @@
         <m3e-button
           variant="outlined"
           size="extra-small"
-          onclick={() => {
-            const id = task.id;
-            store.detailTaskId = null;
-            store.moveDialogTaskId = id;
-          }}
+          onclick={() => runAction(() => (store.moveDialogTaskId = task.id), true)}
         >
           <Icon slot="icon" name="driveFileMove" size={16} />
           移到清单
         </m3e-button>
         {#if !isTaskClosed(task.status)}
-          <m3e-button variant="outlined" size="extra-small" onclick={() => store.togglePin(task.id)}>
-            <Icon slot="icon" name={task.isPinned ? 'keep' : 'keepOutline'} size={16} />
-            {task.isPinned ? '取消置顶' : '置顶'}
+          <m3e-button variant="outlined" size="extra-small" aria-pressed={pinnedDraft} onclick={() => (pinnedDraft = !pinnedDraft)}>
+            <Icon slot="icon" name={pinnedDraft ? 'keep' : 'keepOutline'} size={16} />
+            {pinnedDraft ? '取消置顶' : '置顶'}
           </m3e-button>
-          {#if !task.nonCompletable}
-            <m3e-button variant="outlined" size="extra-small" onclick={() => store.toggleFocus(task.id)}>
-              <Icon slot="icon" name={task.isFocused ? 'star' : 'starOutline'} size={16} />
-              {task.isFocused ? '移出今日焦点' : '加入今日焦点'}
+          {#if !nonCompletableDraft}
+            <m3e-button variant="outlined" size="extra-small" aria-pressed={focusedDraft} onclick={() => (focusedDraft = !focusedDraft)}>
+              <Icon slot="icon" name={focusedDraft ? 'star' : 'starOutline'} size={16} />
+              {focusedDraft ? '移出今日焦点' : '加入今日焦点'}
             </m3e-button>
           {/if}
         {/if}
         <m3e-button
           variant="outlined"
           size="extra-small"
-          onclick={() => (store.saveTemplateTaskId = task.id)}
+          onclick={() => runAction(() => (store.saveTemplateTaskId = task.id), true)}
         >
           <Icon slot="icon" name="layers" size={16} />
           存为模板
@@ -1213,10 +1294,7 @@
           <m3e-button
             variant="outlined"
             size="extra-small"
-            onclick={() => {
-              store.setAbandoned(task.id, task.status !== 'abandoned');
-              store.detailTaskId = null;
-            }}
+            onclick={() => runAction(() => store.setAbandoned(task.id, task.status !== 'abandoned'))}
           >
             <Icon slot="icon" name={task.status === 'abandoned' ? 'restoreFromTrash' : 'stopCircle'} size={16} />
             {task.status === 'abandoned' ? '恢复待办' : '不再做'}
@@ -1225,11 +1303,7 @@
         <m3e-button
           variant="outlined"
           size="extra-small"
-          onclick={() => {
-            const id = task.id;
-            store.detailTaskId = null;
-            store.softDelete(id);
-          }}
+          onclick={() => runAction(() => store.softDelete(task.id))}
         >
           <Icon slot="icon" name="delete" size={16} />
           移入回收站
@@ -1242,22 +1316,57 @@
       <m3e-button
         class="ai-detail-action"
         variant="tonal"
-        onclick={() => {
-          const id = task.id;
-          store.detailTaskId = null;
-          aiController.openDialog('capture-breakdown', { targetTaskId: id });
-        }}
+        onclick={() => runAction(() => aiController.openDialog('capture-breakdown', { targetTaskId: task.id }))}
       >
         <Icon slot="icon" name="autoAwesome" size={18} />
         AI 拆解子项
       </m3e-button>
     {/if}
-    <m3e-button variant="text" onclick={() => (store.detailTaskId = null)}>取消</m3e-button>
-    <m3e-button variant="filled" disabled={!titleDraft.trim() || (!nonCompletableDraft && invalidScheduleEnd)} onclick={save}>
+    <m3e-button variant="text" onclick={cancel}>取消</m3e-button>
+    <m3e-button variant="filled" disabled={!titleDraft.trim() || (!nonCompletableDraft && invalidScheduleEnd)} onclick={() => save()}>
       保存
     </m3e-button>
   </div>
 </m3e-dialog>
+
+{#if editingTagIds}
+  <m3e-dialog class="compact-dialog" open onclosed={cancelTags}>
+    <span slot="header">选择标签</span>
+    <div class="dialog-stack">
+      <div class="quick-add compact">
+        <div class="quick-add-main">
+          <input class="bare-input" type="text" bind:value={tagInput} aria-label="新建并附加标签"
+            autocomplete="off" placeholder="新建并附加标签…"
+            oncompositionstart={() => (composing = true)}
+            oncompositionend={() => (composing = false)}
+            onblur={() => (composing = false)}
+            onkeydown={(e) => {
+              if (e.key !== 'Enter' || composing || e.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              if (!e.repeat) addTag();
+            }} />
+          <m3e-button variant="tonal" size="extra-small" disabled={!normalizeTagName(tagInput)} onclick={addTag}>添加</m3e-button>
+        </div>
+      </div>
+      <m3e-filter-chip-set multi aria-label="标签">
+        {#each store.tags as tag (tag.id)}
+          <m3e-filter-chip value={tag.id} selected={editingTagIds.includes(tag.id)} oninput={() => toggleTag(tag.id)}>
+            {tag.name}
+          </m3e-filter-chip>
+        {/each}
+        {#each editingTagNames as name (name)}
+          <m3e-filter-chip value={`new:${name}`} selected oninput={() => (editingTagNames = editingTagNames.filter((n) => n !== name))}>
+            {name}
+          </m3e-filter-chip>
+        {/each}
+      </m3e-filter-chip-set>
+    </div>
+    <div slot="actions">
+      <m3e-button variant="text" onclick={cancelTags}>取消</m3e-button>
+      <m3e-button variant="filled" onclick={confirmTags}>完成</m3e-button>
+    </div>
+  </m3e-dialog>
+{/if}
 
 <style>
   .detail-action-grid {

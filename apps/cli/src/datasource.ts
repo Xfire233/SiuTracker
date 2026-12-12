@@ -1,10 +1,11 @@
-import { randomUUID, webcrypto } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID, webcrypto } from 'node:crypto';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import {
   base64Encode,
   cloneSyncMeta,
+  executeAiTool,
   exportSnapshot,
   formatLocalIso,
   formatLocalYmd,
@@ -19,7 +20,9 @@ import {
   syncOnce,
   unlockVaultWithPassphrase,
   utf8Encode,
+  validateAiToolCall,
   type AiToolContext,
+  type AiToolExecutionResult,
   type AppState,
   type ConflictRecord,
   type CryptoPort,
@@ -60,6 +63,7 @@ export type LoadedDatasourceSnapshot =
   | {
       kind: 'file';
       state: AppState;
+      sourceText: string;
     }
   | {
       kind: 'webdav';
@@ -139,6 +143,8 @@ export const nodeHttpPort: HttpPort = {
     const res = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
+      signal: AbortSignal.timeout(60_000),
+      redirect: 'error',
       ...(req.body !== undefined ? { body: req.body } : {}),
     });
     const headers: Record<string, string> = {};
@@ -167,7 +173,7 @@ function readFlagValue(argv: string[], index: number, flagName: string): { value
     return { value: arg.slice(eqIdx + 1), nextIndex: index };
   }
   const next = argv[index + 1];
-  if (next === undefined) {
+  if (next === undefined || next.startsWith('--')) {
     throw new Error(`Missing value for ${flagName}.`);
   }
   return { value: next, nextIndex: index + 1 };
@@ -185,6 +191,7 @@ export function parseDatasourceFlags(
   let cliWebdavDeviceId: string | undefined;
   let allowWrite = false;
   const rest: string[] = [];
+  const seen = new Set<string>();
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -195,6 +202,11 @@ export function parseDatasourceFlags(
     if (arg === '--allow-write') {
       allowWrite = true;
       continue;
+    }
+    if (arg.startsWith('--file') || arg.startsWith('--webdav-')) {
+      const flag = arg.split('=', 1)[0]!;
+      if (seen.has(flag)) throw new Error(`Duplicate option: ${flag}.`);
+      seen.add(flag);
     }
     if (arg === '--file' || arg.startsWith('--file=')) {
       const read = readFlagValue(argv, i, '--file');
@@ -248,48 +260,24 @@ export function parseDatasourceFlags(
   const envFile = env.SIUTRACKER_FILE?.trim() || undefined;
   const envWebdavUrl = env.SIUTRACKER_WEBDAV_URL?.trim() || undefined;
 
-  if (cliFile !== undefined) {
-    return {
-      config: { kind: 'file', filePath: cliFile.trim() },
-      allowWrite,
-      rest,
-    };
-  }
-
-  if (cliWebdavUrl !== undefined) {
-    const rawDeviceId = (cliWebdavDeviceId ?? env.SIUTRACKER_WEBDAV_DEVICE_ID)?.trim() || `cli-${hostname()}`;
-    return {
-      config: {
-        kind: 'webdav',
-        url: cliWebdavUrl.trim(),
-        username: cliWebdavUser ?? env.SIUTRACKER_WEBDAV_USER ?? '',
-        password: cliWebdavPass ?? env.SIUTRACKER_WEBDAV_PASS ?? '',
-        passphrase: cliWebdavPassphrase ?? env.SIUTRACKER_WEBDAV_PASSPHRASE,
-        deviceId: sanitizeDeviceId(rawDeviceId),
-      },
-      allowWrite,
-      rest,
-    };
-  }
-
-  if (envFile && envWebdavUrl) {
+  if (cliFile === undefined && cliWebdavUrl === undefined && envFile && envWebdavUrl) {
     throw new Error('Both SIUTRACKER_FILE and SIUTRACKER_WEBDAV_URL are set; choose one via --file or --webdav-url.');
   }
-
-  if (envFile) {
-    return {
-      config: { kind: 'file', filePath: envFile },
-      allowWrite,
-      rest,
-    };
+  const filePath = cliFile?.trim() ?? (cliWebdavUrl === undefined ? envFile : undefined);
+  if (filePath) {
+    if (cliWebdavUser !== undefined || cliWebdavPass !== undefined || cliWebdavPassphrase !== undefined || cliWebdavDeviceId !== undefined) {
+      throw new Error('WebDAV options cannot be used with a file datasource.');
+    }
+    return { config: { kind: 'file', filePath }, allowWrite, rest };
   }
 
-  if (envWebdavUrl) {
+  const url = cliWebdavUrl?.trim() ?? envWebdavUrl;
+  if (url) {
     const rawDeviceId = (cliWebdavDeviceId ?? env.SIUTRACKER_WEBDAV_DEVICE_ID)?.trim() || `cli-${hostname()}`;
     return {
       config: {
         kind: 'webdav',
-        url: envWebdavUrl,
+        url,
         username: cliWebdavUser ?? env.SIUTRACKER_WEBDAV_USER ?? '',
         password: cliWebdavPass ?? env.SIUTRACKER_WEBDAV_PASS ?? '',
         passphrase: cliWebdavPassphrase ?? env.SIUTRACKER_WEBDAV_PASSPHRASE,
@@ -325,19 +313,35 @@ export function createFileDatasource(filePath: string): ExternalDatasource {
       if (!parsed.ok) {
         throw new Error(`Invalid SiuTracker JSON backup (${parsed.reason}): ${parsed.message}`);
       }
-      return { kind: 'file', state: parsed.state };
+      return { kind: 'file', state: parsed.state, sourceText: raw };
     },
-    async save(nextState: AppState, _loaded: LoadedDatasourceSnapshot, nowIso?: string): Promise<void> {
-      const exported = exportSnapshot(nextState, nowIso ?? new Date().toISOString());
-      await mkdir(dirname(resolvedPath), { recursive: true });
+    async save(nextState: AppState, loaded: LoadedDatasourceSnapshot, nowIso?: string): Promise<void> {
+      if (loaded.kind !== 'file') throw new Error('Mismatched datasource snapshot kind for file save.');
+      // Serialize the compare-and-replace across CLI, MCP and server processes.
+      const lockPath = `${resolvedPath}.lock`;
+      try {
+        await writeFile(lockPath, String(process.pid), { flag: 'wx', mode: 0o600 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new StaleDatasourceError('Backup is locked. Retry after the other writer finishes; check the .lock owner if this persists.', { cause: err });
+        }
+        throw err;
+      }
       const tmpPath = `${resolvedPath}.tmp-${process.pid}-${randomUUID()}`;
       try {
-        await writeFile(tmpPath, exported, 'utf8');
+        if (await readFile(resolvedPath, 'utf8') !== loaded.sourceText) {
+          throw new StaleDatasourceError('Backup changed since loading. Re-read and retry.');
+        }
+        const exported = exportSnapshot(nextState, nowIso ?? new Date().toISOString());
+        await writeFile(tmpPath, exported, { flag: 'wx', mode: 0o600 });
         await rename(tmpPath, resolvedPath);
       } catch (err) {
+        if (err instanceof StaleDatasourceError) throw err;
         await unlink(tmpPath).catch(() => undefined);
         const detail = err instanceof Error ? err.message : String(err);
         throw new Error(`Failed to atomically write backup file (${resolvedPath}): ${detail}`, { cause: err });
+      } finally {
+        await unlink(lockPath);
       }
     },
   };
@@ -394,13 +398,15 @@ export function createWebDavDatasource(options: {
     throw new Error(`Unsupported WebDAV URL protocol: ${parsedUrl.protocol}`);
   }
 
+  if (parsedUrl.username || parsedUrl.password || /[?#\\]/.test(baseUrl)) {
+    throw new Error('WebDAV URL must not contain credentials, queries or fragments. Use the WebDAV user/password options.');
+  }
   const endpoint: WebDavEndpoint = {
     baseUrl,
     username: options.username ?? '',
     password: options.password ?? '',
   };
-  const urlEmbeddedPassword = parsedUrl.password || undefined;
-  const secrets = [endpoint.password, options.passphrase, urlEmbeddedPassword];
+  const secrets = [endpoint.password, options.passphrase, buildBasicAuthHeaders(endpoint).Authorization];
   const deviceId = sanitizeDeviceId(options.deviceId?.trim() || `cli-${hostname()}`);
   const http = options.http ?? nodeHttpPort;
   const crypto = options.crypto ?? nodeCryptoPort;
@@ -509,7 +515,7 @@ export function createWebDavDatasource(options: {
           });
 
         let res = await runSync();
-        if (!res.ok && res.code === 'NOT_FOUND') {
+        if (!res.ok && res.code === 'NOT_FOUND' && loaded.peerCount === 0) {
           const mkRes = await http.request({
             method: 'MKCOL',
             url: `${endpoint.baseUrl}/devices/`,
@@ -562,6 +568,43 @@ export function createToolContext(allowWrite: boolean): AiToolContext {
     nextId: () => randomUUID(),
     allowWrite,
   };
+}
+
+class StaleDatasourceError extends Error {}
+
+/** All hosts authorize before I/O and report success only after persistence. */
+export async function runExternalTool(
+  datasource: ExternalDatasource, name: string, args: unknown, allowWrite: boolean,
+): Promise<AiToolExecutionResult> {
+  const invalid = validateAiToolCall(name, args === undefined ? {} : args, allowWrite);
+  if (invalid) return invalid;
+  const loaded = await datasource.load();
+  const ctx = createToolContext(allowWrite);
+  if (loaded.kind === 'webdav') {
+    // Each fresh merge starts from an empty state, so local rev alone cannot
+    // distinguish two versions of the same remote object. Bind the base to
+    // this vault and the clocks of just the observed entities.
+    ctx.versionForBase = (base) => {
+      const hash = createHash('sha256').update(loaded.manifest.vaultId);
+      for (const id of Object.keys(base.taskRevs).sort()) {
+        hash.update(JSON.stringify(['task', id, Object.entries(loaded.meta.taskClocks[id] ?? {}).sort()]));
+      }
+      for (const id of Object.keys(base.tagRevs).sort()) {
+        hash.update(JSON.stringify(['tag', id, Object.entries(loaded.meta.tagClocks[id] ?? {}).sort()]));
+      }
+      return hash.digest('hex');
+    };
+  }
+  const result = executeAiTool(loaded.state, name, args, ctx);
+  if (result.ok && result.mutated && result.nextState) {
+    try {
+      await datasource.save(result.nextState, loaded, ctx.nowIso);
+    } catch (err) {
+      if (!(err instanceof StaleDatasourceError)) throw err;
+      return { ok: false, code: 'STALE', message: err.message };
+    }
+  }
+  return result;
 }
 
 export function withSerializedExecution(): <T>(fn: () => Promise<T>) => Promise<T> {

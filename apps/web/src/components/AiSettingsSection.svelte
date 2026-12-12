@@ -26,11 +26,18 @@
   let statusMessage = $state('');
   let statusError = $state(false);
 
+  const busy = $derived(saving || clearing || aiController.testing);
   let saveDisabled = $derived(
-    saving || (!isNative && secretMode === 'local' && !webLocalRiskAccepted),
+    busy || (!isNative && secretMode === 'local' && !webLocalRiskAccepted),
   );
 
+  function clearFeedback(): void {
+    aiController.testStatus = null;
+    statusMessage = '';
+  }
+
   function handleProviderChange(nextProvider: AiProvider): void {
+    clearFeedback();
     const trimmed = baseUrl.trim();
     const presets = Object.values(DEFAULT_AI_BASE_URLS);
     if (!trimmed || presets.includes(trimmed)) {
@@ -43,7 +50,17 @@
     enabled = next;
     statusMessage = '';
     statusError = false;
-    await aiController.setEnabled(next);
+    saving = true;
+    aiController.testStatus = null;
+    try {
+      await aiController.setEnabled(next);
+    } catch {
+      enabled = aiController.enabled;
+      statusError = true;
+      statusMessage = next ? '无法开启，请检查本机存储权限。' : '本次已关闭，但无法保存；重新打开应用后请再次检查。';
+    } finally {
+      saving = false;
+    }
   }
 
   async function handleSave(): Promise<void> {
@@ -51,6 +68,7 @@
     statusMessage = '';
     statusError = false;
     try {
+      aiController.testStatus = null;
       const res = await aiController.saveSettings(
         {
           enabled,
@@ -70,6 +88,9 @@
       apiKeyInput = '';
       statusError = false;
       statusMessage = '已保存 AI 设置。';
+    } catch {
+      statusError = true;
+      statusMessage = '保存失败，请检查本机存储权限后重试。';
     } finally {
       saving = false;
     }
@@ -93,10 +114,14 @@
     statusMessage = '';
     statusError = false;
     try {
+      aiController.testStatus = null;
       await aiController.clearSecret();
       apiKeyInput = '';
       statusError = false;
       statusMessage = '已清除本机 AI 密钥（不会影响网盘同步）。';
+    } catch {
+      statusError = true;
+      statusMessage = '未能清除本机 AI 密钥，请检查存储权限后重试。';
     } finally {
       clearing = false;
     }
@@ -122,6 +147,7 @@
       </div>
       <m3e-switch
         checked={enabled}
+        disabled={busy}
         aria-label="开启 AI 助手"
         onchange={(e: Event) => {
           const el = e.currentTarget as HTMLElement & { checked?: boolean };
@@ -139,6 +165,7 @@
           <select
             class="native-input"
             aria-label="接口格式"
+            disabled={busy}
             value={provider}
             onchange={(e) => handleProviderChange((e.currentTarget as HTMLSelectElement).value as AiProvider)}
           >
@@ -153,6 +180,8 @@
           <input
             class="native-input"
             type="text"
+            disabled={busy}
+            oninput={clearFeedback}
             placeholder="gpt-4o-mini"
             bind:value={model}
           />
@@ -164,6 +193,8 @@
         <input
           class="native-input"
           type="url"
+          disabled={busy}
+          oninput={clearFeedback}
           placeholder={DEFAULT_AI_BASE_URLS[provider]}
           bind:value={baseUrl}
         />
@@ -174,13 +205,15 @@
         <input
           class="native-input"
           type="password"
+          disabled={busy}
+          oninput={clearFeedback}
           autocomplete="off"
           placeholder={aiController.hasSavedSecret ? '已保存密钥，不改请留空' : '输入密钥（不会导出或同步到网盘）'}
           bind:value={apiKeyInput}
         />
       </label>
 
-      <fieldset class="ai-radio-group">
+      <fieldset class="ai-radio-group" disabled={busy}>
         <legend class="triage-group-label">密钥保存方式</legend>
         {#if isNative}
           <label class="ai-radio-option">
@@ -252,7 +285,7 @@
         <m3e-button
           variant="tonal"
           size="small"
-          disabled={aiController.testing || saving}
+          disabled={busy}
           onclick={() => void handleTest()}
         >
           {aiController.testing ? '测试中…' : '测试连接'}
@@ -261,7 +294,7 @@
         <m3e-button
           variant="outlined"
           size="small"
-          disabled={clearing || (!aiController.hasSavedSecret && !aiController.hasActiveKey && !apiKeyInput.trim())}
+          disabled={busy || (!aiController.storageError && !aiController.hasSavedSecret && !aiController.hasActiveKey && !apiKeyInput.trim())}
           onclick={() => void handleClearSecret()}
         >
           清除密钥
@@ -269,6 +302,9 @@
       </div>
 
       <div class="ai-status-region" aria-live="polite">
+        {#if aiController.storageError}
+          <div class="backup-error" role="alert">{aiController.storageError}</div>
+        {/if}
         {#if statusMessage}
           <div class={statusError ? 'backup-error' : 'ai-status-msg ok'}>{statusMessage}</div>
         {/if}

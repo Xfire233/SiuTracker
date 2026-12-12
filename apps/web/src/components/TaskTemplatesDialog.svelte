@@ -1,8 +1,12 @@
 <script lang="ts">
-  import { isInInboxScope, isTaskClosed, type Task, type TaskTemplateNode } from '@siutracker/core';
+  import { isInInboxScope, type TaskTemplateNode } from '@siutracker/core';
   import { formatShortDate } from '../lib/dateFormat';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+
+  let { listTargets }: {
+    listTargets: { id: string; title: string; depth: number; inInbox: boolean }[];
+  } = $props();
 
   function countNodes(node: TaskTemplateNode): number {
     let total = 1;
@@ -18,118 +22,60 @@
       : null,
   );
 
-  let templateName = $state('');
-  let lastSaveTaskId: string | null = null;
-  $effect(() => {
-    const id = store.saveTemplateTaskId;
-    if (id !== null && id !== lastSaveTaskId) {
-      const task = store.state.tasks[id];
-      templateName = task && task.deletedAt === null ? task.title : '';
-    } else if (id === null) {
-      templateName = '';
-    }
-    lastSaveTaskId = id;
-  });
+  let templateName = $state(store.saveTemplateTaskId ? store.getTaskById(store.saveTemplateTaskId)?.title ?? '' : '');
+  let composing = false;
+  let applyError = $state('');
 
   function submitSaveTemplate(): void {
-    if (!saveSourceTask || !templateName.trim()) return;
+    if (composing || !saveSourceTask || !templateName.trim()) return;
     store.saveTaskAsTemplate(saveSourceTask.id, templateName);
   }
 
-  function encodeTarget(target: { parentId: string | null; status: 'inbox' | 'active' } | null): string {
-    if (target?.parentId) {
-      const parent = store.state.tasks[target.parentId];
-      if (parent && parent.deletedAt === null) {
-        return `parent:${parent.id}`;
-      }
-    }
-    const status = target?.status ?? store.createDefaults.defaultDestination;
-    return status === 'inbox' ? 'root:inbox' : 'root:active';
+  const target = store.templatesDialogTarget;
+  const originalParentId = target?.parentId;
+  let targetValue = $state(originalParentId
+    ? `parent:${originalParentId}` : `root:${target?.status ?? store.createDefaults.defaultDestination}`);
+  let selectedParentId = $derived(targetValue.startsWith('parent:') ? targetValue.slice(7) : null);
+  let missingTarget = $derived(Boolean(selectedParentId && !store.getTaskById(selectedParentId)));
+  let extraTarget = $derived(originalParentId && !listTargets.some((item) => item.id === originalParentId)
+    ? store.getTaskById(originalParentId) : null);
+
+  function closeTemplates(): void {
+    store.templatesDialogOpen = false;
+    store.templatesDialogTarget = null;
   }
 
-  function parseTarget(value: string): { parentId: string | null; status: 'inbox' | 'active' } {
-    if (value.startsWith('parent:')) {
-      const parentId = value.slice('parent:'.length);
-      const parent = store.state.tasks[parentId];
-      if (parent && parent.deletedAt === null) {
-        return {
-          parentId,
-          status: isInInboxScope(store.state.tasks, parentId) ? 'inbox' : 'active',
-        };
-      }
+  function applyTemplate(templateId: string): void {
+    if (!store.templatesDialogOpen || missingTarget) return;
+    const inbox = selectedParentId
+      ? isInInboxScope(store.state.tasks, selectedParentId) : targetValue === 'root:inbox';
+    if (!store.applyTaskTemplate(templateId, { parentId: selectedParentId, status: inbox ? 'inbox' : 'active' })) {
+      applyError = '未能创建待办，请检查模板和保存位置。';
     }
-    return {
-      parentId: null,
-      status: value === 'root:inbox' ? 'inbox' : 'active',
-    };
   }
 
-  let targetValue = $state('root:active');
-  let wasTemplatesOpen = false;
-  $effect(() => {
-    if (store.templatesDialogOpen && !wasTemplatesOpen) {
-      targetValue = encodeTarget(store.templatesDialogTarget);
-    }
-    wasTemplatesOpen = store.templatesDialogOpen;
-  });
-
-  let listTargets = $derived.by(() => {
-    if (!store.templatesDialogOpen) {
-      return [] as Array<{ id: string; title: string; depth: number; inInbox: boolean }>;
-    }
-    const byParent: Record<string, Task[]> = {};
-    const keyOf = (pid: string | null) => pid ?? '__root__';
-    for (const t of Object.values(store.state.tasks)) {
-      if (t.deletedAt !== null || isTaskClosed(t.status)) continue;
-      const key = keyOf(t.parentId);
-      (byParent[key] ??= []).push(t);
-    }
-    const out: Array<{ id: string; title: string; depth: number; inInbox: boolean }> = [];
-    const seen: Record<string, true> = {};
-    const walk = (parentId: string | null, depth: number, inInbox: boolean) => {
-      const kids = (byParent[keyOf(parentId)] ?? []).sort(
-        (a, b) => a.order - b.order || a.id.localeCompare(b.id),
-      );
-      for (const k of kids) {
-        if (parentId === null && (k.status === 'inbox') !== inInbox) continue;
-        const isDeclaredList = Boolean(k.isList || k.nonCompletable);
-        if (isDeclaredList) {
-          seen[k.id] = true;
-          out.push({ id: k.id, title: k.title, depth, inInbox });
-        }
-        walk(k.id, isDeclaredList ? depth + 1 : depth, inInbox);
-      }
+  function confirmRemove(id: string, name: string): void {
+    store.confirmDialog = {
+      title: '删除模板？',
+      message: `删除「${name}」不会影响已创建的待办。此操作无法撤销。`,
+      confirmLabel: '删除模板',
+      onConfirm: () => store.removeTaskTemplate(id),
     };
-    walk(null, 0, false);
-    walk(null, 0, true);
-
-    const presetParentId = store.templatesDialogTarget?.parentId;
-    if (presetParentId && !seen[presetParentId]) {
-      const presetTask = store.state.tasks[presetParentId];
-      if (presetTask && presetTask.deletedAt === null) {
-        out.unshift({
-          id: presetTask.id,
-          title: presetTask.title,
-          depth: 0,
-          inInbox: isInInboxScope(store.state.tasks, presetTask.id),
-        });
-      }
-    }
-    return out;
-  });
+  }
 </script>
 
 <!-- Dialog 1: Save task subtree as template -->
+{#if store.saveTemplateTaskId !== null}
 <m3e-dialog
   class="compact-dialog"
-  open={store.saveTemplateTaskId !== null}
+  open
   onclosed={() => (store.saveTemplateTaskId = null)}
 >
   <span slot="header">存为模板</span>
   {#if saveSourceTask}
     <div class="dialog-stack">
       <p class="setting-desc" style="margin: 0;">
-        会连同下面所有子待办、优先级、标签和重复规则一起保存为模板，之后可随时一键复制。
+        保存当前待办及最多 20 层子项，保留备注、优先级、标签和重复规则，不复制日期。
       </p>
       <label class="field-group">
         <span>模板名称</span>
@@ -139,16 +85,22 @@
           bind:value={templateName}
           placeholder="输入模板名称…"
           aria-label="模板名称"
+          autocomplete="off"
+          oncompositionstart={() => (composing = true)}
+          oncompositionend={() => (composing = false)}
+          onblur={() => (composing = false)}
           onkeydown={(e) => {
-            if (e.isComposing || e.keyCode === 229) return;
+            if (composing || e.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter') {
               e.preventDefault();
-              submitSaveTemplate();
+              if (!e.repeat) submitSaveTemplate();
             }
           }}
         />
       </label>
     </div>
+  {:else}
+    <span role="alert">这条待办已删除，无法存为模板。</span>
   {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={() => (store.saveTemplateTaskId = null)}>取消</m3e-button>
@@ -161,31 +113,17 @@
     </m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Dialog 2: Create tasks from saved templates -->
+{#if store.templatesDialogOpen}
 <m3e-dialog
   class="compact-dialog"
-  open={store.templatesDialogOpen}
-  onclosed={() => {
-    store.templatesDialogOpen = false;
-    store.templatesDialogTarget = null;
-  }}
+  open
+  onclosed={closeTemplates}
 >
   <span slot="header">从模板新建</span>
-  {#if store.templatesDialogOpen}
     <div class="dialog-stack">
-      <label class="field-group">
-        <span>创建到</span>
-        <select class="native-input task-tpl-target" aria-label="导入位置" bind:value={targetValue}>
-          <option value="root:active">待办（最外层）</option>
-          <option value="root:inbox">收集箱（最外层）</option>
-          {#each listTargets as item (item.id)}
-            <option value={`parent:${item.id}`}>
-              {'　'.repeat(Math.min(item.depth, 4))}{item.title}{item.inInbox ? '（收集箱）' : ''}
-            </option>
-          {/each}
-        </select>
-      </label>
 
       {#if store.taskTemplates.length === 0}
         <div class="empty-state" style="padding: 18px 10px;">
@@ -195,6 +133,29 @@
           </p>
         </div>
       {:else}
+      <label class="field-group">
+        <span>创建到</span>
+        <select class="native-input task-tpl-target" aria-label="导入位置" bind:value={targetValue}>
+          {#if missingTarget}
+            <option value={targetValue} disabled>原清单已删除</option>
+          {/if}
+          {#if extraTarget}
+            <option value={`parent:${extraTarget.id}`}>{extraTarget.title}</option>
+          {/if}
+          <option value="root:active">待办（最外层）</option>
+          <option value="root:inbox">收集箱（最外层）</option>
+          {#each listTargets as item (item.id)}
+            <option value={`parent:${item.id}`}>
+              {'　'.repeat(Math.min(item.depth, 4))}{item.title}{item.inInbox ? '（收集箱）' : ''}
+            </option>
+          {/each}
+        </select>
+      </label>
+        {#if missingTarget}
+          <span role="alert">原清单已删除，请重新选择保存位置。</span>
+        {:else if applyError}
+          <span role="alert">{applyError}</span>
+        {/if}
         <div class="task-tpl-list">
           {#each store.taskTemplates as tpl (tpl.id)}
             <div class="task-tpl-item">
@@ -211,14 +172,17 @@
                 <m3e-button
                   variant="tonal"
                   size="extra-small"
-                  onclick={() => store.applyTaskTemplate(tpl.id, parseTarget(targetValue))}
+                  aria-label={`使用模板「${tpl.name}」`}
+                  disabled={missingTarget}
+                  onclick={() => applyTemplate(tpl.id)}
                 >
                   使用
                 </m3e-button>
                 <m3e-button
                   variant="text"
                   size="extra-small"
-                  onclick={() => store.removeTaskTemplate(tpl.id)}
+                  aria-label={`删除模板「${tpl.name}」`}
+                  onclick={() => confirmRemove(tpl.id, tpl.name)}
                 >
                   删除
                 </m3e-button>
@@ -228,8 +192,8 @@
         </div>
       {/if}
     </div>
-  {/if}
   <div slot="actions">
-    <m3e-button variant="text" onclick={() => (store.templatesDialogOpen = false)}>关闭</m3e-button>
+    <m3e-button variant="text" onclick={closeTemplates}>关闭</m3e-button>
   </div>
 </m3e-dialog>
+{/if}

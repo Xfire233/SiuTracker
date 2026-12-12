@@ -4,10 +4,10 @@
 
 ## 当前阶段
 
-- **阶段**：所有规划里程碑 **M0–M4（含 M3c `apps/server` Go `embed.FS` 单二进制宿主）** 均已完成；本轮 11 项界面与交互改进已实现并完成 API 35 AVD 验收，功能变更见 [`CHANGELOG.md` 的 Unreleased](./CHANGELOG.md#unreleased)。
-- **当前基线**：基于 `dca6faa` 的 11 项界面改进与模糊时段配置已集成回 `main`；独立工作树 `SiuTracker-ui-polish` 暂保留。Android 版本推进至 `1.1`（`versionCode = 2`）。
+- **阶段**：M0–M4 已交付。数据保护、性能与移动体验改进见 [1.2](./CHANGELOG.md#12---2026-12-12)。
+- **当前版本**：Android 侧载版 `1.2`（`versionCode = 3`），兼容从 `1.1` 覆盖升级。上次实机安装验证为 `1.1`。
 - **未决设计问题**：无（`ADR-0008` 已取代 `ADR-0004` 待决状态）。
-- **本轮验证（2026-12-11）**：7 个相关核心测试文件共 74 项通过；CLI / HTTP / MCP 外部集成 8 项通过；core / web / CLI / MCP 类型检查与改动范围 ESLint 通过；Web / Node 生产构建、Capacitor 同步与 Android `assembleDebug` 通过。AVD 实测覆盖 11 项功能、375px 窄屏、横屏、亮暗/系统主题、减少动态效果、菜单上下边界与真实触摸手势；补充浏览器大字号检查已通过。截图及本机环境信息见本工作树 `.local/`。
+- **验证覆盖**：核心树、视图、导入导出、同步、提醒与 AI 提案；CLI / HTTP / MCP 与 Go 宿主；浏览器离线冷启动、窄屏与多窗口冲突；API 35 AVD 快录、滑动、整理、整支移动与系统文件保存。设备验收只用隔离测试数据，不代表真实网盘和长期后台行为已验收。
 
 ## 里程碑总览
 
@@ -32,13 +32,13 @@
 
 ## 下一步行动
 
-1. 后续按需收集手机端使用反馈；本机 APK、安装记录与签名环境见 `.local/ACTIVE_HANDOFF.md`。
-2. 构建仍报告 Vite 大 chunk 与 Gradle 弃用提示，均未阻断构建；不在本轮界面改进中调整打包策略。
+1. 优先补充真实 WebDAV 多设备弱网与原生日历权限变更、重启、长时间待机行为的验证；不使用用户的真实数据做破坏性测试。
+2. Vite 入口体积仍需注意。性能比较使用相同生产构建条件、同一批待办与相同交互，不以静态规则计数作为性能指标。
 
 ## 风险与前置留意
 
 - **`@m3e/web@2.14.1` 实测特性**：`M3eSnackbar.open` 将 `<m3e-snackbar>` 挂在 `document.body`；应用将 `<m3e-theme>` 直接挂在 body 下，以组件生成的全局色彩令牌统一页面与 Snackbar。`m3e-badge` 仅 `medium`/`large` 显示数字文本；移动端导航需覆写 `--m3e-nav-bar-vertical-item-width`；`<m3e-nav-item>` 选中态通过 `syncSelected` action 同步。
-- **Bundle 拆分**：`BoardView`、`CalendarView`、`SearchView`、`CustomPageView` 与 `AiAssistantDialog` 均通过缓存的动态 `import()` 按需加载，保持默认首页与关闭 AI 时的 chunk 精简。
+- **按需加载**：看板、日历、搜索、自定义页面、设置与 AI 助手按需加载。首次在线安装后应验证离线打开各视图，而不只是默认首页。
 - **Go / JDK 工具链**：构建 `apps/server`（M3c）需 Go 1.24+；构建 `apps/web/android`（Capacitor `9.1.1`）需 `JAVA_HOME` 指向 JDK 21+（如本机 JBR 25）。
 - **侧载签名**：覆盖安装须保持手机现有签名身份。本机测试版延用既有调试证书签署 Release 构建，不等同于应用商店正式发行签名；密钥与 APK 均不入库。
 - **清洁借鉴边界**：参考 `Mindwtr`、`OpenTodo`、`organice` 时仅借鉴设计思路，不复制 `AGPL-3.0` 源码以保持 `MIT` 纯净。

@@ -71,9 +71,12 @@ export interface AndroidCalendarPrefs {
   readCalendarIds: string[];
   pushEnabled: boolean;
   targetCalendarId: string | null;
+  cleanupPending?: boolean;
+  readFailed?: boolean;
 }
 
 interface SiuTrackerNativePluginContract {
+  saveExportFile(options: { filename: string; mime: string; content: string }): Promise<{ saved: boolean }>;
   httpRequest(options: {
     method: string;
     url: string;
@@ -105,11 +108,10 @@ interface SiuTrackerNativePluginContract {
     calendarIds: string[];
     startYmd: string;
     endYmd: string;
-    excludeCalendarId: string | null;
   }): Promise<{ events: ExternalCalendarEvent[] }>;
   pushCalendarTasks(options: {
     targetCalendarId: string;
-    items: CalendarPushItem[];
+    items: Omit<CalendarPushItem, 'fingerprint'>[];
   }): Promise<CalendarPushStats>;
   clearPushedCalendarEvents(): Promise<{ deleted: number }>;
   peekCaptureQueue(): Promise<{ items: PendingCaptureItem[] }>;
@@ -119,7 +121,7 @@ interface SiuTrackerNativePluginContract {
   updateWidgetSummary(summary: WidgetSummary): Promise<void>;
   consumeLaunchTaskId(): Promise<{ taskId: string | null }>;
   exitApp(): Promise<void>;
-  addListener(eventName: 'appResumed' | 'appPaused' | 'hardwareBack', listener: () => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'appResumed' | 'appPaused' | 'hardwareBack' | 'queueChanged', listener: () => void): Promise<PluginListenerHandle>;
   addListener(eventName: 'openTask', listener: (payload: { taskId?: string }) => void): Promise<PluginListenerHandle>;
 }
 
@@ -130,6 +132,13 @@ let overridesInstalled = false;
 
 export function isAndroidNative(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+/** Only cancelling the system document picker resolves to false. */
+export async function saveExportFile(filename: string, mime: string, content: string): Promise<boolean> {
+  if (!isAndroidNative()) throw new Error('仅 Android 应用支持系统文件保存。');
+  const { saved } = await nativePlugin.saveExportFile({ filename, mime, content });
+  return saved;
 }
 
 /** Wires native OkHttp (CORS-free WebDAV), Android Keystore credential storage, and Wi-Fi state before app mount. */
@@ -176,28 +185,31 @@ export function installAndroidOverrides(): void {
 export function loadAndroidCalendarPrefs(): AndroidCalendarPrefs {
   try {
     const raw = localStorage.getItem(KEY_CALENDAR_PREFS);
-    if (!raw) return { readCalendarIds: [], pushEnabled: false, targetCalendarId: null };
+    if (raw === null) return { readCalendarIds: [], pushEnabled: false, targetCalendarId: null };
     const parsed = JSON.parse(raw) as Partial<AndroidCalendarPrefs>;
+    if (!Array.isArray(parsed.readCalendarIds) || typeof parsed.pushEnabled !== 'boolean' ||
+        !parsed.readCalendarIds.every((id) => typeof id === 'string' && /^\d+$/.test(id)) ||
+        (parsed.targetCalendarId !== null && (typeof parsed.targetCalendarId !== 'string' || !/^\d+$/.test(parsed.targetCalendarId))) ||
+        (parsed.pushEnabled && !parsed.targetCalendarId)) {
+      throw new Error('日历绑定数据无法识别');
+    }
     return {
-      readCalendarIds: Array.isArray(parsed.readCalendarIds)
-        ? parsed.readCalendarIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
-        : [],
-      pushEnabled: Boolean(parsed.pushEnabled),
-      targetCalendarId:
-        typeof parsed.targetCalendarId === 'string' && parsed.targetCalendarId.length > 0
-          ? parsed.targetCalendarId
-          : null,
+      readCalendarIds: parsed.readCalendarIds,
+      pushEnabled: parsed.pushEnabled,
+      cleanupPending: !parsed.pushEnabled && parsed.cleanupPending === true,
+      targetCalendarId: parsed.targetCalendarId,
     };
   } catch {
-    return { readCalendarIds: [], pushEnabled: false, targetCalendarId: null };
+    return { readCalendarIds: [], pushEnabled: false, targetCalendarId: null, readFailed: true };
   }
 }
 
-export function saveAndroidCalendarPrefs(prefs: AndroidCalendarPrefs): void {
+export function saveAndroidCalendarPrefs(prefs: AndroidCalendarPrefs): boolean {
   try {
     localStorage.setItem(KEY_CALENDAR_PREFS, JSON.stringify(prefs));
+    return true;
   } catch {
-    // Ignore storage quota restrictions.
+    return false;
   }
 }
 
@@ -224,10 +236,9 @@ export const androidNative = {
     calendarIds: string[];
     startYmd: string;
     endYmd: string;
-    excludeCalendarId: string | null;
   }) => (await nativePlugin.readCalendarEvents(options)).events,
   pushCalendarTasks: (targetCalendarId: string, items: CalendarPushItem[]) =>
-    nativePlugin.pushCalendarTasks({ targetCalendarId, items }),
+    nativePlugin.pushCalendarTasks({ targetCalendarId, items: items.map(({ fingerprint: _fingerprint, ...row }) => row) }),
   clearPushedCalendarEvents: () => nativePlugin.clearPushedCalendarEvents(),
   peekCaptureQueue: async () => (await nativePlugin.peekCaptureQueue()).items,
   ackCaptureQueue: (ids: string[]) => nativePlugin.ackCaptureQueue({ ids }),
@@ -238,6 +249,7 @@ export const androidNative = {
   exitApp: () => nativePlugin.exitApp(),
   onAppResumed: (cb: () => void) => nativePlugin.addListener('appResumed', cb),
   onAppPaused: (cb: () => void) => nativePlugin.addListener('appPaused', cb),
+  onQueueChanged: (cb: () => void) => nativePlugin.addListener('queueChanged', cb),
   onHardwareBack: (cb: () => void) => nativePlugin.addListener('hardwareBack', cb),
   onOpenTask: (cb: (taskId: string) => void) =>
     nativePlugin.addListener('openTask', (payload) => {

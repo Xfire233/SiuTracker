@@ -1,8 +1,8 @@
-import { resolveEffectivePriority } from './priority';
+import { PRIORITY_RANK, resolveEffectivePriority } from './priority';
 import { listActiveTags } from './tags';
 import { isDueOverdue, resolveDue } from './time';
 import { getBreadcrumb } from './tree';
-import type { AppState, EffectivePriority, Task } from './types';
+import type { AppState, ResolvedPriority, Task } from './types';
 
 export type AiScenario = 'inbox-triage' | 'capture-breakdown' | 'qa-focus' | 'board-design';
 
@@ -11,21 +11,16 @@ export interface AiContextStats {
   taskCount: number;
   tagCount: number;
   approxChars: number;
+  pageCount: number;
+  ancestorCount: number;
 }
 
 export interface BuiltAiContext {
   systemPrompt: string;
   userMessage: string;
   stats: AiContextStats;
+  instructionChars: number;
 }
-
-const PRIO_RANK: Readonly<Record<EffectivePriority, number>> = {
-  urgent: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-  none: 0,
-};
 
 const RESPONSE_CONTRACT = `你是 SiuTracker 的极简个人待办助手。SiuTracker 只有单一递归实体 Task（既可是单条待办也可包含子 Task），状态仅 inbox / active / done / abandoned（不再做），无 Project/Folder/Waiting/Someday。
 优先级（inherit / none / low / medium / high / urgent）与日期严格正交：无日期的高优/紧急 Task 是一等公民，切勿催填或编造日期。
@@ -56,8 +51,8 @@ const BOARD_DESIGN_CONTRACT = `【自定义视图 / 看板设计扩展】
 2. 四象限等宫格对比页可用 layout:"grid-2" 搭配多个 list 分区（常用 leavesOnly:true + priorities + dueState）。
 3. 主题/标签聚合可直接用 source.kind:"tag" + tagName 或 filter.tagNames（支持自动建标签）；日程流可用 presentation:"agenda"。`;
 
-function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso: string, tagNameById: Map<string, string>) {
-  const eff = resolveEffectivePriority(task.id, state.tasks).value;
+function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso: string, tagNameById: Map<string, string>,
+  eff = resolveEffectivePriority(task.id, state.tasks).value) {
   const due = resolveDue(task);
   return {
     id: task.id,
@@ -99,6 +94,7 @@ export function buildAiScenarioContext(input: {
 
   let payload: Record<string, unknown>;
   let sentTaskCount: number;
+  let ancestorCount = 0;
 
   if (scenario === 'inbox-triage') {
     const inbox = live
@@ -130,13 +126,15 @@ export function buildAiScenarioContext(input: {
         .slice(0, 30)
         .map((t) => compactTask(state, t, todayYmd, nowLocalIso, tagNameById));
       sentTaskCount = 1 + children.length;
+      const breadcrumb = getBreadcrumb(state.tasks, validTarget.id).map((b) => b.title);
+      ancestorCount = breadcrumb.length;
       payload = {
         scenario: 'breakdown-task',
         today: todayYmd,
         targetTask: {
           ...compactTask(state, validTarget, todayYmd, nowLocalIso, tagNameById),
           note: validTarget.note.slice(0, 1200),
-          breadcrumb: getBreadcrumb(state.tasks, validTarget.id).map((b) => b.title),
+          breadcrumb,
         },
         existingChildren: children,
         tags: tagPayload,
@@ -198,20 +196,17 @@ export function buildAiScenarioContext(input: {
         '请结合现有分类容器、标签与已建页面，设计一个清晰好用的自定义看板或聚合页面（使用 create_custom_page，必要时搭配 create_tag 或 nonCompletable 阶段列）。',
     };
   } else {
+    const priorities = new Map<string, ResolvedPriority>();
     const incomplete = live
       .filter((t) => t.status !== 'done' && t.status !== 'abandoned')
+      .map((task) => ({ task, priority: resolveEffectivePriority(task.id, state.tasks, priorities).value, due: resolveDue(task)?.value ?? '9999-99-99' }))
       .sort((a, b) => {
-        if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1;
-        const pa = PRIO_RANK[resolveEffectivePriority(a.id, state.tasks).value];
-        const pb = PRIO_RANK[resolveEffectivePriority(b.id, state.tasks).value];
-        if (pa !== pb) return pb - pa;
-        const da = resolveDue(a)?.value ?? '9999-99-99';
-        const db = resolveDue(b)?.value ?? '9999-99-99';
-        if (da !== db) return da.localeCompare(db);
-        return a.order - b.order || a.id.localeCompare(b.id);
+        if (a.task.isFocused !== b.task.isFocused) return a.task.isFocused ? -1 : 1;
+        return PRIORITY_RANK[b.priority] - PRIORITY_RANK[a.priority] || a.due.localeCompare(b.due) ||
+          a.task.order - b.task.order || a.task.id.localeCompare(b.task.id);
       })
       .slice(0, 100)
-      .map((t) => compactTask(state, t, todayYmd, nowLocalIso, tagNameById));
+      .map(({ task, priority }) => compactTask(state, task, todayYmd, nowLocalIso, tagNameById, priority));
     sentTaskCount = incomplete.length;
     payload = {
       scenario: 'qa-focus',
@@ -229,10 +224,13 @@ export function buildAiScenarioContext(input: {
   return {
     systemPrompt,
     userMessage,
+    instructionChars: JSON.stringify(payload.instruction).length,
     stats: {
       scenario,
       taskCount: sentTaskCount,
       tagCount: activeTags.length,
+      ancestorCount,
+      pageCount: scenario === 'board-design' ? state.viewConfig.customPages.length : 0,
       approxChars: systemPrompt.length + userMessage.length,
     },
   };

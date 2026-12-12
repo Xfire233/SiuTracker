@@ -165,7 +165,7 @@ function buildSampleBackup(): { state: AppState; json: string; todayYmd: string 
 
 async function spawnServe(args: string[]): Promise<{
   child: ChildProcessWithoutNullStreams;
-  startup: { ok: boolean; url: string; mode: string; tokenGenerated: boolean; token: string };
+  startup: { ok: boolean; url: string; mode: string; tokenGenerated: boolean; token?: string };
 }> {
   const child = spawn(process.execPath, [CLI_BUNDLE, 'serve', ...args], {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -178,7 +178,7 @@ async function spawnServe(args: string[]): Promise<{
     url: string;
     mode: string;
     tokenGenerated: boolean;
-    token: string;
+    token?: string;
   }>();
   let buf = '';
   let errBuf = '';
@@ -652,6 +652,36 @@ describe('M4 CLI bundle (read commands, propose, read-only default, stale protec
     const searchCreatedData = JSON.parse(searchCreated.stdout) as { data: { tasks: Array<{ title: string }> } };
     expect(searchCreatedData.data.tasks).toHaveLength(1);
   });
+
+  it('does not consume --dry-run as option data or treat malformed preview controls as a write', async () => {
+    const dir = await makeTempDir();
+    const path = join(dir, 'backup.json');
+    const { json } = buildSampleBackup();
+    await writeFile(path, json);
+    const operations = [{ op: 'create_task', title: '只预览' }];
+    const args = ['--file', path, '--allow-write'];
+    const malformed = await runNodeCli([...args, 'apply', '--ops', JSON.stringify(operations), '--summary', '--dry-run']);
+    expect(JSON.parse(malformed.stderr).code).toBe('INVALID_ARGS');
+    const invalid = await runNodeCli([...args, 'apply', '--ops', JSON.stringify({ operations, dryRun: 'true' })]);
+    expect(JSON.parse(invalid.stderr).code).toBe('INVALID_ARGS');
+    const preview = await runNodeCli([...args, 'tool', 'apply_changes', '--dry-run', '--args', JSON.stringify({ operations })]);
+    expect(JSON.parse(preview.stdout).data).toMatchObject({ dryRun: true, applied: false });
+    expect(await readFile(path, 'utf8')).toBe(json);
+  });
+
+  it('refuses unauthorized writes before loading, and refuses to overwrite a locked backup', async () => {
+    const path = join(await makeTempDir(), 'backup.json');
+    const args = ['--file', path, 'apply', '--ops', '[{"op":"create_task","title":"new"}]'];
+    const ro = await runNodeCli(args);
+    expect(JSON.parse(ro.stderr).code).toBe('WRITE_DISABLED');
+    const { json } = buildSampleBackup();
+    await writeFile(path, json);
+    await writeFile(path + '.lock', 'another writer');
+    const conflict = await runNodeCli([...args, '--allow-write']);
+    expect(JSON.parse(conflict.stderr).code).toBe('STALE');
+    expect(await readFile(path, 'utf8')).toBe(json);
+    expect(await readFile(path + '.lock', 'utf8')).toBe('another writer');
+  });
 });
 
 describe('M4 local HTTP API (loopback, Bearer auth, CORS, read-only default, stale 409)', () => {
@@ -679,7 +709,7 @@ describe('M4 local HTTP API (loopback, Bearer auth, CORS, read-only default, sta
     expect(ro.startup.ok).toBe(true);
     expect(ro.startup.mode).toBe('read-only');
     expect(ro.startup.tokenGenerated).toBe(true);
-    expect(ro.startup.token.length).toBeGreaterThanOrEqual(32);
+    expect(ro.startup.token?.length).toBeGreaterThanOrEqual(32);
 
     const healthRes = await fetch(`${ro.startup.url}/health`);
     expect(healthRes.status).toBe(200);
@@ -738,7 +768,7 @@ describe('M4 local HTTP API (loopback, Bearer auth, CORS, read-only default, sta
     ]);
     expect(rw.startup.mode).toBe('read-write');
     expect(rw.startup.tokenGenerated).toBe(false);
-    expect(rw.startup.token).toBe('custom-secret-token');
+    expect(rw.startup.token).toBeUndefined();
 
     const preflight = await fetch(`${rw.startup.url}/v1/apply`, { method: 'OPTIONS' });
     expect(preflight.status).toBe(204);
@@ -748,6 +778,15 @@ describe('M4 local HTTP API (loopback, Bearer auth, CORS, read-only default, sta
       Authorization: 'Bearer custom-secret-token',
       'Content-Type': 'application/json',
     };
+
+    for (const route of ['/v1/apply?dryRun=true', '/v1/tools/apply_changes?dryRun=true']) {
+      const ambiguous = await fetch(rw.startup.url + route, {
+        method: 'POST', headers: rwHeaders,
+        body: JSON.stringify({ operations: [{ op: 'create_task', title: '只预览' }] }),
+      });
+      expect(ambiguous.status).toBe(400);
+    }
+    expect(await readFile(backupPath, 'utf8')).toBe(json);
 
     const staleRes = await fetch(`${rw.startup.url}/v1/apply`, {
       method: 'POST',
@@ -854,6 +893,35 @@ describe('M4 MCP stdio server (NDJSON & Content-Length framing, read-only defaul
     expect(parseErrResp.error.code).toBe(-32700);
 
     await client.close();
+  });
+
+  it('does not write on calls without request IDs, invalid envelopes, or forced dry-run sessions', async () => {
+    const path = join(await makeTempDir(), 'backup.json');
+    const { json } = buildSampleBackup();
+    await writeFile(path, json);
+    const args = ['--file', path, '--allow-write'];
+    const params = { name: 'apply_changes', arguments: { operations: [{ op: 'create_task', title: '仅预览' }] } };
+    const client = new McpClient(args, 'ndjson');
+    closeables.push(() => client.close());
+    client.send({ jsonrpc: '2.0', method: 'tools/call', params });
+    client.send({ jsonrpc: '1.0', method: 'tools/call', id: 3, params });
+    expect(await client.nextMessage()).toMatchObject({ error: { code: -32600 } });
+    client.send({ jsonrpc: '2.0', id: 4, method: 'ping' });
+    expect(await client.nextMessage()).toMatchObject({ id: 4, result: {} });
+    const preview = new McpClient([...args, '--dry-run'], 'ndjson');
+    closeables.push(() => preview.close());
+    preview.send({ jsonrpc: '2.0', method: 'tools/call', id: 5, params });
+    const response = await preview.nextMessage() as { result: { content: { text: string }[] } };
+    expect(JSON.parse(response.result.content[0]!.text).data).toMatchObject({ dryRun: true, applied: false });
+    expect(await readFile(path, 'utf8')).toBe(json);
+  });
+
+  it('rejects ambiguous Content-Length instead of interpreting the body as a different frame', async () => {
+    const path = join(await makeTempDir(), 'backup.json');
+    const client = new McpClient(['--file', path], 'content-length');
+    closeables.push(() => client.close());
+    client.sendRaw('Content-Length: 12junk\r\n\r\n');
+    expect(await client.nextMessage()).toMatchObject({ error: { code: -32700 } });
   });
 
   it('supports Content-Length framing (UTF-8 multi-byte) and mutates when launched with --allow-write', async () => {
@@ -973,6 +1041,11 @@ describe('M4 WebDAV datasource (strict read-only queries, HLC write precedence, 
       { op: 'update_task', taskId: 't-peer-1', patch: { title: 'CLI 已合并修改' } },
       { op: 'create_task', title: 'CLI 新建云端待办', status: 'active' },
     ]);
+    const previewArgs = ['--webdav-url', dav.url, '--webdav-user', 'alice', '--webdav-pass', davSecretPass];
+    const preview = await runNodeCli([...previewArgs, 'propose', '--ops', ops]);
+    const base = JSON.parse(preview.stdout).data.base;
+    const basePath = join(await makeTempDir(), 'preview.json');
+    await writeFile(basePath, JSON.stringify(base));
     const writeRes = await runNodeCli([
       '--webdav-url',
       dav.url,
@@ -986,6 +1059,8 @@ describe('M4 WebDAV datasource (strict read-only queries, HLC write precedence, 
       'apply',
       '--ops',
       ops,
+      '--base-file',
+      basePath,
     ]);
     expect(writeRes.code).toBe(0);
     expect(dav.files.has('/vault/devices/device-cli-test.json')).toBe(true);
@@ -1005,6 +1080,12 @@ describe('M4 WebDAV datasource (strict read-only queries, HLC write precedence, 
       .tasks;
     expect(mergedTasks.find((t) => t.id === 't-peer-1')?.title).toBe('CLI 已合并修改');
     expect(mergedTasks.some((t) => t.title === 'CLI 新建云端待办')).toBe(true);
+
+    // Fresh remote reads both have local rev=1, but the reviewed target has changed.
+    const writes = dav.requests.filter((r) => r.method === 'PUT').length;
+    const stale = await runNodeCli([...previewArgs, 'apply', '--allow-write', '--ops', ops, '--base-file', basePath]);
+    expect(JSON.parse(stale.stderr).code).toBe('STALE');
+    expect(dav.requests.filter((r) => r.method === 'PUT')).toHaveLength(writes);
   });
 
   it('unlocks encrypted WebDAV vault and never leaks WebDAV password or passphrase on error', async () => {

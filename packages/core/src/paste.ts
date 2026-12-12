@@ -1,7 +1,7 @@
 import type { OutlineNode } from './types';
 
-const LIST_PREFIX_RE = /^(?:[-*+•]\s+|\d+[.)]\s+)/;
-const CHECKBOX_RE = /^\[([ xX])\]\s+/;
+const LIST_PREFIX_RE = /^(?:[-*+•]|\d+[.)])(?:\s+|$)/;
+const CHECKBOX_RE = /^\[([ xX])\](?:\s+|$)/;
 
 function measureIndent(line: string): number {
   let width = 0;
@@ -15,8 +15,11 @@ function measureIndent(line: string): number {
 
 export function countOutlineNodes(nodes: readonly OutlineNode[]): number {
   let total = 0;
-  for (const node of nodes) {
-    total += 1 + countOutlineNodes(node.children);
+  const stack = [...nodes];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    total += 1;
+    for (const child of node.children) stack.push(child);
   }
   return total;
 }

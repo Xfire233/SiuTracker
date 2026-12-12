@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import {
+    isTaskClosed,
     projectCalendar,
     shiftCalendarAnchor,
     type CalendarEntry,
@@ -22,6 +24,7 @@
 
   let projection = $derived(
     projectCalendar(store.state, {
+      index: store.treeIndex,
       mode: store.calendarMode,
       anchorYmd: store.calendarAnchorYmd,
       todayYmd: store.todayYmd,
@@ -57,30 +60,44 @@
     }));
   });
 
-  let allExternalEvents = $derived<ExternalCalendarEvent[]>([
-    ...store.android.externalEvents,
-    ...icsOverlayEvents,
-  ]);
-
   let externalByDay = $derived.by(() => {
     const map: Record<string, ExternalCalendarEvent[]> = {};
-    const events = allExternalEvents;
-    if (events.length === 0) return map;
-    for (const day of projection.days) {
-      const hits = events.filter((ev) => ev.startYmd <= day.ymd && ev.endYmd >= day.ymd);
-      if (hits.length > 1) {
-        hits.sort((a, b) =>
-          a.allDay === b.allDay
-            ? (a.startTimeHm ?? '').localeCompare(b.startTimeHm ?? '')
-            : a.allDay
-              ? -1
-              : 1,
-        );
+    if (!startYmd || !endYmd || (!store.android.externalEvents.length && !icsOverlayEvents.length)) return map;
+    const days = projection.days;
+    const positions = new Map(days.map((day, i) => [day.ymd, i]));
+    const seen = new SvelteSet<string>();
+    for (const events of [store.android.externalEvents, icsOverlayEvents]) {
+      for (const ev of events) {
+        if (ev.endYmd < startYmd || ev.startYmd > endYmd) continue;
+        const key = JSON.stringify([ev.calendarId, ev.instanceId]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const first = ev.startYmd < startYmd ? 0 : positions.get(ev.startYmd);
+        if (first === undefined) continue;
+        // Midnight is the exclusive end of a timed span, not an extra day.
+        const midnightEnd = !ev.allDay && ev.endTimeHm === '00:00' && ev.endYmd > ev.startYmd;
+        for (let i = first; i < days.length; i++) {
+          const ymd = days[i]!.ymd;
+          if (ymd > ev.endYmd || (midnightEnd && ymd === ev.endYmd)) break;
+          (map[ymd] ??= []).push(ev);
+        }
       }
-      if (hits.length > 0) map[day.ymd] = hits;
+    }
+    for (const hits of Object.values(map)) {
+      hits.sort((a, b) => a.allDay === b.allDay
+        ? (a.startTimeHm ?? '').localeCompare(b.startTimeHm ?? '') : a.allDay ? -1 : 1);
     }
     return map;
   });
+
+  let noDatedMatches = $derived(!projection.days.some((day) => day.entries.length));
+  let emptyAgenda = $derived(store.calendarMode === 'agenda' && noDatedMatches &&
+    !projection.days.some((day) => externalByDay[day.ymd]?.length || day.isToday || day.ymd === addingDayYmd));
+
+  function finishDrag(): void {
+    dragOverYmd = null;
+    store.endDrag();
+  }
 
   function startEntryDrag(e: DragEvent, entry: CalendarEntry): void {
     store.draggingTaskId = entry.task.id;
@@ -110,10 +127,9 @@
   function handleDayDrop(e: DragEvent, ymd: string): void {
     e.preventDefault();
     const taskId = store.draggingTaskId;
-    const kind: CalendarEntryKind = store.draggingCalendarKind ?? 'primary';
-    dragOverYmd = null;
-    store.endDrag();
-    if (!taskId) return;
+    const kind: CalendarEntryKind | null = store.draggingCalendarKind;
+    if (!taskId || !kind) return;
+    finishDrag();
     store.rescheduleOnCalendar(taskId, kind, ymd);
   }
 </script>
@@ -161,9 +177,10 @@
     <m3e-button
       variant={store.calendarSidebarOpen ? 'tonal' : 'outlined'}
       size="extra-small"
+      aria-expanded={store.calendarSidebarOpen}
       onclick={() => (store.calendarSidebarOpen = !store.calendarSidebarOpen)}
     >
-      无日期 ({projection.unscheduled.length})
+      无日期 ({projection.unscheduledCount})
     </m3e-button>
 
     <m3e-button
@@ -180,6 +197,12 @@
 
 <div class="cal-layout" class:with-sidebar={store.calendarSidebarOpen}>
   <div class="cal-main">
+    {#if noDatedMatches && store.taskDisplayMatches}
+      <div class="setting-row">
+        <span class="trash-meta" role="status">本期没有符合筛选条件的带日期待办。</span>
+        <m3e-button variant="text" size="extra-small" onclick={() => store.setTaskDisplayFilter({})}>清除筛选</m3e-button>
+      </div>
+    {/if}
     {#if store.calendarMode === 'month' || store.calendarMode === 'week'}
       <div class="cal-weekdays">
         {#each WEEK_HEADERS as wh (wh)}
@@ -233,14 +256,14 @@
                 <div
                   class="cal-chip"
                   class:due-marker={entry.kind === 'due-marker'}
-                  class:is-done={entry.task.status === 'done'}
+                  class:is-done={isTaskClosed(entry.task.status)}
                   class:is-overdue={entry.overdue}
                   data-cal-entry={entry.task.id}
                   data-cal-kind={entry.kind}
                   data-prio={entry.effectivePriority}
                   draggable="true"
                   ondragstart={(e) => startEntryDrag(e, entry)}
-                  ondragend={() => store.endDrag()}
+                  ondragend={finishDrag}
                   onclick={() => (store.detailTaskId = entry.task.id)}
                   onkeydown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
@@ -252,7 +275,7 @@
                   tabindex="0"
                 >
                   {#if entry.kind === 'due-marker'}
-                    <span class="cal-marker-tag">截止</span>
+                    <span class="cal-marker-tag">截止{entry.timeLabel ? ` ${entry.timeLabel}` : ''}</span>
                   {:else if entry.timeLabel}
                     <span class="cal-time">{entry.timeLabel}{entry.endTimeLabel ? `–${entry.endTimeLabel}` : ''}</span>
                   {/if}
@@ -262,7 +285,7 @@
                   {/if}
                 </div>
               {/each}
-              {#each externalByDay[day.ymd] ?? [] as ext (ext.instanceId)}
+              {#each externalByDay[day.ymd] ?? [] as ext (JSON.stringify([ext.calendarId, ext.instanceId]))}
                 <div
                   class="cal-chip cal-chip-ext"
                   style={`--ext-cal-color: ${ext.colorHex};`}
@@ -290,8 +313,8 @@
     {:else}
       <!-- Day & Agenda stacked list -->
       <div class="cal-agenda-list">
-        {#each projection.days as day (day.ymd)}
-          {#if store.calendarMode === 'day' || day.entries.length > 0 || (externalByDay[day.ymd]?.length ?? 0) > 0 || day.isToday || addingDayYmd === day.ymd}
+        {#each projection.days as day, i (day.ymd)}
+          {#if store.calendarMode === 'day' || day.entries.length > 0 || (externalByDay[day.ymd]?.length ?? 0) > 0 || day.isToday || addingDayYmd === day.ymd || (emptyAgenda && i === 0)}
             <section
               role="group"
               aria-label={day.ymd}
@@ -332,27 +355,44 @@
               {/if}
 
               {#if day.entries.length === 0 && (externalByDay[day.ymd]?.length ?? 0) === 0}
-                <div class="trash-meta" style="padding: 4px 8px;">{store.taskDisplayMatches ? '没有符合筛选条件的待办' : '暂无排期'}</div>
+                {#if !store.taskDisplayMatches}
+                  <div class="trash-meta" style="padding: 4px 8px;">
+                    {emptyAgenda ? '本期暂无排期，可在这里添加待办，或切换到周视图选择日期。' : '当天暂无排期'}
+                  </div>
+                {/if}
               {:else}
                 {#each day.entries as entry (entry.key)}
                   <div
                     role="listitem"
                     class="cal-agenda-row"
                     class:due-marker={entry.kind === 'due-marker'}
-                    class:is-done={entry.task.status === 'done'}
+                    class:is-done={isTaskClosed(entry.task.status)}
                     draggable="true"
                     ondragstart={(e) => startEntryDrag(e, entry)}
-                    ondragend={() => store.endDrag()}
+                    ondragend={finishDrag}
                   >
-                    <m3e-checkbox
-                      style:--m3e-checkbox-unselected-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
-                      style:--m3e-checkbox-unselected-hover-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
-                      style:--m3e-checkbox-selected-container-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
-                      style:--m3e-checkbox-selected-icon-color={entry.task.iconColor ? checkmarkColor(entry.task.iconColor) : 'var(--md-sys-color-surface)'}
-                      checked={entry.task.status === 'done'}
-                      aria-label={`完成 ${entry.task.title}`}
-                      onchange={() => store.toggleDone(entry.task.id)}
-                    ></m3e-checkbox>
+                    {#if entry.task.nonCompletable || entry.task.status === 'abandoned'}
+                      <span class="list-kind-icon" aria-label={entry.task.nonCompletable ? '持久清单' : '不再做'}>
+                        <Icon name={entry.task.nonCompletable ? 'folder' : 'stopCircle'} size={16} />
+                      </span>
+                    {:else}
+                      <m3e-checkbox
+                        style:--m3e-checkbox-unselected-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-unselected-hover-outline-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-selected-container-color={entry.task.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
+                        style:--m3e-checkbox-selected-icon-color={entry.task.iconColor ? checkmarkColor(entry.task.iconColor) : 'var(--md-sys-color-surface)'}
+                        checked={entry.task.status === 'done'}
+                        aria-label={`${entry.task.status === 'done' ? '重新打开' : '完成'} ${entry.task.title}`}
+                        onchange={(e: Event) => {
+                          const box = e.currentTarget as HTMLElement & { checked: boolean };
+                          const task = entry.task;
+                          store.toggleDone(task.id);
+                          if (task.recurrence) queueMicrotask(() => {
+                            box.checked = store.state.tasks[task.id]?.status === 'done';
+                          });
+                        }}
+                      ></m3e-checkbox>
+                    {/if}
                     <span class="cal-agenda-time">
                       {#if entry.kind === 'due-marker'}
                         截止 {entry.timeLabel ?? '全天'}
@@ -360,13 +400,12 @@
                         {entry.timeLabel ? `${entry.timeLabel}${entry.endTimeLabel ? `–${entry.endTimeLabel}` : ''}` : '全天'}
                       {/if}
                     </span>
-                    <span
-                      class="row-title"
-                      onclick={() => (store.detailTaskId = entry.task.id)}
-                      role="presentation"
-                    >
+                    <button type="button" class="row-title" onclick={() => (store.detailTaskId = entry.task.id)}>
                       {entry.task.title}
-                    </span>
+                    </button>
+                    {#if entry.sameDayExplicitDue}
+                      <span class="meta-pill">截止 {entry.task.dueHasTime ? entry.task.dueAt?.slice(11, 16) : '当天'}</span>
+                    {/if}
                     {#if entry.effectivePriority !== 'none'}
                       <span class="meta-pill prio-pill" data-prio={entry.effectivePriority}>
                         <Icon name={EFFECTIVE_PRIORITY_META[entry.effectivePriority].icon} size={12} />
@@ -375,7 +414,7 @@
                     {/if}
                   </div>
                 {/each}
-                {#each externalByDay[day.ymd] ?? [] as ext (ext.instanceId)}
+                {#each externalByDay[day.ymd] ?? [] as ext (JSON.stringify([ext.calendarId, ext.instanceId]))}
                   <div
                     role="listitem"
                     class="cal-agenda-row cal-agenda-row-ext"
@@ -411,30 +450,26 @@
   {#if store.calendarSidebarOpen}
     <aside class="cal-sidebar" aria-label="无日期待办">
       <div class="detail-section-head">
-        <span class="setting-label">无日期 ({projection.unscheduled.length})</span>
+        <span class="setting-label">无日期 ({projection.unscheduledCount})</span>
         <m3e-icon-button size="extra-small" aria-label="收起侧栏" onclick={() => (store.calendarSidebarOpen = false)}>
           <Icon name="close" size={16} />
         </m3e-icon-button>
       </div>
-      {#if projection.unscheduled.length === 0}
+      {#if projection.unscheduledCount === 0}
         <p class="trash-meta" style="margin: 8px 0;">{store.taskDisplayMatches ? '没有符合筛选条件的无日期待办。' : '全部活跃待办均已安排日期。'}</p>
       {:else}
-        <div class="cal-unsched-list">
+        <div class="cal-unsched-list" class:long-list={projection.unscheduledCount > 50}>
           {#each projection.unscheduled as row (row.rowKey)}
             <div
               role="listitem"
               class="cal-unsched-item"
               draggable="true"
               ondragstart={(e) => startUnscheduledDrag(e, row.task.id)}
-              ondragend={() => store.endDrag()}
+              ondragend={finishDrag}
             >
-              <span
-                class="cal-unsched-title"
-                onclick={() => (store.detailTaskId = row.task.id)}
-                role="presentation"
-              >
+              <button type="button" class="cal-unsched-title" onclick={() => (store.detailTaskId = row.task.id)}>
                 {row.task.title}
-              </span>
+              </button>
               <m3e-button
                 variant="text"
                 size="extra-small"
@@ -449,3 +484,19 @@
     </aside>
   {/if}
 </div>
+
+<style>
+  button.row-title, button.cal-unsched-title {
+    padding: 0;
+    min-block-size: 24px;
+    text-align: start;
+    color: inherit;
+    background: transparent;
+    border: 0;
+  }
+
+  .long-list > .cal-unsched-item {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 40px;
+  }
+</style>

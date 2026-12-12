@@ -1,12 +1,14 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import {
     CUSTOM_PAGE_TEMPLATES,
     buildCustomPageFromTemplate,
-    collectSourceTasks,
+    collectFilteredTasks,
     deriveContextFromFilter,
-    matchesTaskFilter,
+    isTaskClosed,
+    projectBoardColumns,
     projectFilteredTasks,
-    resolveDue,
+    sortFilteredTasks,
     type BoardDimension,
     type CustomPageConfig,
     type CustomPageLayout,
@@ -21,7 +23,7 @@
   } from '@siutracker/core';
   import { M3eSnackbar } from '@m3e/web/snackbar';
   import { aiController } from '../lib/aiController.svelte';
-  import { formatDueLabel } from '../lib/dateFormat';
+  import { formatDueLabel, formatScheduleLabel } from '../lib/dateFormat';
   import { asIconName } from '../lib/icons';
   import { BOARD_DIMENSION_LABELS, DENSITY_LABELS, SORT_LABELS } from '../lib/priorityMeta';
   import { generateId, store } from '../lib/store.svelte';
@@ -59,22 +61,22 @@
   });
 
   let activeParents = $derived.by(() => {
-    const referencedIds: Record<string, true> = {};
+    if (!isEditing && page.sections.length > 0) return [];
+    const referencedIds = new SvelteSet<string>();
     for (const sec of page.sections) {
       if (sec.source.kind === 'parent' && sec.source.parentId) {
-        referencedIds[sec.source.parentId] = true;
+        referencedIds.add(sec.source.parentId);
       }
       if (sec.boardParentId) {
-        referencedIds[sec.boardParentId] = true;
+        referencedIds.add(sec.boardParentId);
       }
     }
-    if (templateSourceParentId) referencedIds[templateSourceParentId] = true;
-    return Object.values(store.state.tasks)
+    if (templateSourceParentId) referencedIds.add(templateSourceParentId);
+    return store.treeIndex.liveTasks
       .filter(
         (t) =>
-          t.deletedAt === null &&
           t.status !== 'inbox' &&
-          (Boolean(t.isList || t.nonCompletable) || Boolean(referencedIds[t.id])),
+          (Boolean(t.isList || t.nonCompletable) || referencedIds.has(t.id)),
       )
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
   });
@@ -124,7 +126,7 @@
   }
 
   function resolveTemplateSource(): SectionSource {
-    if (templateSourceParentId && store.state.tasks[templateSourceParentId]?.deletedAt === null) {
+    if (templateSourceParentId) {
       return { kind: 'parent', parentId: templateSourceParentId };
     }
     return { kind: 'all-active' };
@@ -219,6 +221,54 @@
     if (!val) return undefined;
     return val.split(',').filter(Boolean) as EffectivePriority[];
   }
+
+  function projectSection(sec: PageSectionConfig, keyPrefix: string) {
+    const state = store.state;
+    const index = store.treeIndex;
+    const options = {
+      index,
+      source: sec.source,
+      filter: sec.filter,
+      sortField: sec.sort,
+      showCompleted: store.viewConfig.showCompleted,
+      todayYmd: store.todayYmd,
+      nowLocalIso: store.nowLocalIso,
+      matchesTask: store.taskDisplayMatches,
+      keyPrefix,
+    };
+    if (sec.presentation === 'list') {
+      const list = projectFilteredTasks(state, {
+        ...options,
+        expandedIds: store.expandedIds,
+        expandedDoneGroupKeys: store.expandedDoneGroupKeys,
+      });
+      return { rows: list.rows, count: list.totalMatched, missing: list.missingSource };
+    }
+
+    const { missing, tasks } = collectFilteredTasks(state, options);
+    if (missing) return { missing, count: 0 };
+    if (sec.presentation === 'agenda') {
+      const dated = sortFilteredTasks(state, index, tasks.filter((t) => t.scheduledAt !== null || t.dueAt !== null), sec.sort);
+      return { dated, count: dated.length, missing };
+    }
+
+    const board = projectBoardColumns(state, {
+      index, tasks, keyPrefix,
+      dimension: sec.boardDimension ?? 'priority',
+      parentId: sec.boardParentId ?? (sec.source.kind === 'parent' ? sec.source.parentId : null),
+      sortField: sec.sort,
+      expandedIds: store.expandedIds,
+      expandedDoneGroupKeys: store.expandedDoneGroupKeys,
+      showCompleted: options.showCompleted || Boolean(sec.filter.statuses?.length),
+      todayYmd: options.todayYmd,
+      nowLocalIso: options.nowLocalIso,
+    });
+    // A multi-tag card can occur in multiple columns, while the parent
+    // dimension only includes descendants of its column roots.
+    const count = board.dimension === 'parent'
+      ? board.columns.reduce((sum, col) => sum + col.count, 0) : tasks.length;
+    return { board, count, missing: board.missingParent };
+  }
 </script>
 
 {#if page.sections.length === 0}
@@ -269,33 +319,16 @@
       {@const ctx = deriveContextFromFilter(sec.source, sec.filter, store.todayYmd)}
       {@const displayMatch = store.taskDisplayMatches}
       {@const keyPrefix = `cp:${page.id}:${sec.id}:`}
-      {@const listProjection = sec.presentation === 'list' ? projectFilteredTasks(store.state, {
-        source: sec.source,
-        filter: sec.filter,
-        sortField: sec.sort,
-        expandedIds: store.expandedIds,
-        expandedDoneGroupKeys: store.expandedDoneGroupKeys,
-        showCompleted: store.viewConfig.showCompleted,
-        todayYmd: store.todayYmd,
-        nowLocalIso: store.nowLocalIso,
-        keyPrefix,
-        matchesTask: displayMatch,
-      }) : null}
-      {@const collected = listProjection ? null : collectSourceTasks(store.state, sec.source, store.viewConfig.showCompleted)}
-      {@const sectionTasks = collected?.tasks.filter((task) =>
-        matchesTaskFilter(task, sec.filter, store.state, store.todayYmd, store.nowLocalIso),
-      ) ?? []}
-      {@const filteredList = displayMatch ? sectionTasks.filter(displayMatch) : sectionTasks}
-      {@const missingSource = listProjection?.missingSource ?? collected?.missing ?? false}
+      {@const result = projectSection(sec, keyPrefix)}
       <section class="custom-section">
         <header class="section-bar">
           <div class="section-heading">
             <span>{sec.title}</span>
-            {#if !missingSource}
-              <span class="title-count">{listProjection?.totalMatched ?? filteredList.length}</span>
+            {#if !result.missing}
+              <span class="title-count">{result.count}</span>
             {/if}
           </div>
-          {#if !missingSource}
+          {#if !result.missing}
             <m3e-icon-button
               size="extra-small"
               aria-label={`在「${sec.title}」新增待办`}
@@ -306,10 +339,10 @@
           {/if}
         </header>
 
-        {#if missingSource}
+        {#if result.missing}
           <DeletedTargetView
             label={sec.title}
-            fallbackKind={sec.source.kind === 'tag' ? 'tag' : 'task'}
+            fallbackKind={sec.source.kind === 'tag' && !result.board ? 'tag' : 'task'}
             canDetach
             onDetach={() => removeSection(sec.id)}
           />
@@ -324,35 +357,35 @@
               defaultPriority={ctx.priority ?? 'inherit'}
               defaultDueAt={ctx.dueAt ?? null}
               defaultFocused={Boolean(ctx.isFocused)}
+              defaultPinned={Boolean(ctx.isPinned)}
               placeholder={`添加到「${sec.title}」…`}
               onCancel={() => (addingSectionId = null)}
             />
           {/if}
 
-          {#if sec.presentation === 'board'}
+          {#if result.board}
             <BoardView
               embedded
-              tasks={sectionTasks}
+              projected={result.board}
+              contextDefaults={ctx}
               forcedDimension={sec.boardDimension ?? 'priority'}
               forcedParentId={sec.boardParentId ?? (sec.source.kind === 'parent' ? sec.source.parentId : null)}
               sortField={sec.sort}
               rowDisplayOverride={sec.rowDisplayOverride}
               {keyPrefix}
             />
-          {:else if sec.presentation === 'agenda'}
-            {@const dated = filteredList
-              .filter((t) => t.scheduledAt !== null || resolveDue(t) !== null)
-              .sort((a, b) => (a.scheduledAt ?? resolveDue(a)!.value).localeCompare(b.scheduledAt ?? resolveDue(b)!.value))}
-            {#if dated.length === 0}
-              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">{displayMatch ? '暂无符合筛选条件的带日期待办' : '暂无带日期的待办'}</p>
+          {:else if result.dated}
+            {#if result.dated.length === 0}
+              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">
+                {displayMatch ? '没有符合当前筛选的带日期待办。请放宽筛选条件。' : '为待办设置计划或截止日期后，它会显示在这里。'}
+              </p>
             {:else}
-              <div class="tree-list">
-                {#each dated as item (item.id)}
-                  {@const due = resolveDue(item)}
-                  <div class="cal-agenda-row" style:--task-icon-color={item.iconColor ?? undefined}>
-                    {#if item.nonCompletable}
-                      <span class="list-kind-icon" aria-label="持久清单">
-                        <Icon name="folder" size={16} />
+              <div class="tree-list" class:long-list={result.dated.length > 50}>
+                {#each result.dated as item (item.id)}
+                  <div class="cal-agenda-row" class:is-done={isTaskClosed(item.status)} style:--task-icon-color={item.iconColor ?? undefined}>
+                    {#if item.nonCompletable || item.status === 'abandoned'}
+                      <span class="list-kind-icon" aria-label={item.nonCompletable ? '持久清单' : '不再做'}>
+                        <Icon name={item.nonCompletable ? 'folder' : 'stopCircle'} size={16} />
                       </span>
                     {:else}
                       <m3e-checkbox
@@ -361,32 +394,43 @@
                         style:--m3e-checkbox-selected-container-color={item.iconColor ?? 'var(--md-sys-color-on-surface-variant)'}
                         style:--m3e-checkbox-selected-icon-color={item.iconColor ? checkmarkColor(item.iconColor) : 'var(--md-sys-color-surface)'}
                         checked={item.status === 'done'}
-                        aria-label={`完成 ${item.title}`}
-                        onchange={() => store.toggleDone(item.id)}
+                        aria-label={`${item.status === 'done' ? '重新打开' : '完成'} ${item.title}`}
+                        onchange={(e: Event) => {
+                          const box = e.currentTarget as HTMLElement & { checked: boolean };
+                          store.toggleDone(item.id);
+                          if (item.recurrence) queueMicrotask(() => {
+                            box.checked = store.state.tasks[item.id]?.status === 'done';
+                          });
+                        }}
                       ></m3e-checkbox>
                     {/if}
                     <span class="cal-agenda-time">
-                      {due
-                        ? formatDueLabel(due, store.todayYmd)
-                        : (item.scheduledAt?.slice(0, 10) ?? '')}
+                      {#if item.scheduledAt}
+                        {formatScheduleLabel(item.scheduledAt, item.scheduledEndAt, item.scheduledHasTime, store.todayYmd)}
+                      {/if}
+                      {#if item.dueAt}
+                        截止 {formatDueLabel({ value: item.dueAt, hasTime: item.dueHasTime, fromSchedule: false }, store.todayYmd)}
+                      {/if}
                     </span>
-                    <span class="row-title" onclick={() => (store.detailTaskId = item.id)} role="presentation">
+                    <button type="button" class="row-title" onclick={() => (store.detailTaskId = item.id)}>
                       {item.title}
-                    </span>
+                    </button>
                   </div>
                 {/each}
               </div>
             {/if}
           {:else}
-            {#if listProjection && listProjection.rows.length > 0}
+            {#if result.rows?.length}
               <TreeList
-                rows={listProjection.rows}
+                rows={result.rows}
                 context={`cp:${page.id}:${sec.id}`}
                 {keyPrefix}
                 rowDisplayOverride={sec.rowDisplayOverride}
               />
             {:else}
-              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">暂无符合条件的待办</p>
+              <p class="trash-meta" style="padding: 6px 8px; margin: 0;">
+                {displayMatch ? '没有符合当前筛选的待办。请放宽筛选条件。' : '暂无待办。可在区块右上角添加，或编辑页面调整区块范围。'}
+              </p>
             {/if}
           {/if}
         {/if}
@@ -750,3 +794,19 @@
     </m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  button.row-title {
+    padding: 0;
+    min-block-size: 24px;
+    text-align: start;
+    color: inherit;
+    background: transparent;
+    border: 0;
+  }
+
+  .long-list > .cal-agenda-row {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 44px;
+  }
+</style>

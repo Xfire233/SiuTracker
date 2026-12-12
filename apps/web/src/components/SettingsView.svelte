@@ -17,6 +17,8 @@
     type TrashRetentionDays,
   } from '@siutracker/core';
   import { DENSITY_LABELS, ROW_FIELD_LABELS, ROW_QUICK_ACTION_OPTIONS } from '../lib/priorityMeta';
+  import { M3eSnackbar } from '@m3e/web/snackbar';
+  import { saveExportFile } from '../lib/androidBridge';
   import { store } from '../lib/store.svelte';
   import AndroidNativeSettingsSection from './AndroidNativeSettingsSection.svelte';
   import AiSettingsSection from './AiSettingsSection.svelte';
@@ -31,8 +33,11 @@
   let pendingRawIcs = $state<string | null>(null);
   let pendingIcsName = $state('');
   let icsPreview = $state<IcsImportPreview | null>(null);
+  let backupRead = 0;
+  let calendarRead = 0;
   let icsDestination = $state<'active' | 'inbox'>('active');
   let icsSectionEl = $state<HTMLElement | null>(null);
+  let backupSectionEl = $state<HTMLElement | null>(null);
   let subUrl = $state('');
   let subName = $state('');
   let subDestination = $state('inbox');
@@ -69,12 +74,13 @@
   );
 
   $effect(() => {
-    if (store.settingsFocusSection === 'ics-subscriptions' && icsSectionEl) {
-      const target = icsSectionEl;
+    const target = store.settingsFocusSection === 'backup' ? backupSectionEl
+      : store.settingsFocusSection === 'ics-subscriptions' ? icsSectionEl : null;
+    if (target) {
       store.settingsFocusSection = null;
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
         });
       });
     }
@@ -117,14 +123,7 @@
     unsupported: '当前浏览器不支持系统通知，打开页面时会在底部弹出提示。',
   } as const;
   function downloadBackup(): void {
-    const json = store.buildExportJson();
-    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `siutracker-backup-${store.todayYmd}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+    triggerDownload(store.buildExportJson(), 'application/json;charset=utf-8', `siutracker-backup-${store.todayYmd}.json`);
   }
 
   async function handleFileChange(e: Event): Promise<void> {
@@ -132,10 +131,21 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    const text = await file.text();
-    pendingFileName = file.name;
-    pendingRawJson = text;
-    preview = previewSnapshot(text);
+    const readId = ++backupRead;
+    preview = null;
+    pendingRawJson = null;
+    try {
+      const text = await file.text();
+      if (readId !== backupRead) return;
+      pendingFileName = file.name;
+      pendingRawJson = text;
+      preview = previewSnapshot(text);
+    } catch {
+      if (readId !== backupRead) return;
+      pendingFileName = file.name;
+      pendingRawJson = null;
+      preview = { ok: false, reason: 'INVALID_SHAPE', message: '无法读取文件，请重新选择本机备份。' };
+    }
   }
 
   function applyRestore(): void {
@@ -218,13 +228,19 @@
   }
 
   function triggerDownload(content: string, mime: string, filename: string): void {
+    if (store.android.isNative) {
+      void saveExportFile(filename, mime.split(';')[0]!, content).then((saved) => {
+        if (saved) M3eSnackbar.open('文件已保存。', { duration: 2400 });
+      }).catch(() => M3eSnackbar.open('保存文件失败，请检查可用空间或更换保存位置。', { duration: 4000 }));
+      return;
+    }
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function downloadIcs(mode: IcsExportMode): void {
@@ -248,10 +264,18 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    const text = await file.text();
-    pendingIcsName = file.name;
-    pendingRawIcs = text;
-    icsPreview = previewIcsImport(text, store.state);
+    const readId = ++calendarRead;
+    cancelIcs();
+    try {
+      const text = await file.text();
+      if (readId !== calendarRead) return;
+      icsPreview = previewIcsImport(text, store.state);
+      pendingIcsName = file.name;
+      pendingRawIcs = text;
+    } catch {
+      if (readId !== calendarRead) return;
+      M3eSnackbar.open('无法读取日历文件，请检查文件后重新选择。', { duration: 4000 });
+    }
   }
 
   function applyIcs(): void {
@@ -912,7 +936,7 @@
 
 <AiSettingsSection />
 
-<m3e-card variant="outlined" class="settings-card">
+<m3e-card variant="outlined" class="settings-card" bind:this={backupSectionEl}>
   <div class="settings-card-body">
     <h2 class="settings-heading">备份与恢复</h2>
     <span class="setting-desc">
@@ -930,6 +954,7 @@
         value={String(store.viewConfig.trashRetentionDays)}
         onchange={(e) => {
           const days = Number((e.currentTarget as HTMLSelectElement).value) as TrashRetentionDays;
+          e.currentTarget.value = String(store.viewConfig.trashRetentionDays);
           store.setTrashRetentionDays(days);
         }}
       >
@@ -974,9 +999,9 @@
               导出时间：{new Date(preview.exportedAt).toLocaleString('zh-CN', { hour12: false })}
             </span>
           {/if}
-          <span class="trash-meta">恢复会用备份文件替换当前设备上的全部待办和页面布局，并自动暂停网盘同步，避免旧数据覆盖云端。</span>
+          <span class="trash-meta">恢复会替换本机的待办、标签和页面布局，并断开网盘同步。建议先导出当前备份。</span>
           <div class="triage-actions">
-            <m3e-button variant="filled" size="small" onclick={applyRestore}>
+            <m3e-button variant="filled" size="small" disabled={Boolean(store.saveFailure)} onclick={applyRestore}>
               确认覆盖恢复
             </m3e-button>
             <m3e-button variant="text" size="small" onclick={cancelRestore}>
@@ -1157,11 +1182,10 @@
                 <m3e-button
                   variant="text"
                   size="extra-small"
+                  disabled={Boolean(store.syncingIcsIds[sub.id])}
                   onclick={() => {
                     store.updateIcsSubscriptionMode(sub.id, nextMode);
-                    if (nextMode === 'overlay') {
-                      void store.refreshIcsSubscription(sub.id);
-                    }
+                    void store.refreshIcsSubscription(sub.id);
                   }}
                 >
                   {isOverlay ? '转为导入待办' : '转为仅日历'}

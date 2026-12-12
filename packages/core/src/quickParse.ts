@@ -168,7 +168,7 @@ function parseTimeSuffix(raw: string): string | null {
   const h = Number(m[1]);
   const min = Number(m[2]);
   if (h < 0 || h > 23 || min < 0 || min > 59) return null;
-  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+  return formatHm(h, min);
 }
 
 function formatHm(h: number, m: number): string {
@@ -223,12 +223,8 @@ function parseDateWord(word: string, todayYmd: string): { ymd: string; label: st
   if (short) {
     const month = Number(short[1]);
     const day = Number(short[2]);
-    const year = Number(todayYmd.slice(0, 4));
-    const thisYear = buildYmd(year, month, day);
-    if (parseYmd(thisYear)) {
-      const ymd = thisYear < todayYmd ? buildYmd(year + 1, month, day) : thisYear;
-      if (parseYmd(ymd)) return { ymd, label: `${month}月${day}日` };
-    }
+    const ymd = resolveUpcomingMonthDay(todayYmd, month, day);
+    if (ymd) return { ymd, label: `${month}月${day}日` };
   }
 
   return null;
@@ -472,7 +468,7 @@ function matchRecurrenceInText(
       }),
     },
     {
-      re: /每隔?(\d{1,2}|[两二三四])个?(?:周|星期)(?![一二三四五六]天)(?:(?:周|星期)?([一二三四五六日天](?:[、,，和与][一二三四五六日天])+|[一二三四五六日]{2,7}(?!天)|[一二三四五六](?!天)|天))?|每周(?![一二三四五六]天)([一二三四五六日天](?:[、,，和与][一二三四五六日天])+|[一二三四五六日]{2,7}(?!天)|[一二三四五六](?!天)|天)?/,
+      re: /每隔?(\d{1,2}|[两二三四])个?(?:周|星期)(?![一二三四五六]天)(?:(?:周|星期)?([一二三四五六日天](?:[、,，和与][一二三四五六日天])+|[一二三四五六日]{1,7}(?!天)|天))?|每周(?![一二三四五六]天)([一二三四五六日天](?:[、,，和与][一二三四五六日天])+|[一二三四五六日]{1,7}(?!天)|天)?/,
       build: (m) => {
         const interval = m[1] ? parseChineseInt(m[1]) : 1;
         if (!interval || interval < 1 || interval > 52) return null;
@@ -580,7 +576,7 @@ function matchBareDate(text: string, todayYmd: string): BareDateMatch | null {
       },
     },
     {
-      re: /(?<!\d)(\d{1,2})月(\d{1,2})[日号]/,
+      re: /(?<!\d|\d年)(\d{1,2})月(\d{1,2})[日号]/,
       resolve: (m) => {
         const month = Number(m[1]);
         const day = Number(m[2]);
@@ -629,23 +625,11 @@ function matchBareDate(text: string, todayYmd: string): BareDateMatch | null {
     },
     {
       re: /下(?:周|星期)([一二三四五六日天])(?![年岁刊边密旋全])/,
-      resolve: (m) => {
-        const target = WEEKDAY_CHAR[m[1]!];
-        if (target === undefined) return null;
-        const nextMon = addDaysYmd(startOfWeekYmd(todayYmd), 7);
-        const offset = target === 0 ? 6 : target - 1;
-        return { ymd: addDaysYmd(nextMon, offset), label: `下周${m[1]}` };
-      },
+      resolve: (m) => parseDateWord(m[0], todayYmd),
     },
     {
       re: /(?:这|本)?(?:周|星期)([一二三四五六日天])(?![年岁刊边密旋全])/,
-      resolve: (m) => {
-        const target = WEEKDAY_CHAR[m[1]!];
-        if (target === undefined) return null;
-        const cur = weekdayOfYmd(todayYmd);
-        const delta = (target - cur + 7) % 7;
-        return { ymd: addDaysYmd(todayYmd, delta), label: `周${m[1]}` };
-      },
+      resolve: (m) => parseDateWord(m[0].replace(/^[这本]/, ''), todayYmd),
     },
     {
       re: /(本|下)?月底/,
@@ -697,7 +681,7 @@ interface ParsedClockExpr {
   length: number;
 }
 
-function parseClockExprAt(text: string, index: number): ParsedClockExpr | null {
+function parseClockExprAt(text: string, index: number, rangeEnd = false): ParsedClockExpr | null {
   const slice = text.slice(index);
   let cursor = 0;
   let period: string | null = null;
@@ -712,7 +696,7 @@ function parseClockExprAt(text: string, index: number): ParsedClockExpr | null {
   const colon = CLOCK_COLON_RE.exec(rest);
   if (colon) {
     const absStart = index + cursor;
-    if (absStart > 0 && /[A-Za-z0-9:/.-]/.test(text[absStart - 1]!)) {
+    if (!rangeEnd && absStart > 0 && /[A-Za-z0-9:/.-]/.test(text[absStart - 1]!)) {
       return null;
     }
     const h = Number(colon[1]);
@@ -801,7 +785,7 @@ function matchBareTime(text: string, periodHint: 'am' | 'pm' | null): BareTimeMa
     const sepMatch = /^\s*(?:到|至|-|~|～)\s*/.exec(afterStart);
     if (sepMatch) {
       const endIdx = totalEnd + sepMatch[0].length;
-      const endExpr = parseClockExprAt(text, endIdx);
+      const endExpr = parseClockExprAt(text, endIdx, true);
       if (endExpr) {
         let endHour = applyPeriodToHour(endExpr.hour, endExpr.period, null);
         if (!endExpr.period) {
@@ -997,7 +981,7 @@ export function parseQuickCapture(
 
   for (const part of parts) {
     const normalizedBang = part.startsWith('！') ? `!${part.slice(1)}` : part;
-    const prioHit = PRIORITY_TOKENS[normalizedBang.toLocaleLowerCase()];
+    const prioHit = normalizedBang.startsWith('!') ? PRIORITY_TOKENS[normalizedBang.toLocaleLowerCase()] : undefined;
     if (prioHit) {
       priority = prioHit.value;
       tokens.push({ kind: 'priority', raw: part, label: prioHit.label, auto: false });
@@ -1035,6 +1019,7 @@ export function parseQuickCapture(
       const timeOnly = parseTimeSuffix(body);
       if (timeOnly) {
         timeHm = timeOnly;
+        endTimeHm = null;
         hasExplicitDateOrTime = true;
         tokens.push({ kind: 'time', raw: part, label: timeOnly, auto: false });
         continue;
@@ -1092,6 +1077,7 @@ export function parseQuickCapture(
               : null;
           if (slotTime) {
             timeHm = slotTime;
+            endTimeHm = null;
             tokens.push({ kind: 'date', raw: part, label: `${bareDateInAt.label} ${slotTime}`, auto: false });
           } else {
             tokens.push({ kind: 'date', raw: part, label: bareDateInAt.label, auto: false });
@@ -1119,6 +1105,7 @@ export function parseQuickCapture(
         if (fuzzyInAt) {
           dateYmd = bareDateInAt.ymd;
           timeHm = fuzzyInAt;
+          endTimeHm = null;
           hasExplicitDateOrTime = true;
           tokens.push({ kind: 'date', raw: part, label: `${bareDateInAt.label} ${fuzzyInAt}`, auto: false });
           continue;
@@ -1127,6 +1114,7 @@ export function parseQuickCapture(
       const customAtTime = matchExactFuzzyTime(body, fuzzyConfig);
       if (customAtTime) {
         timeHm = customAtTime;
+        endTimeHm = null;
         hasExplicitDateOrTime = true;
         tokens.push({ kind: 'time', raw: part, label: customAtTime, auto: false });
         continue;
@@ -1167,13 +1155,7 @@ export function parseQuickCapture(
     let periodHint: 'am' | 'pm' | null = null;
     let dateFuzzy: { slot: FuzzyTimeSlotKey; raw: string } | null = null;
     const bareDateRaw = matchBareDate(workingTitle, todayYmd);
-    const bareDate =
-      bareDateRaw &&
-      ignoredRecSpan &&
-      bareDateRaw.start < ignoredRecSpan.end &&
-      bareDateRaw.end > ignoredRecSpan.start
-        ? null
-        : bareDateRaw;
+    const bareDate = bareDateRaw && spansOverlap(bareDateRaw.start, bareDateRaw.end, ignoredRecSpan) ? null : bareDateRaw;
     if (bareDate) {
       if (dateYmd === null) {
         dateYmd = bareDate.ymd;

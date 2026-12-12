@@ -18,6 +18,15 @@
   let filter = $derived(store.taskDisplayFilter);
   let count = $derived(store.taskDisplayFilterCount);
 
+  $effect(() => {
+    if (!open) return;
+    store.closeOpenFilter = () => {
+      open = false;
+      trigger?.focus();
+    };
+    return () => { store.closeOpenFilter = null; };
+  });
+
   function toggle<T>(values: readonly T[] | undefined, value: T): T[] {
     return values?.includes(value) ? values.filter((v) => v !== value) : [...(values ?? []), value];
   }
@@ -28,7 +37,7 @@
   }
 </script>
 
-<div class="display-filter">
+<div class="display-filter" role="group" aria-label="待办筛选">
   <div class="display-filter-toolbar" role="group" aria-label="当前显示筛选">
     <m3e-button
       bind:this={trigger}
@@ -133,12 +142,14 @@
 
   .display-filter-group {
     display: flex;
+    min-width: 0;
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;
   }
 
   m3e-filter-chip {
+    max-width: 100%;
     min-height: 40px;
   }
 </style>

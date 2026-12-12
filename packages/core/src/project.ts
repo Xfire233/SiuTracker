@@ -7,51 +7,85 @@ import type {
   ProjectedRow,
   ProjectedTagGroup,
   ProjectedTaskRow,
+  ResolvedPriority,
   SortField,
   Task,
   TrashRootItem,
 } from './types';
 
 export interface TreeIndex {
+  liveTasks: readonly Task[];
+  priorityMemo: Map<string, ResolvedPriority>;
+  readonly inboxIds: ReadonlySet<string>;
+  breadcrumbLimit?: number;
   childrenByParent: Map<string | null, Task[]>;
   undoneDescendantMemo: Map<string, boolean>;
 }
 
-export function buildTreeIndex(tasks: Readonly<Record<string, Task>>): TreeIndex {
+/** Share only within the same immutable tasks snapshot. */
+export function buildTreeIndex(tasks: Readonly<Record<string, Task>>, breadcrumbLimit?: number): TreeIndex {
   const childrenByParent = new Map<string | null, Task[]>();
+  const liveTasks: Task[] = [];
+  const undoneDescendantMemo = new Map<string, boolean>();
   for (const task of Object.values(tasks)) {
     if (task.deletedAt !== null) continue;
+    liveTasks.push(task);
     const key = task.parentId !== null && tasks[task.parentId]?.deletedAt === null ? task.parentId : null;
     const bucket = childrenByParent.get(key);
     if (bucket) bucket.push(task);
     else childrenByParent.set(key, [task]);
-  }
-  return { childrenByParent, undoneDescendantMemo: new Map() };
-}
 
-function hasUndoneDescendant(index: TreeIndex, id: string, visiting = new Set<string>()): boolean {
-  const cached = index.undoneDescendantMemo.get(id);
-  if (cached !== undefined) return cached;
-  if (visiting.has(id)) return false;
-  visiting.add(id);
-  const children = index.childrenByParent.get(id) ?? [];
-  let found = false;
-  for (const child of children) {
-    if (!isTaskClosed(child.status) || hasUndoneDescendant(index, child.id, visiting)) {
-      found = true;
-      break;
+    // Mark each closed ancestor once, regardless of insertion order. An open
+    // ancestor will propagate to its own parent when that task is processed.
+    if (!isTaskClosed(task.status)) {
+      let parent = key === null ? undefined : tasks[key];
+      while (parent?.deletedAt === null && isTaskClosed(parent.status) && !undoneDescendantMemo.has(parent.id)) {
+        undoneDescendantMemo.set(parent.id, true);
+        parent = parent.parentId === null ? undefined : tasks[parent.parentId];
+      }
     }
   }
-  visiting.delete(id);
-  index.undoneDescendantMemo.set(id, found);
-  return found;
+  let inboxIds: Set<string> | undefined;
+  return {
+    liveTasks, childrenByParent, undoneDescendantMemo, priorityMemo: new Map(), breadcrumbLimit,
+    // A closed task has no inbox status of its own. Its root determines scope.
+    get inboxIds() {
+      if (inboxIds) return inboxIds;
+      inboxIds = new Set();
+      const stack = (childrenByParent.get(null) ?? []).filter((t) => t.status === 'inbox');
+      while (stack.length) {
+        const item = stack.pop()!;
+        inboxIds.add(item.id);
+        const children = childrenByParent.get(item.id);
+        if (children) for (const child of children) stack.push(child);
+      }
+      return inboxIds;
+    },
+  };
+}
+
+export function collectDescendants(index: TreeIndex, parentId: string, accept: (task: Task) => boolean): Task[] {
+  const result: Task[] = [];
+  const stack = [parentId];
+  while (stack.length) {
+    const children = index.childrenByParent.get(stack.pop()!);
+    if (!children) continue;
+    for (const child of children) {
+      if (accept(child)) result.push(child);
+      if (index.childrenByParent.has(child.id)) stack.push(child.id);
+    }
+  }
+  return result;
 }
 
 export function sortUndoneSiblings(
   items: readonly Task[],
   sortField: SortField,
   tasks: Readonly<Record<string, Task>>,
+  index?: TreeIndex,
 ): Task[] {
+  if (items.length < 2) return items.slice();
+  const priorities = sortField === 'priority' ? index?.priorityMemo ?? new Map<string, ResolvedPriority>() : undefined;
   const pinned: Task[] = [];
   const regular: Task[] = [];
   for (const item of items) {
@@ -68,8 +102,8 @@ export function sortUndoneSiblings(
 
   regular.sort((a, b) => {
     if (sortField === 'priority') {
-      const pa = PRIORITY_RANK[resolveEffectivePriority(a.id, tasks).value];
-      const pb = PRIORITY_RANK[resolveEffectivePriority(b.id, tasks).value];
+      const pa = PRIORITY_RANK[resolveEffectivePriority(a.id, tasks, priorities).value];
+      const pb = PRIORITY_RANK[resolveEffectivePriority(b.id, tasks, priorities).value];
       if (pa !== pb) return pb - pa;
     } else if (sortField === 'due') {
       const cmp = compareDue(resolveDue(a), resolveDue(b));
@@ -78,11 +112,11 @@ export function sortUndoneSiblings(
     return a.order - b.order || a.id.localeCompare(b.id);
   });
 
-  return [...pinned, ...regular];
+  return pinned.length ? pinned.concat(regular) : regular;
 }
 
-function sortDoneSiblings(items: readonly Task[]): Task[] {
-  return [...items].sort((a, b) => {
+export function sortDoneSiblings(items: Task[]): Task[] {
+  return items.sort((a, b) => {
     const ca = a.completedAt ?? a.abandonedAt ?? '';
     const cb = b.completedAt ?? b.abandonedAt ?? '';
     if (ca !== cb) return cb.localeCompare(ca);
@@ -103,16 +137,20 @@ export function makeTaskRow(
   todayYmd: string,
   nowLocalIso: string,
   flatMatch = false,
+  showCompleted = true,
 ): ProjectedTaskRow {
   const children = index.childrenByParent.get(task.id) ?? [];
+  let hasChildren = showCompleted && children.length > 0;
   let childDone = 0;
   let childTotal = 0;
   for (const c of children) {
+    if (!hasChildren && (!isTaskClosed(c.status) || index.undoneDescendantMemo.has(c.id))) hasChildren = true;
     if (c.nonCompletable === true || c.status === 'abandoned') continue;
     childTotal += 1;
     if (c.status === 'done') childDone += 1;
   }
-  const prio = resolveEffectivePriority(task.id, tasks);
+  const prio = resolveEffectivePriority(task.id, tasks, index.priorityMemo);
+  let breadcrumb: ProjectedTaskRow['breadcrumb'] | undefined;
   const due = resolveDue(task);
   return {
     kind: 'task',
@@ -123,18 +161,36 @@ export function makeTaskRow(
     priorityInherited: prio.inherited,
     effectiveDue: due,
     overdue: !isTaskClosed(task.status) && isDueOverdue(due, todayYmd, nowLocalIso),
-    hasChildren: !flatMatch && children.length > 0,
+    hasChildren: !flatMatch && hasChildren,
     childDone,
     childTotal,
-    isExpanded,
+    isExpanded: !flatMatch && hasChildren && isExpanded,
     isContextOnlyDone,
     isCarriedFocus: task.isFocused && !isTaskClosed(task.status) && task.focusedDate !== null && task.focusedDate < todayYmd,
-    breadcrumb: includeBreadcrumb ? getBreadcrumb(tasks, task.id) : [],
+    // Materializing every root path eagerly is quadratic in a deep flat result.
+    get breadcrumb() {
+      if (breadcrumb) return breadcrumb;
+      if (!includeBreadcrumb || task.parentId === null) return breadcrumb = [];
+      const limit = index.breadcrumbLimit;
+      if (limit === undefined) return breadcrumb = getBreadcrumb(tasks, task.id);
+      const path: ProjectedTaskRow['breadcrumb'] = [];
+      let parent = tasks[task.parentId];
+      while (parent?.deletedAt === null && path.length < limit) {
+        path.push({ id: parent.id, title: parent.title });
+        parent = parent.parentId === null ? undefined : tasks[parent.parentId];
+      }
+      if (parent?.deletedAt === null && path.length) {
+        const first = path[path.length - 1]!;
+        first.title = `… / ${first.title}`;
+      }
+      return breadcrumb = path.reverse();
+    },
     parentEffectiveSort,
   };
 }
 
 export interface ProjectTreeOptions {
+  index?: TreeIndex;
   scope: 'active' | 'inbox';
   rootId?: string | null;
   expandedIds: ReadonlySet<string>;
@@ -161,126 +217,63 @@ export function appendChildren(
   todayYmd: string,
   nowLocalIso: string,
   matchesTask?: (task: Task) => boolean,
+  sortField = state.viewConfig.defaultSort,
 ): void {
-  const effectiveSort = getEffectiveSort(parentId, state.tasks, state.viewConfig.defaultSort);
-  const activeOrContext: Task[] = [];
-  const pureDone: Task[] = [];
-
-  for (const item of siblings) {
-    if (!isTaskClosed(item.status)) {
-      activeOrContext.push(item);
-    } else if (hasUndoneDescendant(index, item.id)) {
-      // Keep done parents with live descendants reachable in place (never duplicated in Done toggle).
-      activeOrContext.push(item);
-    } else {
-      pureDone.push(item);
+  type Entry = { task: Task; depth: number; sort: SortField } | { toggle: Extract<ProjectedRow, { kind: 'done-toggle' }> };
+  const stack: Entry[] = [];
+  function pushLevel(parent: string | null, items: readonly Task[], level: number): void {
+    const sort = getEffectiveSort(parent, state.tasks, sortField);
+    const active: Task[] = [];
+    const done: Task[] = [];
+    for (const item of items) {
+      if (!isTaskClosed(item.status) || index.undoneDescendantMemo.has(item.id)) active.push(item);
+      else if (showCompleted) done.push(item);
     }
-  }
-
-  const orderedActive = sortUndoneSiblings(activeOrContext, effectiveSort, state.tasks);
-  for (const item of orderedActive) {
-    const isContextOnlyDone = isTaskClosed(item.status);
-    const expandKey = keyPrefix ? `${keyPrefix}${item.id}` : item.id;
-    const isExpanded = !matchesTask && expandedIds.has(expandKey);
-    const children = index.childrenByParent.get(item.id) ?? [];
-    if (!matchesTask || ((!isContextOnlyDone || showCompleted) && matchesTask(item))) {
-      out.push(
-        makeTaskRow(
-          item,
-          keyPrefix,
-          matchesTask ? 0 : depth,
-          isExpanded && children.length > 0,
-          !matchesTask && isContextOnlyDone,
-          Boolean(matchesTask),
-          effectiveSort,
-          index,
-          state.tasks,
-          todayYmd,
-          nowLocalIso,
-          Boolean(matchesTask),
-        ),
-      );
-    }
-    if ((matchesTask || isExpanded) && children.length > 0) {
-      appendChildren(
-        out,
-        item.id,
-        children,
-        depth + 1,
-        keyPrefix,
-        expandedIds,
-        expandedDoneGroupKeys,
-        showCompleted,
-        state,
-        index,
-        todayYmd,
-        nowLocalIso,
-        matchesTask,
-      );
-    }
-  }
-
-  if (showCompleted && pureDone.length > 0) {
-    const parentKey = `${keyPrefix}done:${parentId ?? 'root'}`;
-    const isExpanded = !matchesTask && expandedDoneGroupKeys.has(parentKey);
-    if (!matchesTask) {
-      out.push({
-        kind: 'done-toggle',
-        rowKey: parentKey,
-        parentKey,
-        parentId,
-        depth,
-        count: pureDone.length,
-        isExpanded,
-      });
-    }
-    if (matchesTask || isExpanded) {
-      for (const item of sortDoneSiblings(pureDone)) {
-        const expandKey = keyPrefix ? `${keyPrefix}${item.id}` : item.id;
-        const children = index.childrenByParent.get(item.id) ?? [];
-        const childExpanded = !matchesTask && expandedIds.has(expandKey);
-        if (!matchesTask || matchesTask(item)) {
-          out.push(
-            makeTaskRow(
-              item,
-              keyPrefix,
-              matchesTask ? 0 : depth,
-              childExpanded && children.length > 0,
-              false,
-              Boolean(matchesTask),
-              effectiveSort,
-              index,
-              state.tasks,
-              todayYmd,
-              nowLocalIso,
-              Boolean(matchesTask),
-            ),
-          );
-        }
-        if ((matchesTask || childExpanded) && children.length > 0) {
-          appendChildren(
-            out,
-            item.id,
-            children,
-            depth + 1,
-            keyPrefix,
-            expandedIds,
-            expandedDoneGroupKeys,
-            showCompleted,
-            state,
-            index,
-            todayYmd,
-            nowLocalIso,
-            matchesTask,
-          );
-        }
+    // Reverse push keeps the toggle after the entire active subtree.
+    if (done.length) {
+      const parentKey = `${keyPrefix}done:${parent ?? 'root'}`;
+      const isExpanded = expandedDoneGroupKeys.has(parentKey);
+      if (matchesTask || isExpanded) {
+        sortDoneSiblings(done);
+        for (let i = done.length - 1; i >= 0; i--) stack.push({ task: done[i]!, depth: level, sort });
       }
+      if (!matchesTask) {
+        stack.push({ toggle: {
+          kind: 'done-toggle', rowKey: parentKey, parentKey, parentId: parent,
+          depth: level, count: done.length, isExpanded,
+        } });
+      }
+    }
+    const ordered = active.length < 2 ? active : sortUndoneSiblings(active, sort, state.tasks, index);
+    for (let i = ordered.length - 1; i >= 0; i--) stack.push({ task: ordered[i]!, depth: level, sort });
+  }
+
+  pushLevel(parentId, siblings, depth);
+  while (stack.length) {
+    const entry = stack.pop()!;
+    if ('toggle' in entry) {
+      out.push(entry.toggle);
+      continue;
+    }
+    const { task, depth: level, sort } = entry;
+    const closed = isTaskClosed(task.status);
+    const expanded = !matchesTask && expandedIds.has(`${keyPrefix}${task.id}`);
+    if (!matchesTask || ((!closed || showCompleted) && matchesTask(task))) {
+      out.push(makeTaskRow(
+        task, keyPrefix, matchesTask ? 0 : level, expanded,
+        !matchesTask && !showCompleted && closed, Boolean(matchesTask), sort, index,
+        state.tasks, todayYmd, nowLocalIso, Boolean(matchesTask), showCompleted,
+      ));
+    }
+    if (matchesTask || expanded) {
+      const children = index.childrenByParent.get(task.id);
+      if (children) pushLevel(task.id, children, level + 1);
     }
   }
 }
 
 export function projectTreeRows(state: AppState, options: ProjectTreeOptions): ProjectedRow[] {
-  const index = buildTreeIndex(state.tasks);
+  const index = options.index ?? buildTreeIndex(state.tasks);
   const rootId = options.rootId ?? null;
   const keyPrefix = options.keyPrefix ?? '';
   let rootSiblings = index.childrenByParent.get(rootId) ?? [];
@@ -310,6 +303,57 @@ export function projectTreeRows(state: AppState, options: ProjectTreeOptions): P
   return out;
 }
 
+type MappedOptions = Omit<ProjectTreeOptions, 'scope' | 'keyPrefix' | 'matchesTask' | 'index'> & {
+  sortField: SortField;
+  keyPrefix: string;
+  flat: boolean;
+};
+
+/** A direct hit may also be visible under another expanded hit. Prefer its
+ * in-place occurrence, even when that ancestor sorts after the child. */
+export function projectMappedRows(
+  state: AppState,
+  index: TreeIndex,
+  ordered: readonly Task[],
+  options: MappedOptions,
+): ProjectedRow[] {
+  const { keyPrefix, expandedIds, expandedDoneGroupKeys, showCompleted, sortField, todayYmd, nowLocalIso, flat } = options;
+  const out: ProjectedRow[] = [];
+  let nested: Set<string> | undefined;
+  if (!flat && expandedIds.size && ordered.length > 1) {
+    const stack: string[] = [];
+    for (const item of ordered) {
+      if (!expandedIds.has(`${keyPrefix}${item.id}`) || nested?.has(item.id)) continue;
+      stack.push(item.id);
+      while (stack.length) {
+        const parent = stack.pop()!;
+        const children = index.childrenByParent.get(parent);
+        if (!children) continue;
+        for (const child of children) {
+          if (nested?.has(child.id)) continue;
+          if (isTaskClosed(child.status) && !index.undoneDescendantMemo.has(child.id) &&
+              !(showCompleted && expandedDoneGroupKeys.has(`${keyPrefix}done:${parent}`))) continue;
+          (nested ??= new Set()).add(child.id);
+          if (expandedIds.has(`${keyPrefix}${child.id}`)) stack.push(child.id);
+        }
+      }
+    }
+  }
+  for (const item of ordered) {
+    if (nested?.has(item.id)) continue;
+    const row = makeTaskRow(
+      item, keyPrefix, 0, !flat && expandedIds.has(`${keyPrefix}${item.id}`), false,
+      item.parentId !== options.rootId, sortField, index, state.tasks, todayYmd, nowLocalIso, flat, showCompleted,
+    );
+    out.push(row);
+    if (row.isExpanded) {
+      appendChildren(out, item.id, index.childrenByParent.get(item.id)!, 1, keyPrefix, expandedIds,
+        expandedDoneGroupKeys, showCompleted, state, index, todayYmd, nowLocalIso);
+    }
+  }
+  return out;
+}
+
 export function projectFocusRows(
   state: AppState,
   expandedIds: ReadonlySet<string>,
@@ -318,10 +362,10 @@ export function projectFocusRows(
   todayYmd: string,
   nowLocalIso: string,
   matchesTask?: (task: Task) => boolean,
+  index = buildTreeIndex(state.tasks),
 ): ProjectedRow[] {
-  const index = buildTreeIndex(state.tasks);
-  const focused = Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && t.isFocused && (!matchesTask || matchesTask(t)))
+  const focused = index.liveTasks
+    .filter((t) => !isTaskClosed(t.status) && t.isFocused && (!matchesTask || matchesTask(t)))
     .sort(
       (a, b) =>
         (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) ||
@@ -329,45 +373,22 @@ export function projectFocusRows(
         a.id.localeCompare(b.id),
     );
 
-  const keyPrefix = 'focus:';
-  const out: ProjectedRow[] = [];
-  for (const item of focused) {
-    const children = index.childrenByParent.get(item.id) ?? [];
-    const isExpanded = !matchesTask && expandedIds.has(`${keyPrefix}${item.id}`);
-    out.push(
-      makeTaskRow(
-        item,
-        keyPrefix,
-        0,
-        isExpanded && children.length > 0,
-        false,
-        true,
-        'manual',
-        index,
-        state.tasks,
-        todayYmd,
-        nowLocalIso,
-        Boolean(matchesTask),
-      ),
-    );
-    if (isExpanded && children.length > 0) {
-      appendChildren(
-        out,
-        item.id,
-        children,
-        1,
-        keyPrefix,
-        expandedIds,
-        expandedDoneGroupKeys,
-        showCompleted,
-        state,
-        index,
-        todayYmd,
-        nowLocalIso,
-      );
+  return projectMappedRows(state, index, focused, {
+    keyPrefix: 'focus:', sortField: 'manual', expandedIds, expandedDoneGroupKeys,
+    showCompleted, todayYmd, nowLocalIso, flat: Boolean(matchesTask),
+  });
+}
+
+export function groupTasksByTag(tasks: readonly Task[]): Map<string | null, Task[]> {
+  const groups = new Map<string | null, Task[]>();
+  for (const task of tasks) {
+    for (const id of task.tagIds.length ? task.tagIds : [null]) {
+      const list = groups.get(id);
+      if (!list) groups.set(id, [task]);
+      else if (list[list.length - 1] !== task) list.push(task);
     }
   }
-  return out;
+  return groups;
 }
 
 export function projectTagGroups(
@@ -377,57 +398,23 @@ export function projectTagGroups(
   showCompleted: boolean,
   todayYmd: string,
   nowLocalIso: string,
+  index = buildTreeIndex(state.tasks),
+  matchesTask?: (task: Task) => boolean,
 ): ProjectedTagGroup[] {
-  const index = buildTreeIndex(state.tasks);
-  const activeTasks = Object.values(state.tasks).filter(
-    (t) => t.deletedAt === null && t.status === 'active',
-  );
+  const byTag = groupTasksByTag(index.liveTasks.filter((t) => t.status === 'active' && (!matchesTask || matchesTask(t))));
   const tags = listActiveTags(state.tags);
   const groups: ProjectedTagGroup[] = [];
 
   const buildGroupRows = (matched: Task[], keyPrefix: string): ProjectedRow[] => {
-    const sorted = sortUndoneSiblings(matched, state.viewConfig.defaultSort, state.tasks);
-    const out: ProjectedRow[] = [];
-    for (const item of sorted) {
-      const children = index.childrenByParent.get(item.id) ?? [];
-      const isExpanded = expandedIds.has(`${keyPrefix}${item.id}`);
-      out.push(
-        makeTaskRow(
-          item,
-          keyPrefix,
-          0,
-          isExpanded && children.length > 0,
-          false,
-          true,
-          state.viewConfig.defaultSort,
-          index,
-          state.tasks,
-          todayYmd,
-          nowLocalIso,
-        ),
-      );
-      if (isExpanded && children.length > 0) {
-        appendChildren(
-          out,
-          item.id,
-          children,
-          1,
-          keyPrefix,
-          expandedIds,
-          expandedDoneGroupKeys,
-          showCompleted,
-          state,
-          index,
-          todayYmd,
-          nowLocalIso,
-        );
-      }
-    }
-    return out;
+    const sortField = state.viewConfig.defaultSort;
+    return projectMappedRows(state, index, sortUndoneSiblings(matched, sortField, state.tasks, index), {
+      keyPrefix, sortField, expandedIds, expandedDoneGroupKeys, showCompleted, todayYmd, nowLocalIso,
+      flat: Boolean(matchesTask),
+    });
   };
 
   for (const tag of tags) {
-    const matched = activeTasks.filter((t) => t.tagIds.includes(tag.id));
+    const matched = byTag.get(tag.id) ?? [];
     groups.push({
       tag,
       rows: buildGroupRows(matched, `tag:${tag.id}:`),
@@ -435,7 +422,7 @@ export function projectTagGroups(
     });
   }
 
-  const untagged = activeTasks.filter((t) => t.tagIds.length === 0);
+  const untagged = byTag.get(null) ?? [];
   if (untagged.length > 0 || groups.length === 0) {
     groups.push({
       tag: null,
@@ -447,9 +434,9 @@ export function projectTagGroups(
   return groups;
 }
 
-export function projectInboxQueue(state: AppState): Task[] {
-  return Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null && t.parentId === null && t.status === 'inbox')
+export function projectInboxQueue(state: AppState, index?: TreeIndex): Task[] {
+  const roots = index ? index.childrenByParent.get(null) ?? [] : Object.values(state.tasks);
+  return roots.filter((t) => t.deletedAt === null && t.parentId === null && t.status === 'inbox')
     .sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
 
@@ -469,11 +456,14 @@ export function projectTrashItems(state: AppState): TrashRootItem[] {
     }
   }
 
-  const countDesc = (id: string, seen = new Set<string>()): number => {
-    seen.add(id);
+  const countDesc = (id: string): number => {
+    const stack = [id];
     let total = 0;
-    for (const c of childrenByParent.get(id) ?? []) {
-      if (!seen.has(c.id)) total += 1 + countDesc(c.id, seen);
+    while (stack.length) {
+      const children = childrenByParent.get(stack.pop()!);
+      if (!children) continue;
+      total += children.length;
+      for (const child of children) stack.push(child.id);
     }
     return total;
   };
@@ -500,6 +490,7 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
   let abandoned = 0;
   let trashRoots = 0;
   let focused = 0;
+  const focusDates: string[] = [];
   for (const t of Object.values(tasks)) {
     if (t.deletedAt !== null) {
       const parent = t.parentId !== null ? tasks[t.parentId] : undefined;
@@ -515,7 +506,10 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
     } else {
       done += 1;
     }
-    if (!isTaskClosed(t.status) && t.isFocused) focused += 1;
+    if (!isTaskClosed(t.status) && t.isFocused) {
+      focused += 1;
+      if (t.focusedDate !== null) focusDates.push(t.focusedDate);
+    }
   }
   return {
     active,
@@ -527,17 +521,7 @@ export function countTasksByStatus(tasks: Readonly<Record<string, Task>>): {
     focused,
     carriedFocus: (todayYmd: string) => {
       let c = 0;
-      for (const t of Object.values(tasks)) {
-        if (
-          t.deletedAt === null &&
-          !isTaskClosed(t.status) &&
-          t.isFocused &&
-          t.focusedDate !== null &&
-          t.focusedDate < todayYmd
-        ) {
-          c += 1;
-        }
-      }
+      for (const date of focusDates) if (date < todayYmd) c += 1;
       return c;
     },
   };

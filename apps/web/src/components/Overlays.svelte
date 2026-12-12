@@ -1,12 +1,13 @@
 <script lang="ts">
   import {
-    countOutlineNodes,
-    isDescendant,
+    findTagByName,
+    normalizeTagName,
     isInInboxScope,
     isTaskClosed,
     resolveDue,
     type OutlineNode,
     type SortField,
+    type Task,
   } from '@siutracker/core';
   import type { M3eMenuElement } from '@m3e/web/menu';
   import { getQuickDatePresets } from '../lib/dateFormat';
@@ -21,13 +22,27 @@
   import TaskDetailDialog from './TaskDetailDialog.svelte';
   import TaskTemplatesDialog from './TaskTemplatesDialog.svelte';
 
-
   let aiDialogModulePromise: Promise<typeof import('./AiAssistantDialog.svelte')> | null = null;
   const loadAiDialog = () => (aiDialogModulePromise ??= import('./AiAssistantDialog.svelte'));
   let taskMenuEl = $state<M3eMenuElement | null>(null);
   let prioMenuEl = $state<M3eMenuElement | null>(null);
   let expandedGroup = $state<'sort' | 'pin' | null>(null);
   let activePrioMode = $state<'single' | 'batch' | null>(null);
+
+  $effect(() => {
+    if (store.detailTaskId && !store.getTaskById(store.detailTaskId)) store.detailTaskId = null;
+  });
+
+  // Programmatic closes unmount the dialog; restore the field behind nested prompts too.
+  $effect(() => {
+    if (!store.pendingOutlinePaste && !store.confirmDialog && !store.templatesDialogOpen &&
+        !store.saveTemplateTaskId && !store.moveDialogTaskId) return;
+    const opener = document.activeElement;
+    if (!(opener instanceof HTMLElement) || opener === document.body) return;
+    return () => queueMicrotask(() => {
+      if (opener.isConnected && document.activeElement === document.body) opener.focus({ preventScroll: true });
+    });
+  });
 
   let menuTask = $derived(
     store.taskMenu ? (store.state.tasks[store.taskMenu.taskId] ?? null) : null,
@@ -55,6 +70,8 @@
 
   let dueDateDraft = $state('');
   let dueTimeDraft = $state('');
+  let dueDialogBody = $state<HTMLDivElement>();
+  let composing = false;
   let quickTagDraft = $state('');
   let moveFilter = $state('');
   let tagRenameDraft = $state('');
@@ -88,19 +105,25 @@
     if (batch && batch.nonce !== lastBatchPrioNonce && prioMenuEl) {
       lastBatchPrioNonce = batch.nonce;
       activePrioMode = 'batch';
-      queueMicrotask(() => void prioMenuEl?.show(batch.anchor));
+      queueMicrotask(() => {
+        if (store.batchPriorityMenu?.nonce === batch.nonce) void prioMenuEl?.show(batch.anchor);
+      });
     } else if (single && single.nonce !== lastSinglePrioNonce && prioMenuEl) {
       lastSinglePrioNonce = single.nonce;
       activePrioMode = 'single';
-      queueMicrotask(() => void prioMenuEl?.show(single.anchor));
+      queueMicrotask(() => {
+        if (store.priorityMenu?.nonce === single.nonce) void prioMenuEl?.show(single.anchor);
+      });
     } else if (!single && !batch) {
       activePrioMode = null;
+      if (prioMenuEl?.isOpen) prioMenuEl.hide(true);
     }
   });
 
+  let initialDue = $derived(dueTask ? resolveDue(dueTask) : null);
   $effect(() => {
     if (dueTask) {
-      const resolved = resolveDue(dueTask);
+      const resolved = initialDue;
       dueDateDraft = resolved ? resolved.value.slice(0, 10) : '';
       dueTimeDraft = resolved && resolved.hasTime && resolved.value.length >= 16 ? resolved.value.slice(11, 16) : '';
     } else if (store.batchDialogMode === 'due') {
@@ -114,12 +137,31 @@
   });
 
   $effect(() => {
-    if (tagTask) quickTagDraft = '';
+    if (tagTask) {
+      quickTagDraft = '';
+      composing = false;
+    }
   });
 
   $effect(() => {
-    if (renamingTag) tagRenameDraft = renamingTag.name;
+    if (renamingTag) {
+      tagRenameDraft = renamingTag.name;
+      composing = false;
+    }
   });
+
+  let normalizedTagName = $derived(normalizeTagName(tagRenameDraft));
+  let tagNameTaken = $derived.by(() => {
+    if (!renamingTag || !normalizedTagName) return false;
+    const existing = findTagByName(store.state.tags, normalizedTagName);
+    return existing !== null && existing.id !== renamingTag.id;
+  });
+
+  function renameTag(): void {
+    if (composing || !renamingTag || !normalizedTagName || tagNameTaken) return;
+    if (normalizedTagName !== renamingTag.name) store.renameTagById(renamingTag.id, normalizedTagName);
+    store.renameTagId = null;
+  }
 
   let menuTaskIsAbandoned = $derived(menuTask ? menuTask.status === 'abandoned' : false);
   let menuChildren = $derived.by(() => {
@@ -149,49 +191,56 @@
     }
   });
 
-  let excludedMoveIds = $derived.by(() => {
-    if (moveTaskItem) return [moveTaskItem.id];
-    if (store.batchDialogMode === 'move') return [...store.selectedTaskIds];
-    return [];
-  });
-
-  let moveCandidates = $derived.by(() => {
-    if (!moveDialogOpen) return [];
-    const needle = moveFilter.trim().toLocaleLowerCase();
-    const byParent: Record<string, NonNullable<typeof moveTaskItem>[]> = {};
-    const keyOf = (pid: string | null) => pid ?? '__root__';
-    for (const t of Object.values(store.state.tasks)) {
-      if (t.deletedAt !== null) continue;
-      if (excludedMoveIds.some((id) => t.id === id || isDescendant(store.state.tasks, id, t.id))) {
-        continue;
-      }
-      const key = keyOf(t.parentId);
-      (byParent[key] ??= []).push(t);
-    }
+  // Prune the selected branches once, then search the flattened targets without rebuilding the tree.
+  let listTargets = $derived.by(() => {
+    if (!moveDialogOpen && !(store.templatesDialogOpen && store.taskTemplates.length)) return [];
+    const exclude = moveTaskItem?.id;
+    const selected = isBatchMove ? store.selectedTaskIds : null;
+    const byParent = store.treeIndex.childrenByParent;
     const list: Array<{ id: string; title: string; depth: number; inInbox: boolean }> = [];
-    const walk = (parentId: string | null, depth: number, inInbox: boolean) => {
-      const kids = (byParent[keyOf(parentId)] ?? []).sort((a, b) => a.order - b.order);
-      for (const k of kids) {
-        if (parentId === null && (k.status === 'inbox') !== inInbox) continue;
-        const isListTarget = Boolean(k.isList || k.nonCompletable);
-        if (isListTarget && (!needle || k.title.toLocaleLowerCase().includes(needle))) {
-          list.push({ id: k.id, title: k.title, depth, inInbox });
-        }
-        walk(k.id, isListTarget ? depth + 1 : depth, inInbox);
+    const stack: Array<{ task: Task; depth: number; inInbox: boolean }> = [];
+    const pushChildren = (parentId: string | null, depth: number, inInbox: boolean) => {
+      const children = byParent.get(parentId);
+      if (!children) return;
+      const ordered = [...children].sort((a, b) => b.order - a.order || b.id.localeCompare(a.id));
+      for (const task of ordered) {
+        if (task.id === exclude || selected?.has(task.id)) continue;
+        if (parentId !== null || (task.status === 'inbox') === inInbox) stack.push({ task, depth, inInbox });
       }
     };
-    walk(null, 0, false);
-    if (!isBatchMove) walk(null, 0, true);
+    pushChildren(null, 0, true);
+    pushChildren(null, 0, false);
+    while (stack.length) {
+      const { task, depth, inInbox } = stack.pop()!;
+      const isList = task.isList || task.nonCompletable || byParent.has(task.id);
+      if (isList && (!store.templatesDialogOpen || !isTaskClosed(task.status))) {
+        list.push({ id: task.id, title: task.title, depth, inInbox });
+      }
+      pushChildren(task.id, isList ? depth + 1 : depth, inInbox);
+    }
     return list;
   });
+  let moveCandidates = $derived.by(() => {
+    const needle = moveFilter.trim().toLocaleLowerCase();
+    return needle ? listTargets.filter((t) => t.title.toLocaleLowerCase().includes(needle)) : listTargets;
+  });
 
-  function flattenOutline(nodes: readonly OutlineNode[], depth = 0): Array<{ title: string; depth: number; done: boolean }> {
-    const out: Array<{ title: string; depth: number; done: boolean }> = [];
-    for (const n of nodes) {
-      out.push({ title: n.title, depth, done: n.done });
-      if (n.children.length > 0) out.push(...flattenOutline(n.children, depth + 1));
+  function previewOutline(nodes: readonly OutlineNode[]) {
+    const rows: { node: OutlineNode; depth: number }[] = [];
+    const stack = [{ items: nodes, index: 0 }];
+    let count = 0;
+    while (stack.length) {
+      const level = stack[stack.length - 1]!;
+      const node = level.items[level.index++];
+      if (!node) {
+        stack.pop();
+        continue;
+      }
+      count++;
+      if (rows.length < 100) rows.push({ node, depth: stack.length - 1 });
+      if (node.children.length) stack.push({ items: node.children, index: 0 });
     }
-    return out;
+    return { rows, count };
   }
 
   function closeDueDialog(): void {
@@ -200,6 +249,16 @@
   }
 
   function saveDue(): void {
+    const invalid = dueDialogBody?.querySelector<HTMLInputElement>('input:invalid');
+    if (invalid) {
+      invalid.reportValidity();
+      return;
+    }
+    if (!isBatchDue && dueDateDraft === (initialDue?.value.slice(0, 10) ?? '') &&
+        dueTimeDraft === (initialDue?.hasTime ? initialDue.value.slice(11, 16) : '')) {
+      closeDueDialog();
+      return;
+    }
     if (isBatchDue) {
       if (!dueDateDraft) {
         store.batchSetDue(null, false, true);
@@ -248,7 +307,7 @@
 
   function pickMoveDestination(parentId: string | null, targetScope?: 'active' | 'inbox'): void {
     if (isBatchMove) {
-      store.batchMove(parentId);
+      store.batchMove(parentId, { targetScope });
       store.batchDialogMode = null;
       return;
     }
@@ -304,7 +363,7 @@
   }
 
   function addAndAttachTag(): void {
-    if (!tagTask) return;
+    if (composing || !tagTask || !normalizeTagName(quickTagDraft)) return;
     const newId = store.addTag(quickTagDraft);
     if (newId && !tagTask.tagIds.includes(newId)) {
       store.toggleTaskTag(tagTask.id, newId);
@@ -509,7 +568,17 @@
 </m3e-menu>
 
 <!-- Shared priority menu -->
-<m3e-menu bind:this={prioMenuEl} position-x="before" position-y="below">
+<m3e-menu
+  bind:this={prioMenuEl}
+  position-x="before"
+  position-y="below"
+  onkeydown={(e: KeyboardEvent) => e.stopPropagation()}
+  ontoggle={(e: ToggleEvent) => {
+    if (e.newState !== 'closed' || prioMenuEl?.isOpen) return;
+    if (activePrioMode === 'single') store.priorityMenu = null;
+    if (activePrioMode === 'batch') store.batchPriorityMenu = null;
+  }}
+>
   {#if activePrioMode === 'batch'}
     {#each EXPLICIT_PRIORITY_OPTIONS as opt (opt.value)}
       <m3e-menu-item
@@ -541,14 +610,14 @@
 </m3e-menu>
 
 <!-- Due date dialog -->
+{#if dueDialogOpen}
 <m3e-dialog
   class="compact-dialog"
-  open={dueDialogOpen}
+  open
   onclosed={closeDueDialog}
 >
   <span slot="header">{isBatchDue ? '批量设置截止日期' : '设置截止日期'}</span>
-  {#if dueDialogOpen}
-    <div class="dialog-stack">
+    <div class="dialog-stack" bind:this={dueDialogBody}>
       <m3e-chip-set>
         {#each datePresets as preset (preset.ymd)}
           <m3e-assist-chip onclick={() => (dueDateDraft = preset.ymd)}>
@@ -559,7 +628,11 @@
 
       <label class="field-group">
         <span>日期</span>
-        <input class="native-input" type="date" bind:value={dueDateDraft} />
+        <input class="native-input" type="date" max="9999-12-31" value={dueDateDraft}
+          oninput={(e) => {
+            dueDateDraft = e.currentTarget.value;
+            if (!dueDateDraft && !e.currentTarget.validity.badInput) dueTimeDraft = '';
+          }} />
       </label>
 
       <label class="field-group">
@@ -571,22 +644,22 @@
         <span class="trash-meta">当前沿用计划时间；点击「清除」仅移除截止而不改动计划时间。</span>
       {/if}
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={clearDue}>清除</m3e-button>
     <m3e-button variant="text" onclick={closeDueDialog}>取消</m3e-button>
-    <m3e-button variant="filled" onclick={saveDue}>保存</m3e-button>
+    <m3e-button variant="filled" disabled={isBatchDue && !dueDateDraft} onclick={saveDue}>保存</m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Tag picker dialog -->
+{#if tagTask}
 <m3e-dialog
   class="compact-dialog"
-  open={tagTask !== null}
+  open
   onclosed={() => (store.tagDialogTaskId = null)}
 >
   <span slot="header">选择标签</span>
-  {#if tagTask}
     <div class="dialog-stack">
       <div class="quick-add compact">
         <div class="quick-add-main">
@@ -595,27 +668,32 @@
             class="bare-input"
             bind:value={quickTagDraft}
             placeholder="新建并附加标签…"
+            aria-label="新建并附加标签"
+            autocomplete="off"
+            oncompositionstart={() => (composing = true)}
+            oncompositionend={() => (composing = false)}
+            onblur={() => (composing = false)}
             onkeydown={(e) => {
-              if (e.isComposing || e.keyCode === 229) return;
+              if (composing || e.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') {
                 e.preventDefault();
-                addAndAttachTag();
+                if (!e.repeat) addAndAttachTag();
               }
             }}
           />
-          <m3e-button variant="tonal" size="extra-small" disabled={!quickTagDraft.trim()} onclick={addAndAttachTag}>
+          <m3e-button variant="tonal" size="extra-small" disabled={!normalizeTagName(quickTagDraft)} onclick={addAndAttachTag}>
             添加
           </m3e-button>
         </div>
       </div>
 
       {#if store.tags.length > 0}
-        <m3e-filter-chip-set multi>
+        <m3e-filter-chip-set multi aria-label="标签">
           {#each store.tags as tag (tag.id)}
             <m3e-filter-chip
               value={tag.id}
               selected={tagTask.tagIds.includes(tag.id)}
-              onclick={() => store.toggleTaskTag(tagTask.id, tag.id)}
+              oninput={() => store.toggleTaskTag(tagTask.id, tag.id)}
             >
               {tag.name}
             </m3e-filter-chip>
@@ -625,25 +703,26 @@
         <span class="trash-meta">还没有标签，可在上方直接新建。</span>
       {/if}
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="filled" onclick={() => (store.tagDialogTaskId = null)}>完成</m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Move to parent dialog -->
+{#if moveDialogOpen}
 <m3e-dialog
   class="compact-dialog"
-  open={moveDialogOpen}
+  open
   onclosed={closeMoveDialog}
 >
   <span slot="header">{isBatchMove ? '批量移到清单' : '移到清单'}</span>
-  {#if moveDialogOpen}
     <div class="dialog-stack">
       <input
         type="text"
         class="native-input"
         bind:value={moveFilter}
+        autocomplete="off"
         placeholder="搜索清单…"
         aria-label="搜索要放入的清单"
       />
@@ -652,19 +731,19 @@
           <Icon slot="icon" name="checklist" size={17} />
           待办（最外层）
         </m3e-button>
-        {#if !isBatchMove}
           <m3e-button variant="text" onclick={() => pickMoveDestination(null, 'inbox')}>
             <Icon slot="icon" name="inbox" size={17} />
             收集箱（最外层）
           </m3e-button>
-        {/if}
         <m3e-divider></m3e-divider>
         {#if moveCandidates.length === 0 && !moveFilter.trim()}
           <span class="trash-meta" style="padding: 8px 10px;">还没有清单，可以在待办的更多操作里选择「设为清单」。</span>
+        {:else if moveCandidates.length === 0}
+          <span class="trash-meta" role="status">没有匹配的清单。</span>
         {:else}
           {#each moveCandidates as cand (cand.id)}
             <div style={`padding-inline-start: ${Math.min(cand.depth, 6) * 14}px;`}>
-              <m3e-button variant="text" size="small" onclick={() => pickMoveDestination(cand.id)}>
+              <m3e-button variant="text" size="small" onclick={() => pickMoveDestination(cand.id, cand.inInbox ? 'inbox' : 'active')}>
                 {cand.title}{cand.inInbox ? '（收集箱）' : ''}
               </m3e-button>
             </div>
@@ -672,31 +751,33 @@
         {/if}
       </div>
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={closeMoveDialog}>取消</m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Multi-line outline paste dialog -->
+{#if store.pendingOutlinePaste}
+  {@const preview = previewOutline(store.pendingOutlinePaste.nodes)}
 <m3e-dialog
-  open={store.pendingOutlinePaste !== null}
+  open
   onclosed={() => (store.pendingOutlinePaste = null)}
 >
   <span slot="header">检测到多行内容</span>
-  {#if store.pendingOutlinePaste}
-    {@const flat = flattenOutline(store.pendingOutlinePaste.nodes)}
     <div class="dialog-stack">
-      <span class="setting-desc">是否按缩进拆分为 {countOutlineNodes(store.pendingOutlinePaste.nodes)} 条待办？</span>
+      <span class="setting-desc">是否按缩进拆分为 {preview.count} 条待办？</span>
       <div class="outline-preview-box">
-        {#each flat as item, idx (idx)}
-          <div style={`padding-inline-start: ${item.depth * 16}px;`}>
-            {item.done ? '☑ ' : '• '}{item.title}
+        {#each preview.rows as item, idx (idx)}
+          <div style={`padding-inline-start: ${Math.min(item.depth, 6) * 16}px;`}>
+            {item.node.done ? '已完成：' : '• '}{item.node.title}
           </div>
         {/each}
+        {#if preview.count > preview.rows.length}
+          <span class="setting-desc">另有 {preview.count - preview.rows.length} 条未显示</span>
+        {/if}
       </div>
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={() => (store.pendingOutlinePaste = null)}>取消</m3e-button>
     <m3e-button variant="outlined" onclick={() => store.pasteOutlineAsSingle()}>作为单条</m3e-button>
@@ -705,56 +786,58 @@
     </m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Rename tag dialog -->
+{#if renamingTag}
 <m3e-dialog
-  open={renamingTag !== null}
+  open
   onclosed={() => (store.renameTagId = null)}
 >
   <span slot="header">重命名标签</span>
-  {#if renamingTag}
     <div class="dialog-stack">
       <input
         type="text"
         class="native-input"
         bind:value={tagRenameDraft}
         aria-label="标签名称"
+        autocomplete="off"
+        aria-invalid={tagNameTaken}
+        oncompositionstart={() => (composing = true)}
+        oncompositionend={() => (composing = false)}
+        onblur={() => (composing = false)}
         onkeydown={(e) => {
-          if (e.isComposing || e.keyCode === 229) return;
+          if (composing || e.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter') {
             e.preventDefault();
-            store.renameTagById(renamingTag.id, tagRenameDraft);
-            store.renameTagId = null;
+            if (!e.repeat) renameTag();
           }
         }}
       />
+      {#if tagNameTaken}<span role="status">这个标签已存在，请换个名称。</span>{/if}
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={() => (store.renameTagId = null)}>取消</m3e-button>
     <m3e-button
       variant="filled"
-      disabled={!tagRenameDraft.trim()}
-      onclick={() => {
-        if (renamingTag) store.renameTagById(renamingTag.id, tagRenameDraft);
-        store.renameTagId = null;
-      }}
+      disabled={!normalizedTagName || tagNameTaken}
+      onclick={renameTag}
     >
       保存
     </m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Destructive confirmation dialog -->
+{#if store.confirmDialog}
 <m3e-dialog
   alert
-  open={store.confirmDialog !== null}
+  open
   onclosed={() => (store.confirmDialog = null)}
 >
-  <span slot="header">{store.confirmDialog?.title ?? ''}</span>
-  {#if store.confirmDialog}
-    <p style="margin: 0;">{store.confirmDialog.message}</p>
-  {/if}
+  <span slot="header">{store.confirmDialog.title}</span>
+  <p style="margin: 0;">{store.confirmDialog.message}</p>
   <div slot="actions">
     <m3e-button variant="text" onclick={() => (store.confirmDialog = null)}>取消</m3e-button>
     <m3e-button
@@ -769,10 +852,12 @@
     </m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
 <!-- Ambiguous due-bucket board drop date prompt -->
+{#if store.pendingBoardDateDrop}
 <m3e-dialog
-  open={store.pendingBoardDateDrop !== null}
+  open
   onclosed={() => (store.pendingBoardDateDrop = null)}
 >
   <span slot="header">选择具体截止日期</span>
@@ -780,28 +865,43 @@
     <p class="empty-hint">
       目标列（{store.pendingBoardDateDrop?.bucket ?? ''}）涵盖多天，请选择明确截止日期：
     </p>
-    <input class="native-input" type="date" bind:value={boardDropDateDraft} />
+    <input class="native-input" type="date" aria-label="具体截止日期" max="9999-12-31" bind:value={boardDropDateDraft} />
   </div>
   <div slot="actions">
     <m3e-button variant="text" onclick={() => (store.pendingBoardDateDrop = null)}>取消</m3e-button>
     <m3e-button
       variant="filled"
-      disabled={!boardDropDateDraft}
+      disabled={boardDropDateDraft.length !== 10}
       onclick={() => {
-        if (boardDropDateDraft) store.confirmPendingBoardDateDrop(boardDropDateDraft);
+        if (boardDropDateDraft.length === 10) store.confirmPendingBoardDateDrop(boardDropDateDraft);
       }}
     >
       确认
     </m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
-<QuickAddSheet />
-<TaskTemplatesDialog />
-<TaskDetailDialog />
-<PersistentMenuDialog />
-<NavEditorDialog />
-<OnboardingDialog />
+{#if store.globalQuickAddOpen}
+  <QuickAddSheet />
+{/if}
+{#if store.templatesDialogOpen || store.saveTemplateTaskId !== null}
+  <TaskTemplatesDialog {listTargets} />
+{/if}
+{#if store.detailTaskId && store.getTaskById(store.detailTaskId)}
+  {#key store.detailTaskId}
+    <TaskDetailDialog />
+  {/key}
+{/if}
+{#if store.persistentMenuOpen}
+  <PersistentMenuDialog />
+{/if}
+{#if store.navEditorOpen}
+  <NavEditorDialog />
+{/if}
+{#if store.onboardingOpen}
+  <OnboardingDialog />
+{/if}
 {#if aiController.dialogOpen}
   {#await loadAiDialog() then mod}
     <mod.default />

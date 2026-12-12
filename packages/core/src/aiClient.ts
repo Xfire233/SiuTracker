@@ -52,14 +52,27 @@ function trimSlash(url: string): string {
 
 function redactSecret(text: string, apiKey: string): string {
   const secret = apiKey.trim();
-  if (!secret || secret.length < 4) return text;
+  if (!secret) return text;
   return text.split(secret).join('[REDACTED]');
 }
 
+/** Accept an endpoint base only, not credentials, query keys or fragments. */
+export function isValidAiBaseUrl(raw: string): boolean {
+  const url = raw.trim();
+  if (!/^https?:\/\/[^/]/i.test(url) || /[\s\\?#]/.test(url)) return false;
+  const g: unknown = globalThis;
+  if (!g || typeof g !== 'object' || !('URL' in g) || typeof g.URL !== 'function') return false;
+  try {
+    const parsed = Reflect.construct(g.URL, [url]) as { hostname: string; username: string; password: string };
+    return Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
 function validateConfig(config: AiEndpointConfig, apiKey: string): string | null {
-  const base = trimSlash(config.baseUrl);
-  if (!base || !/^https?:\/\/[^/\s]+/i.test(base)) {
-    return '请填写有效的 http:// 或 https:// Base URL。';
+  if (!isValidAiBaseUrl(config.baseUrl)) {
+    return '请填写有效的 http(s) 服务地址，不要包含用户凭据、查询参数或片段。';
   }
   if (!config.model.trim()) {
     return '请填写模型 ID。';
@@ -154,6 +167,9 @@ export function extractProviderText(provider: AiProvider, rawBody: string): { ok
   } catch {
     return { ok: false, message: '模型端点返回了非 JSON 响应。' };
   }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, message: '模型端点未返回有效的 JSON 对象。' };
+  }
   const obj = data as Record<string, unknown>;
 
   if (provider === 'openai-compatible') {
@@ -161,14 +177,14 @@ export function extractProviderText(provider: AiProvider, rawBody: string): { ok
     const first = choices[0] as Record<string, unknown> | undefined;
     const message = first?.message as Record<string, unknown> | undefined;
     const content = message?.content;
-    if (typeof content === 'string') return { ok: true, text: content };
+    if (typeof content === 'string' && content.trim()) return { ok: true, text: content };
     if (Array.isArray(content)) {
       const joined = content
         .map((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
           ? (part as { text: string }).text
           : ''))
         .join('');
-      if (joined) return { ok: true, text: joined };
+      if (joined.trim()) return { ok: true, text: joined };
     }
     return { ok: false, message: 'OpenAI 兼容响应缺少 choices[0].message.content。' };
   }
@@ -179,7 +195,7 @@ export function extractProviderText(provider: AiProvider, rawBody: string): { ok
       .filter((b): b is { type: string; text: string } => Boolean(b && typeof b === 'object' && (b as { type?: unknown }).type === 'text' && typeof (b as { text?: unknown }).text === 'string'))
       .map((b) => b.text)
       .join('');
-    if (joined) return { ok: true, text: joined };
+    if (joined.trim()) return { ok: true, text: joined };
     return { ok: false, message: 'Anthropic 响应缺少文本内容块。' };
   }
 
@@ -192,36 +208,34 @@ export function extractProviderText(provider: AiProvider, rawBody: string): { ok
       ? (p as { text: string }).text
       : ''))
     .join('');
-  if (joined) return { ok: true, text: joined };
+  if (joined.trim()) return { ok: true, text: joined };
   return { ok: false, message: 'Gemini 响应缺少 candidates[0].content.parts 文本。' };
 }
 
-function tryParseJsonEnvelope(rawText: string): { answer: string; summary: string; operations: unknown[] } | null {
+function tryParseJsonEnvelope(rawText: string, apiKey: string): { answer: string; summary: string; operations: unknown } | null {
   const trimmed = rawText.trim();
-  const candidates: string[] = [trimmed];
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  if (fenceMatch?.[1]) candidates.unshift(fenceMatch[1].trim());
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
-  }
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const rec = parsed as Record<string, unknown>;
-      const answer = typeof rec.answer === 'string' ? rec.answer.trim() : '';
-      const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
-      const operations = Array.isArray(rec.operations) ? rec.operations : [];
-      if (answer || summary || operations.length > 0) {
-        return { answer: answer || summary, summary, operations };
+  // Never promote a quoted example, nested object or partial reply into a write proposal.
+  const fenced = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(trimmed);
+  const candidate = fenced?.[1]?.trim() ?? trimmed;
+  if (!candidate.startsWith('{') && !fenced) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate, (_field, value: unknown) => {
+      // Check decoded values, not the raw JSON syntax. This also catches Unicode escapes.
+      if (typeof value === 'string' && (value === apiKey || (apiKey.length >= 4 && value.includes(apiKey)))) {
+        throw new Error('Unexpected credential in model response.');
       }
-    } catch {
-      // Try next slice candidate.
-    }
+      return value;
+    });
+  } catch {
+    return { answer: '', summary: '', operations: null };
   }
-  return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { answer: '', summary: '', operations: null };
+  const rec = parsed as Record<string, unknown>;
+  const answer = typeof rec.answer === 'string' ? rec.answer.trim() : '';
+  const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
+  const operations = rec.operations === undefined && (answer || summary) ? [] : rec.operations;
+  return { answer: answer || summary, summary, operations };
 }
 
 function summarizeHttpError(status: number, body: string, apiKey: string): string {
@@ -232,9 +246,9 @@ function summarizeHttpError(status: number, body: string, apiKey: string): strin
     else if (parsed.error && typeof parsed.error.message === 'string') detail = parsed.error.message;
     else if (typeof parsed.message === 'string') detail = parsed.message;
   } catch {
-    detail = body.slice(0, 180).trim();
+    detail = body.trim();
   }
-  const safeDetail = redactSecret(detail, apiKey);
+  const safeDetail = redactSecret(detail, apiKey).slice(0, 180);
   return safeDetail ? `端点返回 HTTP ${status}：${safeDetail}` : `端点返回 HTTP ${status}。`;
 }
 
@@ -287,18 +301,25 @@ export async function runAiScenario(input: RunAiScenarioInput): Promise<RunAiSce
     return { ok: false, message: extracted.message, contextStats: ctx.stats };
   }
 
-  const envelope = tryParseJsonEnvelope(extracted.text);
+  const envelope = tryParseJsonEnvelope(extracted.text, input.apiKey.trim());
   if (!envelope) {
     return {
       ok: true,
-      answer: extracted.text.trim(),
+      answer: redactSecret(extracted.text.trim(), input.apiKey),
       proposal: null,
       proposalErrors: [],
       contextStats: ctx.stats,
     };
   }
 
+  if (!Array.isArray(envelope.operations)) {
+    return {
+      ok: true, answer: envelope.answer, proposal: null,
+      proposalErrors: ['模型响应不完整或 operations 不是数组，请重新生成。'], contextStats: ctx.stats,
+    };
+  }
   if (envelope.operations.length === 0) {
+    if (!envelope.answer) return { ok: false, message: '模型没有给出回答或建议，请重试。', contextStats: ctx.stats };
     return {
       ok: true,
       answer: envelope.answer,

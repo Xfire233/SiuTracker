@@ -2,8 +2,7 @@ const KEY_PREFIX = 'siutracker.icsOverlay.';
 const MAX_RAW_CHARS = 1_500_000;
 
 export function saveIcsOverlayRaw(subscriptionId: string, rawText: string): boolean {
-  if (typeof localStorage === 'undefined' || !subscriptionId) return false;
-  if (rawText.length > MAX_RAW_CHARS) return false;
+  if (!subscriptionId || rawText.length > MAX_RAW_CHARS) return false;
   try {
     localStorage.setItem(`${KEY_PREFIX}${subscriptionId}`, rawText);
     return true;
@@ -13,16 +12,17 @@ export function saveIcsOverlayRaw(subscriptionId: string, rawText: string): bool
 }
 
 export function loadIcsOverlayRaw(subscriptionId: string): string | null {
-  if (typeof localStorage === 'undefined' || !subscriptionId) return null;
+  if (!subscriptionId) return null;
   try {
-    return localStorage.getItem(`${KEY_PREFIX}${subscriptionId}`);
+    const raw = localStorage.getItem(`${KEY_PREFIX}${subscriptionId}`);
+    return raw && raw.length <= MAX_RAW_CHARS ? raw : null;
   } catch {
     return null;
   }
 }
 
 export function removeIcsOverlayRaw(subscriptionId: string): void {
-  if (typeof localStorage === 'undefined' || !subscriptionId) return;
+  if (!subscriptionId) return;
   try {
     localStorage.removeItem(`${KEY_PREFIX}${subscriptionId}`);
   } catch {

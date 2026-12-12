@@ -2,8 +2,8 @@ import type { IdGenerator } from './ports';
 import { advanceDateByRule, formatRecurrenceLabel, normalizeRecurrenceExclusions } from './recurrence';
 import { utf8Encode } from './syncCrypto';
 import { createTag } from './tags';
-import { addDaysYmd, buildYmd, daysInMonth, diffDaysYmd, formatLocalYmd, pad2, parseYmd, weekdayOfYmd } from './time';
-import { isDescendant } from './tree';
+import { addDaysYmd, buildYmd, daysInMonth, diffDaysYmd, formatLocalIso, formatLocalYmd, pad2, parseYmd, weekdayOfYmd } from './time';
+import { isInInboxScope, isTaskClosed } from './tree';
 import type {
   AppState,
   ExplicitPriority,
@@ -26,22 +26,29 @@ interface IcsProp {
 interface ParsedIcsComponent {
   kind: 'VEVENT' | 'VTODO';
   index: number;
+  sequence: number;
   uid: string | null;
   recurrenceId: string | null;
+  legacyRecurrenceId?: string;
   recurrenceIdYmd: string | null;
   relatedParentUid: string | null;
   summary: string;
   description: string;
   status: string;
+  completedAt: string | null;
   priority: ExplicitPriority;
   categories: string[];
   scheduledAt: string | null;
   scheduledEndAt: string | null;
   scheduledHasTime: boolean;
   dueAt: string | null;
-  dueHasTime: boolean;
+  clearDue: boolean;
+  dueOnly: boolean;
+  invalidEnd: boolean;
+  zonedStart?: { ymd: string; suffix: string; params: Record<string, string>; durationMs?: number };
   recurrence: RecurrenceRule | null;
-  exdates: string[];
+  rruleCount?: number;
+  rruleUntil?: string;
   rruleBySetPos?: number;
   rruleByDayList?: number[];
   warning: string | null;
@@ -90,14 +97,8 @@ export function resolveIcsTimeZone(tzid: string | undefined): string | null {
   if (!cleaned) return null;
   if (resolvedTzCache.has(cleaned)) return resolvedTzCache.get(cleaned) ?? null;
 
-  const candidate = WINDOWS_TO_IANA_TZ[cleaned] ?? cleaned;
-  let resolved: string | null;
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
-    resolved = candidate;
-  } catch {
-    resolved = null;
-  }
+  const candidate = Object.hasOwn(WINDOWS_TO_IANA_TZ, cleaned) ? WINDOWS_TO_IANA_TZ[cleaned]! : cleaned;
+  const resolved = getZonedFormatter(candidate) ? candidate : null;
   if (resolvedTzCache.size < 500) resolvedTzCache.set(cleaned, resolved);
   return resolved;
 }
@@ -114,7 +115,7 @@ function getZonedFormatter(ianaTz: string): Intl.DateTimeFormat | null {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
     });
     if (zonedFormatterCache.size < 200) zonedFormatterCache.set(ianaTz, fmt);
     return fmt;
@@ -123,22 +124,17 @@ function getZonedFormatter(ianaTz: string): Intl.DateTimeFormat | null {
   }
 }
 
-export function convertZonedDateTimeToLocal(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-  ianaTz: string,
-): { ymd: string; hm: string } | null {
+function wallEpoch(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, Math.min(59, second));
+  return date.getTime();
+}
+
+function zonedEpoch(targetUtcMs: number, ianaTz: string): number | null {
   const fmt = getZonedFormatter(ianaTz);
   if (!fmt) return null;
-  const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, Math.min(59, second));
-  if (!Number.isFinite(targetUtcMs)) return null;
-
-  let epochMs = targetUtcMs;
-  for (let iter = 0; iter < 2; iter += 1) {
+  const offsetAt = (epochMs: number): number => {
     const parts = fmt.formatToParts(new Date(epochMs));
     let y = 0;
     let m = 0;
@@ -154,13 +150,35 @@ export function convertZonedDateTimeToLocal(
       else if (part.type === 'minute') min = Number(part.value);
       else if (part.type === 'second') s = Number(part.value);
     }
-    if (h === 24) h = 0;
-    const observedUtcMs = Date.UTC(y, m - 1, d, h, min, s);
-    const diff = targetUtcMs - observedUtcMs;
-    if (diff === 0) break;
-    epochMs += diff;
-  }
+    return wallEpoch(y, m, d, h, min, s) - epochMs;
+  };
 
+  // RFC 5545 §3.3.5: prefer the first instant in an overlap, and use the
+  // pre-transition offset for a wall time in a gap (rather than oscillating).
+  const before = offsetAt(targetUtcMs - 86_400_000);
+  const first = targetUtcMs - before;
+  const actual = offsetAt(first);
+  if (actual === before) return first;
+  const adjusted = targetUtcMs - actual;
+  return offsetAt(adjusted) === actual ? adjusted : first;
+}
+
+export function convertZonedDateTimeToLocal(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ianaTz: string,
+): { ymd: string; hm: string } | null {
+  if (![year, month, day, hour, minute, second].every(Number.isInteger) || year < 1 || year > 9999 ||
+      month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) ||
+      hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) {
+    return null;
+  }
+  const epochMs = zonedEpoch(wallEpoch(year, month, day, hour, minute, second), ianaTz);
+  if (epochMs === null) return null;
   const local = new Date(epochMs);
   if (Number.isNaN(local.getTime())) return null;
   return {
@@ -184,11 +202,7 @@ function unfoldIcsLines(raw: string): string[] {
 }
 
 function unescapeIcsText(raw: string): string {
-  return raw
-    .replace(/\\[nN]/g, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\');
+  return raw.replace(/\\([nN,;\\])/g, (_, token: string) => token === 'n' || token === 'N' ? '\n' : token);
 }
 
 function escapeIcsText(raw: string): string {
@@ -269,7 +283,7 @@ function parseIcsLine(line: string): IcsProp | null {
 function parseIcsDateValue(
   raw: string,
   params: Record<string, string>,
-): { value: string; hasTime: boolean; unknownTzid?: string } | { invalid: true } {
+): { value: string; hasTime: boolean; unknownTzid?: string; epochMs?: number } | { invalid: true } {
   const trimmed = raw.trim();
   const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
   if (dateOnly || params.VALUE?.toUpperCase() === 'DATE') {
@@ -289,34 +303,17 @@ function parseIcsDateValue(
   if (!parseYmd(`${dt[1]}-${dt[2]}-${dt[3]}`) || hour > 23 || minute > 59 || second > 60) {
     return { invalid: true };
   }
-  if (dt[7]?.toUpperCase() === 'Z') {
-    const d = new Date(Date.UTC(year, month - 1, day, hour, minute, Math.min(59, second)));
-    return {
-      value: `${formatLocalYmd(d)}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
-      hasTime: true,
-    };
-  }
-  const rawTzid = params.TZID?.trim().replace(/^"+|"+$/g, '').trim();
-  if (rawTzid) {
-    const ianaTz = resolveIcsTimeZone(rawTzid);
-    if (ianaTz) {
-      const converted = convertZonedDateTimeToLocal(year, month, day, hour, minute, second, ianaTz);
-      if (converted) {
-        return {
-          value: `${converted.ymd}T${converted.hm}`,
-          hasTime: true,
-        };
-      }
-    }
-    return {
-      value: `${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}`,
-      hasTime: true,
-      unknownTzid: rawTzid,
-    };
-  }
+  const value = `${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}`;
+  const tzid = params.TZID?.trim();
+  if (!dt[7] && !tzid) return { value, hasTime: true };
+  const utc = wallEpoch(year, month, day, hour, minute, second);
+  const zone = dt[7] ? 'UTC' : resolveIcsTimeZone(tzid);
+  const epochMs = zone === 'UTC' ? utc : zone && zonedEpoch(utc, zone);
+  if (typeof epochMs !== 'number') return { value, hasTime: true, unknownTzid: tzid };
   return {
-    value: `${dt[1]}-${dt[2]}-${dt[3]}T${dt[4]}:${dt[5]}`,
+    value: formatLocalIso(new Date(epochMs)).slice(0, 16),
     hasTime: true,
+    epochMs,
   };
 }
 
@@ -349,6 +346,7 @@ interface ParsedRruleMeta {
   rule: RecurrenceRule;
   bySetPos?: number;
   byDayList?: number[];
+  until?: string;
 }
 
 function isMonthDayNthWeek(n: number): n is MonthDayNth['week'] {
@@ -366,26 +364,25 @@ function parseRruleInternal(raw: string, anchorDate: string | null): ParsedRrule
     return null;
   }
   const intervalRaw = Number(parts.get('INTERVAL') ?? '1');
-  const interval = Number.isInteger(intervalRaw) && intervalRaw >= 1 ? intervalRaw : 1;
+  if (!Number.isSafeInteger(intervalRaw) || intervalRaw < 1 || intervalRaw > 365) return null;
+  const interval = intervalRaw;
 
   const untilRaw = parts.get('UNTIL');
   let endDate: string | undefined;
-  if (untilRaw) {
+  let until: string | undefined;
+  if (untilRaw !== undefined) {
     const parsedUntil = parseIcsDateValue(untilRaw, {});
-    if (!('invalid' in parsedUntil)) {
-      endDate = parsedUntil.value.slice(0, 10);
-    }
+    if ('invalid' in parsedUntil) return null;
+    endDate = parsedUntil.value.slice(0, 10);
+    until = parsedUntil.value;
   }
 
   const countRaw = parts.get('COUNT');
   let maxCount: number | undefined;
   if (countRaw !== undefined) {
     const n = Number(countRaw);
-    if (Number.isInteger(n) && n >= 1 && n <= 999) {
-      maxCount = n;
-    } else if (Number.isInteger(n) && n > 999) {
-      maxCount = 999;
-    }
+    if (!Number.isSafeInteger(n) || n < 1) return null;
+    maxCount = n;
   }
 
   const byDayRaw = parts.get('BYDAY');
@@ -394,7 +391,7 @@ function parseRruleInternal(raw: string, anchorDate: string | null): ParsedRrule
     for (const rawTok of byDayRaw.split(',')) {
       const tok = rawTok.trim().toUpperCase();
       const m = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(tok);
-      if (!m) continue;
+      if (!m) return null;
       const weekday = ICS_WEEKDAYS.indexOf(m[2] as (typeof ICS_WEEKDAYS)[number]);
       if (weekday < 0) continue;
       const nth = m[1] !== undefined ? Number(m[1]) : undefined;
@@ -416,23 +413,12 @@ function parseRruleInternal(raw: string, anchorDate: string | null): ParsedRrule
     ...(endDate !== undefined ? { endDate } : {}),
     ...(maxCount !== undefined ? { maxCount } : {}),
   };
+  const limits = { interval, ...sharedLimits, basis: 'scheduled', resetChildrenOnRepeat: false } as const;
 
-  if (freq === 'DAILY') {
-    return {
-      rule: { freq: 'daily', interval, ...sharedLimits, basis: 'scheduled', resetChildrenOnRepeat: false },
-    };
-  }
-  if (freq === 'WEEKLY') {
-    return {
-      rule: {
-        freq: 'weekly',
-        interval,
-        ...(byDayList && byDayList.length > 0 ? { weekdays: byDayList } : {}),
-        ...sharedLimits,
-        basis: 'scheduled',
-        resetChildrenOnRepeat: false,
-      },
-    };
+  if (freq === 'DAILY' && !byDayList) return { rule: { freq: 'daily', ...limits }, until };
+  if (freq === 'DAILY' && interval > 1) return null;
+  if (freq === 'WEEKLY' || freq === 'DAILY') {
+    return { rule: { freq: 'weekly', ...limits, ...(byDayList ? { weekdays: byDayList } : {}) }, until };
   }
   if (freq === 'MONTHLY') {
     let monthDayNth: MonthDayNth | undefined;
@@ -458,13 +444,11 @@ function parseRruleInternal(raw: string, anchorDate: string | null): ParsedRrule
     return {
       rule: {
         freq: 'monthly',
-        interval,
+        ...limits,
         ...(monthDayNth ? { monthDayNth } : {}),
         ...(anchorDay !== undefined ? { anchorDay } : {}),
-        ...sharedLimits,
-        basis: 'scheduled',
-        resetChildrenOnRepeat: false,
       },
+      until,
       ...(bySetPos !== undefined ? { bySetPos } : {}),
       ...(byDayList !== undefined ? { byDayList } : {}),
     };
@@ -473,12 +457,10 @@ function parseRruleInternal(raw: string, anchorDate: string | null): ParsedRrule
   return {
     rule: {
       freq: 'yearly',
-      interval,
+      ...limits,
       ...(anchorDay !== undefined ? { anchorDay } : {}),
-      ...sharedLimits,
-      basis: 'scheduled',
-      resetChildrenOnRepeat: false,
     },
+    until,
   };
 }
 
@@ -487,6 +469,10 @@ export function formatRrule(rule: RecurrenceRule): string | null {
   const parts: string[] = [];
   if (rule.freq === 'daily' || rule.freq === 'interval_days') {
     parts.push('FREQ=DAILY');
+    if (rule.interval === 1 && rule.skipWeekdays?.length) {
+      const allowed = ICS_WEEKDAYS.filter((_, day) => !rule.skipWeekdays!.includes(day));
+      if (allowed.length) parts.push(`BYDAY=${allowed.join(',')}`);
+    }
   } else if (rule.freq === 'weekly') {
     parts.push('FREQ=WEEKLY');
     if (rule.weekdays && rule.weekdays.length > 0) {
@@ -497,13 +483,17 @@ export function formatRrule(rule: RecurrenceRule): string | null {
     if (rule.monthDayNth) {
       const code = ICS_WEEKDAYS[rule.monthDayNth.weekday] ?? 'MO';
       parts.push(`BYDAY=${rule.monthDayNth.week}${code}`);
+    } else if (rule.anchorDay) {
+      parts.push(`BYMONTHDAY=${rule.anchorDay}`);
     }
   } else if (rule.freq === 'yearly') {
     parts.push('FREQ=YEARLY');
   }
   if (rule.interval > 1) parts.push(`INTERVAL=${rule.interval}`);
   if (rule.endDate) parts.push(`UNTIL=${rule.endDate.replace(/-/g, '')}`);
-  if (rule.maxCount !== undefined && rule.maxCount >= 1) parts.push(`COUNT=${Math.trunc(rule.maxCount)}`);
+  if (rule.maxCount !== undefined && rule.maxCount >= 1) {
+    parts.push(`COUNT=${Math.max(1, Math.trunc(rule.maxCount) - (rule.completedCount ?? 0))}`);
+  }
   return parts.join(';');
 }
 
@@ -511,6 +501,7 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
   const lines = unfoldIcsLines(rawText);
   const items: ParsedIcsComponent[] = [];
   const warnings: IcsPreviewWarning[] = [];
+  const positionByKey = new Map<string, number>();
   let activeKind: 'VEVENT' | 'VTODO' | null = null;
   let props: IcsProp[] = [];
   let nestedAlarm = false;
@@ -533,14 +524,16 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
       props = [];
       continue;
     }
-    if ((upper === 'END:VEVENT' || upper === 'END:VTODO') && activeKind) {
+    if (activeKind && upper === `END:${activeKind}`) {
       index += 1;
       const find = (name: string) => props.find((p) => p.name === name);
-      const summary = unescapeIcsText(find('SUMMARY')?.value ?? '').trim() || '（无标题）';
-      const description = unescapeIcsText(find('DESCRIPTION')?.value ?? '').trim();
+      const summary = unescapeIcsText(find('SUMMARY')?.value ?? '').trim();
+      const description = unescapeIcsText(find('DESCRIPTION')?.value ?? '');
       const uid = find('UID')?.value.trim() || null;
+      const sequence = Number(find('SEQUENCE')?.value ?? 0);
       const recIdProp = find('RECURRENCE-ID');
-      const recurrenceId = recIdProp?.value.trim() || null;
+      const rawRecurrenceId = recIdProp?.value.trim();
+      let recurrenceId = rawRecurrenceId?.toUpperCase() || null;
       const relatedParent = props.find(
         (p) => p.name === 'RELATED-TO' && (!p.params.RELTYPE || p.params.RELTYPE.toUpperCase() === 'PARENT'),
       );
@@ -549,7 +542,7 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
       const priority = mapIcsPriority(find('PRIORITY')?.value);
       const categories = props
         .filter((p) => p.name === 'CATEGORIES')
-        .flatMap((p) => p.value.split(','))
+        .flatMap((p) => p.value.match(/(?:\\.|[^,\\])+/g) ?? [])
         .map((c) => unescapeIcsText(c).trim())
         .filter(Boolean);
 
@@ -557,17 +550,23 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
       let scheduledEndAt: string | null = null;
       let scheduledHasTime = false;
       let dueAt: string | null = null;
-      let dueHasTime = false;
+      let invalidEnd = false;
+      let zonedStart: ParsedIcsComponent['zonedStart'];
+      let startMs: number | undefined;
       let warning: string | null = null;
       const unknownTzids = new Set<string>();
 
       let recurrenceIdYmd: string | null = null;
       if (recIdProp) {
         const parsedRecId = parseIcsDateValue(recIdProp.value, recIdProp.params);
-        if (!('invalid' in parsedRecId)) {
-          recurrenceIdYmd = parsedRecId.value.slice(0, 10);
-          if (parsedRecId.unknownTzid) unknownTzids.add(parsedRecId.unknownTzid);
+        if ('invalid' in parsedRecId) {
+          warnings.push({ index, summary, reason: 'RECURRENCE-ID 无效，已跳过该条目，避免覆盖主项' });
+          activeKind = null;
+          continue;
         }
+        recurrenceIdYmd = parsedRecId.value.slice(0, 10);
+        if (parsedRecId.epochMs !== undefined) recurrenceId = formatUtcStamp(new Date(parsedRecId.epochMs).toISOString());
+        if (parsedRecId.unknownTzid) unknownTzids.add(parsedRecId.unknownTzid);
       }
 
       const dtStart = find('DTSTART');
@@ -579,37 +578,47 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
           scheduledAt = parsed.value;
           scheduledHasTime = parsed.hasTime;
           if (parsed.unknownTzid) unknownTzids.add(parsed.unknownTzid);
-        }
-      }
-
-      const dtEnd = find('DTEND');
-      if (dtEnd) {
-        const parsed = parseIcsDateValue(dtEnd.value, dtEnd.params);
-        if ('invalid' in parsed) {
-          warning = warning ? `${warning}；DTEND 无效` : `DTEND 格式无法识别（${dtEnd.value}）`;
-        } else {
-          if (parsed.unknownTzid) unknownTzids.add(parsed.unknownTzid);
-          if (!parsed.hasTime && scheduledAt && !scheduledHasTime) {
-            // RFC 5545 all-day DTEND is exclusive; subtract one day for inclusive local span.
-            const inclusiveEnd = addDaysYmd(parsed.value, -1);
-            if (inclusiveEnd > scheduledAt) scheduledEndAt = inclusiveEnd;
-          } else if (scheduledAt && parsed.value > scheduledAt) {
-            scheduledEndAt = parsed.value;
+          if (parsed.epochMs !== undefined && find('RRULE')) {
+            const raw = dtStart.value.trim();
+            startMs = parsed.epochMs;
+            zonedStart = { ymd: `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`,
+              suffix: raw.slice(8), params: dtStart.params };
           }
         }
       }
 
-      const due = find('DUE');
+      const dtEnd = find('DTEND') ?? find('X-SIUTRACKER-SCHEDULED-END');
+      if (dtEnd) {
+        const parsed = parseIcsDateValue(dtEnd.value, dtEnd.params);
+        if ('invalid' in parsed || !scheduledAt || parsed.hasTime !== scheduledHasTime || parsed.value <= scheduledAt) {
+          invalidEnd = true;
+          warning = warning ? `${warning}；DTEND 无效` : `结束时间无效（${dtEnd.value}），已忽略`;
+        } else {
+          if (parsed.unknownTzid) unknownTzids.add(parsed.unknownTzid);
+          const end = dtEnd.name === 'DTEND' && !scheduledHasTime ? addDaysYmd(parsed.value, -1) : parsed.value;
+          if (end > scheduledAt) scheduledEndAt = end;
+          if (zonedStart && startMs !== undefined && parsed.epochMs !== undefined) {
+            zonedStart.durationMs = parsed.epochMs - startMs;
+          }
+        }
+      }
+
+      const due = find('DUE') ?? find('X-SIUTRACKER-DUE');
       if (due) {
         const parsed = parseIcsDateValue(due.value, due.params);
         if ('invalid' in parsed) {
           warning = warning ? `${warning}；DUE 无效` : `DUE 格式无法识别（${due.value}）`;
         } else {
           dueAt = parsed.value;
-          dueHasTime = parsed.hasTime;
           if (parsed.unknownTzid) unknownTzids.add(parsed.unknownTzid);
         }
       }
+      const clearDue = !due && find('X-SIUTRACKER-CLEAR-DUE')?.value.trim().toUpperCase() === 'TRUE';
+      const dueOnly = !!dueAt && activeKind === 'VEVENT' && find('X-SIUTRACKER-DUE-ONLY')?.value.trim().toUpperCase() === 'TRUE';
+      const completedProp = find('COMPLETED');
+      const completed = completedProp && parseIcsDateValue(completedProp.value, completedProp.params);
+      const completedAt = completed && !('invalid' in completed) && completed.epochMs !== undefined
+        ? new Date(completed.epochMs).toISOString() : null;
 
       const exdateSet = new Set<string>();
       for (const exProp of props) {
@@ -623,7 +632,6 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
           }
         }
       }
-      const exdates = [...exdateSet].sort();
 
       if (activeKind === 'VEVENT' && scheduledAt === null && !(status === 'CANCELLED' && recurrenceIdYmd !== null)) {
         warning = warning ?? 'VEVENT 缺少 DTSTART，已按无日期导入（未编造日期）';
@@ -634,40 +642,54 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
       }
 
       const rruleProp = find('RRULE');
-      const parsedRrule = rruleProp ? parseRruleInternal(rruleProp.value, scheduledAt ?? dueAt) : null;
+      const parsedRrule = rruleProp ? parseRruleInternal(rruleProp.value, zonedStart?.ymd ?? scheduledAt ?? dueAt) : null;
+      if (rruleProp && !parsedRrule) warning = [warning, '重复规则无效或暂不支持，已忽略'].filter(Boolean).join('；');
       const recurrence = parsedRrule
         ? normalizeRecurrenceExclusions({
             ...parsedRrule.rule,
-            ...(exdates.length > 0 ? { skipDates: [...(parsedRrule.rule.skipDates ?? []), ...exdates] } : {}),
+            ...(exdateSet.size ? { skipDates: [...exdateSet] } : {}),
           })
         : null;
 
-      if (warning) {
-        warnings.push({ index, summary, reason: warning });
-      }
-      items.push({
+      const item: ParsedIcsComponent = {
         kind: activeKind,
         index,
+        sequence: Number.isSafeInteger(sequence) && sequence > 0 ? sequence : 0,
         uid,
         recurrenceId,
+        legacyRecurrenceId: rawRecurrenceId !== recurrenceId ? rawRecurrenceId : undefined,
         recurrenceIdYmd,
         relatedParentUid,
         summary,
         description,
         status,
+        completedAt,
         priority,
         categories,
         scheduledAt,
         scheduledEndAt,
         scheduledHasTime,
         dueAt,
-        dueHasTime,
         recurrence,
-        exdates,
+        clearDue,
+        dueOnly,
+        invalidEnd,
+        zonedStart,
+        rruleCount: parsedRrule?.rule.maxCount,
+        rruleUntil: parsedRrule?.until,
         ...(parsedRrule?.bySetPos !== undefined ? { rruleBySetPos: parsedRrule.bySetPos } : {}),
         ...(parsedRrule?.byDayList !== undefined ? { rruleByDayList: parsedRrule.byDayList } : {}),
         warning,
-      });
+      };
+      // Collapse revisions before creating tags or links. UID-less entries are independent.
+      const key = uid ? dedupKey(uid, recurrenceId) : null;
+      const position = key ? positionByKey.get(key) : undefined;
+      if (position === undefined) {
+        if (key) positionByKey.set(key, items.length);
+        items.push(item);
+      } else if (item.sequence >= items[position]!.sequence) {
+        items[position] = item;
+      }
       activeKind = null;
       props = [];
       continue;
@@ -678,11 +700,14 @@ function parseIcsComponents(rawText: string): { items: ParsedIcsComponent[]; war
     }
   }
 
+  for (const item of items) {
+    if (item.warning) warnings.push({ index: item.index, summary: item.summary || '（无标题）', reason: item.warning });
+  }
   return { items, warnings };
 }
 
 function dedupKey(uid: string, recurrenceId: string | null): string {
-  return `${uid}\u0000${recurrenceId ?? ''}`;
+  return `${uid.length}:${uid}${recurrenceId ?? ''}`;
 }
 
 export function normalizeIcsSubscriptionUrl(raw: string): string | null {
@@ -713,50 +738,80 @@ export function normalizeIcsSubscriptionUrl(raw: string): string | null {
   }
 }
 
-function buildExistingUidMap(state: AppState): {
-  byKey: Map<string, Task>;
-  byUid: Map<string, Task>;
-} {
+function taskUid(task: Task): string {
+  return (task.externalIcsUid || `${task.id}@siutracker.local`).replace(/[\r\n]/g, '');
+}
+
+function planIcsImport(rawText: string, state: AppState, nextId?: IdGenerator, defaultParentId: string | null = null) {
+  const { items, warnings } = parseIcsComponents(rawText);
   const byKey = new Map<string, Task>();
-  const byUid = new Map<string, Task>();
+  const masterIds = new Map<string, string>();
+  let maxOrder = 0;
   for (const task of Object.values(state.tasks)) {
-    if (task.deletedAt !== null || !task.externalIcsUid) continue;
-    byKey.set(dedupKey(task.externalIcsUid, task.externalIcsRecurrenceId ?? null), task);
-    if (!task.externalIcsRecurrenceId || !byUid.has(task.externalIcsUid)) {
-      byUid.set(task.externalIcsUid, task);
-    }
+    if (task.deletedAt !== null) continue;
+    if (task.parentId === defaultParentId) maxOrder = Math.max(maxOrder, task.order);
+    const uid = taskUid(task);
+    const key = dedupKey(uid, task.externalIcsRecurrenceId ?? null);
+    if (byKey.has(key)) continue;
+    byKey.set(key, task);
+    if (!task.externalIcsRecurrenceId) masterIds.set(uid, task.id);
   }
-  return { byKey, byUid };
+  const entries: { id: string; item: ParsedIcsComponent; existing?: Task }[] = [];
+  const parents = new Map<string, string | null>();
+  let created = 0;
+  let previewId = 0;
+  // Earlier imports stored the original TZID wall value without its zone.
+  // Only migrate an unclaimed record; a floating exception may exist separately.
+  const incoming = new Set<string>();
+  for (const item of items) {
+    if (item.uid && item.recurrenceId) incoming.add(dedupKey(item.uid, item.recurrenceId));
+  }
+  for (const item of items) {
+    let existing = item.uid ? byKey.get(dedupKey(item.uid, item.recurrenceId)) : undefined;
+    if (!existing && item.uid && item.legacyRecurrenceId) {
+      const legacyKey = dedupKey(item.uid, item.legacyRecurrenceId);
+      const previous = byKey.get(legacyKey);
+      if (previous && !incoming.has(legacyKey) && !parents.has(previous.id)) existing = previous;
+    }
+    let id = existing?.id;
+    if (!id) {
+      if (nextId) {
+        id = nextId();
+        if (!id.trim() || id in state.tasks || parents.has(id)) {
+          warnings.push({ index: item.index, summary: item.summary, reason: '待办编号冲突，已跳过该条目' });
+          continue;
+        }
+      } else {
+        do { id = `preview-${++previewId}`; } while (id in state.tasks);
+      }
+      created += 1;
+    }
+    entries.push({ id, item, existing });
+    parents.set(id, existing ? existing.parentId : defaultParentId);
+    if (item.uid && !item.recurrenceId) masterIds.set(item.uid, id);
+  }
+
+  let linkedChildren = 0;
+  for (const { id, item } of entries) {
+    if (!item.relatedParentUid || item.relatedParentUid === item.uid) continue;
+    const parent = masterIds.get(item.relatedParentUid);
+    if (!parent) continue;
+    let cursor: string | null = parent;
+    const seen = new Set<string>([id]);
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      cursor = parents.has(cursor) ? parents.get(cursor)! : state.tasks[cursor]?.parentId ?? null;
+    }
+    if (cursor) continue;
+    parents.set(id, parent);
+    linkedChildren += 1;
+  }
+  return { entries, parents, maxOrder, created, updated: entries.length - created, linkedChildren, warnings };
 }
 
 export function previewIcsImport(rawText: string, existingState: AppState): IcsImportPreview {
-  const { items, warnings } = parseIcsComponents(rawText);
-  const { byKey, byUid } = buildExistingUidMap(existingState);
-  const seenKeys = new Set<string>(byKey.keys());
-  const availableUids = new Set<string>(byUid.keys());
-  for (const item of items) {
-    if (item.uid) availableUids.add(item.uid);
-  }
-  let toCreate = 0;
-  let toUpdate = 0;
-  let linkedChildren = 0;
-  for (const item of items) {
-    if (item.uid) {
-      const key = dedupKey(item.uid, item.recurrenceId);
-      if (seenKeys.has(key)) {
-        toUpdate += 1;
-      } else {
-        seenKeys.add(key);
-        toCreate += 1;
-      }
-    } else {
-      toCreate += 1;
-    }
-    if (item.relatedParentUid && item.relatedParentUid !== item.uid && availableUids.has(item.relatedParentUid)) {
-      linkedChildren += 1;
-    }
-  }
-  return { totalFound: items.length, toCreate, toUpdate, linkedChildren, warnings };
+  const { entries, created, updated, linkedChildren, warnings } = planIcsImport(rawText, existingState);
+  return { totalFound: entries.length, toCreate: created, toUpdate: updated, linkedChildren, warnings };
 }
 
 export function applyIcsImport(
@@ -767,140 +822,88 @@ export function applyIcsImport(
   defaultStatus: 'active' | 'inbox' = 'active',
   defaultParentId: string | null = null,
 ): IcsImportResult {
-  const { items, warnings } = parseIcsComponents(rawText);
-  let state: AppState = { ...initialState, tasks: { ...initialState.tasks }, tags: { ...initialState.tags } };
-  const { byKey, byUid } = buildExistingUidMap(state);
-
-  const defaultParent =
-    defaultParentId !== null && state.tasks[defaultParentId] && state.tasks[defaultParentId]!.deletedAt === null
-      ? state.tasks[defaultParentId]!
-      : null;
-  const resolvedDefaultParentId = defaultParent ? defaultParent.id : null;
-
-  let maxOrder = 0;
-  for (const t of Object.values(state.tasks)) {
-    if (t.parentId === resolvedDefaultParentId && t.order > maxOrder) maxOrder = t.order;
-  }
-
-  let created = 0;
-  let updated = 0;
-  const createdIds: string[] = [];
-  const pendingLinks: Array<{ taskId: string; parentUid: string }> = [];
-  for (const item of items) {
-    const tagIds: string[] = [];
-    for (const cat of item.categories) {
-      const tagRes = createTag(state, cat, null, nowIso, nextId);
-      state = tagRes.state;
-      if (tagRes.tag && !tagIds.includes(tagRes.tag.id)) {
-        tagIds.push(tagRes.tag.id);
+  const target = defaultParentId && initialState.tasks[defaultParentId]?.deletedAt === null ? defaultParentId : null;
+  const plan = planIcsImport(rawText, initialState, nextId, target);
+  const { entries, parents, created, updated, linkedChildren, warnings } = plan;
+  if (!entries.length) return { state: initialState, created, updated, linkedChildren, warnings };
+  let state: AppState = { ...initialState, tasks: { ...initialState.tasks } };
+  let maxOrder = plan.maxOrder;
+  for (const { id, item, existing } of entries) {
+    const tagIds = new Set(existing?.tagIds);
+    for (const category of item.categories) {
+      const result = createTag(state, category, null, nowIso, nextId);
+      state = result.state;
+      if (result.tag) tagIds.add(result.tag.id);
+    }
+    let status = existing?.status ?? defaultStatus;
+    if (!existing?.nonCompletable) {
+      if (item.status === 'COMPLETED' || (!item.status && item.completedAt)) status = 'done';
+      else if (item.status === 'CANCELLED') status = 'abandoned';
+      else if (isTaskClosed(status) && (item.status === 'NEEDS-ACTION' || item.status === 'IN-PROCESS' ||
+          (item.status === 'CONFIRMED' && status === 'abandoned'))) status = 'active';
+    }
+    // Missing or malformed dates in a partial refresh must not erase local edits.
+    const scheduledAt = item.dueOnly ? null : item.scheduledAt ?? existing?.scheduledAt ?? null;
+    const scheduledEndAt = item.dueOnly ? null : !item.scheduledAt || (item.invalidEnd && scheduledAt === existing?.scheduledAt)
+      ? existing?.scheduledEndAt ?? null : item.scheduledEndAt;
+    const dueAt = item.clearDue ? null : item.dueAt ?? existing?.dueAt ?? null;
+    let recurrence = item.recurrence ?? existing?.recurrence ?? null;
+    if (item.zonedStart && item.scheduledAt && item.recurrence) {
+      const shift = diffDaysYmd(item.zonedStart.ymd, item.scheduledAt);
+      if (shift && item.recurrence.weekdays) {
+        recurrence = { ...item.recurrence, weekdays: item.recurrence.weekdays.map((d) => (d + shift + 7) % 7) };
       }
     }
-
-    const isDone = item.status === 'COMPLETED';
-    const isAbandoned = item.status === 'CANCELLED';
-    const key = item.uid ? dedupKey(item.uid, item.recurrenceId) : null;
-    const existing = key ? byKey.get(key) : undefined;
-
-    if (existing) {
-      const mergedTags = [...new Set([...existing.tagIds, ...tagIds])];
-      const nextStatus: Task['status'] = isDone
-        ? 'done'
-        : isAbandoned
-          ? 'abandoned'
-          : existing.status === 'done' || existing.status === 'abandoned'
-            ? 'active'
-            : existing.status;
-      const nextTask: Task = {
-        ...existing,
-        title: item.summary,
-        note: item.description || existing.note,
-        status: nextStatus,
-        completedAt: isDone ? (existing.completedAt ?? nowIso) : null,
-        abandonedAt: isAbandoned ? (existing.abandonedAt ?? nowIso) : null,
-        priority: item.priority !== 'inherit' ? item.priority : existing.priority,
-        scheduledAt: item.scheduledAt,
-        scheduledEndAt: item.scheduledEndAt,
-        scheduledHasTime: item.scheduledHasTime,
-        dueAt: item.dueAt,
-        dueHasTime: item.dueHasTime,
-        recurrence: item.recurrence ?? existing.recurrence,
-        tagIds: mergedTags,
-        updatedAt: nowIso,
-        rev: existing.rev + 1,
-      };
-      if (item.dueAt !== null) delete nextTask.clearDue;
-      state.tasks[existing.id] = nextTask;
-      if (key) byKey.set(key, nextTask);
-      if (item.uid && !item.recurrenceId) byUid.set(item.uid, nextTask);
-      if (item.relatedParentUid) pendingLinks.push({ taskId: existing.id, parentUid: item.relatedParentUid });
-      updated += 1;
-      continue;
-    }
-
-    maxOrder += 1000;
-    const id = nextId();
     const task: Task = {
-      id,
-      parentId: resolvedDefaultParentId,
-      order: maxOrder,
-      title: item.summary,
-      note: item.description,
-      status: isDone ? 'done' : isAbandoned ? 'abandoned' : defaultStatus,
-      completedAt: isDone ? nowIso : null,
-      abandonedAt: isAbandoned ? nowIso : null,
-      priority: item.priority,
-      isPinned: false,
-      pinnedOrder: null,
-      isFocused: false,
-      focusedDate: null,
-      focusOrder: null,
-      scheduledAt: item.scheduledAt,
-      scheduledEndAt: item.scheduledEndAt,
-      scheduledHasTime: item.scheduledHasTime,
-      dueAt: item.dueAt,
-      dueHasTime: item.dueHasTime,
-      recurrence: item.recurrence,
-      tagIds,
-      childSortOverride: null,
-      ...(item.uid ? { externalIcsUid: item.uid } : {}),
+      ...(existing ?? {
+        id, order: (maxOrder += 1000), createdAt: nowIso, deletedAt: null,
+        isPinned: false, pinnedOrder: null, isFocused: false, focusedDate: null, focusOrder: null,
+        childSortOverride: null,
+        ...(item.uid ? { externalIcsUid: item.uid } : {}),
+      }),
       ...(item.recurrenceId ? { externalIcsRecurrenceId: item.recurrenceId } : {}),
-      createdAt: nowIso,
+      parentId: parents.get(id)!,
+      title: item.summary || existing?.title || '（无标题）',
+      note: item.description || existing?.note || '',
+      status,
+      completedAt: status === 'done' ? item.completedAt ?? existing?.completedAt ?? nowIso : null,
+      abandonedAt: status === 'abandoned' ? existing?.abandonedAt ?? nowIso : null,
+      priority: item.priority === 'inherit' ? existing?.priority ?? 'inherit' : item.priority,
+      scheduledAt,
+      scheduledEndAt,
+      scheduledHasTime: !!scheduledAt && scheduledAt.length > 10,
+      dueAt,
+      dueHasTime: !!dueAt && dueAt.length > 10,
+      recurrence: existing?.nonCompletable ? null : recurrence,
+      tagIds: [...tagIds],
       updatedAt: nowIso,
-      deletedAt: null,
-      rev: 1,
+      rev: (existing?.rev ?? 0) + 1,
     };
-    state.tasks[id] = task;
-    createdIds.push(id);
-    if (key) byKey.set(key, task);
-    if (item.uid && (!item.recurrenceId || !byUid.has(item.uid))) byUid.set(item.uid, task);
-    if (item.relatedParentUid) pendingLinks.push({ taskId: id, parentUid: item.relatedParentUid });
-    created += 1;
-  }
-
-  let linkedChildren = 0;
-  for (const link of pendingLinks) {
-    const parent = byUid.get(link.parentUid);
-    const child = state.tasks[link.taskId];
-    if (!parent || !child || parent.id === child.id) continue;
-    if (isDescendant(state.tasks, child.id, parent.id)) continue;
-    state.tasks[child.id] = { ...child, parentId: parent.id };
-    linkedChildren += 1;
-  }
-  if (
-    resolvedDefaultParentId !== null &&
-    createdIds.some((id) => state.tasks[id]?.parentId === resolvedDefaultParentId)
-  ) {
-    const parent = state.tasks[resolvedDefaultParentId];
-    if (parent && parent.deletedAt === null && parent.isList !== true) {
-      state.tasks[resolvedDefaultParentId] = {
-        ...parent,
-        isList: true,
-        updatedAt: nowIso,
-        rev: parent.rev + 1,
-      };
+    if (dueAt) delete task.clearDue;
+    else if (item.clearDue) task.clearDue = true;
+    if (isTaskClosed(status) || scheduledAt !== existing?.scheduledAt || scheduledEndAt !== existing?.scheduledEndAt || dueAt !== existing?.dueAt) {
+      task.snoozedUntil = null;
     }
+    if (status === 'abandoned') {
+      task.isFocused = false;
+      task.focusedDate = null;
+      task.focusOrder = null;
+    }
+    state.tasks[id] = task;
   }
 
+  // Resolve scope only after forward references and the complete parent chain exist.
+  for (const { id } of entries) {
+    const task = state.tasks[id]!;
+    if (!task.parentId) continue;
+    const parent = state.tasks[task.parentId];
+    if (!parent || parent.deletedAt !== null) continue;
+    if (!parent.isList) {
+      if (parents.has(parent.id)) parent.isList = true;
+      else state.tasks[parent.id] = { ...parent, isList: true, updatedAt: nowIso, rev: parent.rev + 1 };
+    }
+    if (!isTaskClosed(task.status)) task.status = isInInboxScope(state.tasks, parent.id) ? 'inbox' : 'active';
+  }
   return { state, created, updated, linkedChildren, warnings };
 }
 
@@ -909,27 +912,24 @@ function formatIcsDateProp(propName: string, value: string, hasTime: boolean): s
   if (!hasTime || value.length < 16) {
     return `${propName};VALUE=DATE:${digits}`;
   }
-  const hm = value.slice(11, 16).replace(':', '');
-  return `${propName}:${digits}T${hm}00`;
+  const time = value.slice(11, 19).replace(/:/g, '').padEnd(6, '0');
+  return `${propName}:${digits}T${time}`;
 }
 
 function formatUtcStamp(nowIso: string): string {
   const d = new Date(nowIso);
   if (Number.isNaN(d.getTime())) return '19700101T000000Z';
-  return (
-    `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}` +
-    `T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}${pad2(d.getUTCSeconds())}Z`
-  );
+  return d.toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
 }
 
 export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string): string {
   const stamp = formatUtcStamp(nowIso);
   const liveTasks = Object.values(state.tasks)
-    .filter((t) => t.deletedAt === null)
+    .filter((t) => t.deletedAt === null && (mode === 'vtodo' || t.scheduledAt || t.dueAt))
     .sort((a, b) => (a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1) : a.id < b.id ? -1 : 1));
   const uidById = new Map<string, string>();
   for (const t of liveTasks) {
-    uidById.set(t.id, t.externalIcsUid || `${t.id}@siutracker.local`);
+    uidById.set(t.id, taskUid(t));
   }
 
   const lines: string[] = [
@@ -941,15 +941,16 @@ export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string):
 
   const comp = mode === 'vtodo' ? 'VTODO' : 'VEVENT';
   for (const task of liveTasks) {
-    if (mode === 'vevent' && !task.scheduledAt && !task.dueAt) continue;
     lines.push(`BEGIN:${comp}`);
     lines.push(`UID:${uidById.get(task.id)!}`);
     if (task.externalIcsRecurrenceId) {
-      lines.push(`RECURRENCE-ID:${task.externalIcsRecurrenceId}`);
+      const recId = task.externalIcsRecurrenceId.replace(/[\r\n]/g, '');
+      lines.push(`RECURRENCE-ID${/^\d{8}$/.test(recId) ? ';VALUE=DATE' : ''}:${recId}`);
     }
     lines.push(`DTSTAMP:${stamp}`);
     lines.push(`SUMMARY:${escapeIcsText(task.title)}`);
     if (task.note) lines.push(`DESCRIPTION:${escapeIcsText(task.note)}`);
+    if (task.clearDue && !task.dueAt) lines.push('X-SIUTRACKER-CLEAR-DUE:TRUE');
 
     if (mode === 'vtodo') {
       const icsStatus =
@@ -964,6 +965,9 @@ export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string):
       }
       if (task.scheduledAt) {
         lines.push(formatIcsDateProp('DTSTART', task.scheduledAt, task.scheduledHasTime));
+        if (task.scheduledEndAt) {
+          lines.push(formatIcsDateProp('X-SIUTRACKER-SCHEDULED-END', task.scheduledEndAt, task.scheduledHasTime));
+        }
       }
       if (task.dueAt) {
         lines.push(formatIcsDateProp('DUE', task.dueAt, task.dueHasTime));
@@ -972,6 +976,10 @@ export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string):
       const start = task.scheduledAt ?? task.dueAt!;
       const hasTime = task.scheduledAt ? task.scheduledHasTime : task.dueHasTime;
       lines.push(formatIcsDateProp('DTSTART', start, hasTime));
+      if (task.dueAt) {
+        lines.push(formatIcsDateProp('X-SIUTRACKER-DUE', task.dueAt, task.dueHasTime));
+        if (!task.scheduledAt) lines.push('X-SIUTRACKER-DUE-ONLY:TRUE');
+      }
       if (!hasTime) {
         const endInclusive = task.scheduledEndAt ? task.scheduledEndAt.slice(0, 10) : start.slice(0, 10);
         lines.push(`DTEND;VALUE=DATE:${addDaysYmd(endInclusive, 1).replace(/-/g, '')}`);
@@ -984,10 +992,7 @@ export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string):
     const prio = toIcsPriority(task.priority);
     if (prio !== null) lines.push(`PRIORITY:${prio}`);
 
-    const tagNames = task.tagIds
-      .map((tid) => state.tags[tid])
-      .filter((t): t is NonNullable<typeof t> => Boolean(t && t.deletedAt === null))
-      .map((t) => escapeIcsText(t.name));
+    const tagNames = liveTagNames(state, task).map(escapeIcsText);
     if (tagNames.length > 0) lines.push(`CATEGORIES:${tagNames.join(',')}`);
 
     if (task.parentId && uidById.has(task.parentId)) {
@@ -998,7 +1003,11 @@ export function exportIcs(state: AppState, mode: IcsExportMode, nowIso: string):
       if (rrule) {
         lines.push(`RRULE:${rrule}`);
         if (task.recurrence.skipDates && task.recurrence.skipDates.length > 0) {
-          lines.push(`EXDATE;VALUE=DATE:${task.recurrence.skipDates.map((d) => d.replace(/-/g, '')).join(',')}`);
+          const start = task.scheduledAt ?? task.dueAt;
+          const time = start?.slice(11, 19).replace(/:/g, '');
+          const suffix = time ? `T${time.padEnd(6, '0')}` : '';
+          const dates = task.recurrence.skipDates.map((d) => d.replace(/-/g, '') + suffix);
+          lines.push(`${time ? 'EXDATE' : 'EXDATE;VALUE=DATE'}:${dates.join(',')}`);
         }
       }
     }
@@ -1016,25 +1025,17 @@ function csvCell(value: string): string {
   return value;
 }
 
-function buildBreadcrumbPath(tasks: Readonly<Record<string, Task>>, task: Task): string {
-  const parts: string[] = [];
-  const seen = new Set<string>([task.id]);
-  let cur = task.parentId;
-  while (cur && !seen.has(cur)) {
-    const p = tasks[cur];
-    if (!p) break;
-    parts.unshift(p.title);
-    seen.add(cur);
-    cur = p.parentId;
+function liveTagNames(state: AppState, task: Task): string[] {
+  const names: string[] = [];
+  for (const id of task.tagIds) {
+    const tag = state.tags[id];
+    if (tag?.deletedAt === null) names.push(tag.name);
   }
-  return parts.join(' / ');
+  return names;
 }
 
-function sortChildren(list: Task[]): Task[] {
-  return list.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.id < b.id ? -1 : 1));
-}
-
-function buildLiveChildrenMap(state: AppState): Map<string | null, Task[]> {
+/** Iterative pre-order traversal keeps both archive formats safe for deep outlines. */
+function* archiveRows(state: AppState, groupInbox = false) {
   const map = new Map<string | null, Task[]>();
   for (const task of Object.values(state.tasks)) {
     if (task.deletedAt !== null) continue;
@@ -1043,8 +1044,23 @@ function buildLiveChildrenMap(state: AppState): Map<string | null, Task[]> {
     bucket.push(task);
     map.set(key, bucket);
   }
-  for (const bucket of map.values()) sortChildren(bucket);
-  return map;
+  for (const bucket of map.values()) {
+    bucket.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  const roots = map.get(null) ?? [];
+  if (groupInbox) roots.sort((a, b) => Number(a.status === 'inbox') - Number(b.status === 'inbox'));
+  const stack = [{ items: roots, index: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    const task = frame.items[frame.index++];
+    if (!task) {
+      stack.pop();
+      continue;
+    }
+    yield { task, depth: stack.length - 1 };
+    const children = map.get(task.id);
+    if (children) stack.push({ items: children, index: 0 });
+  }
 }
 
 /** Exports live (non-trashed) tasks as UTF-8 BOM RFC 4180 CSV for read-only archiving. */
@@ -1069,60 +1085,31 @@ export function exportCsv(state: AppState): string {
     'completedAt',
   ];
   const rows: string[] = [header.join(',')];
-  const children = buildLiveChildrenMap(state);
-  const visited = new Set<string>();
-
-  const walk = (parentId: string | null): void => {
-    for (const task of children.get(parentId) ?? []) {
-      if (visited.has(task.id)) continue;
-      visited.add(task.id);
-      const tags = task.tagIds
-        .map((id) => state.tags[id])
-        .filter((t): t is NonNullable<typeof t> => Boolean(t && t.deletedAt === null))
-        .map((t) => t.name)
-        .join('; ');
-      rows.push(
-        [
-          task.id,
-          task.parentId ?? '',
-          buildBreadcrumbPath(state.tasks, task),
-          task.title,
-          task.status,
-          task.priority,
-          task.isPinned ? 'true' : 'false',
-          task.isFocused ? 'true' : 'false',
-          task.scheduledAt ?? '',
-          task.scheduledEndAt ?? '',
-          task.dueAt ?? '',
-          task.recurrence ? formatRecurrenceLabel(task.recurrence) : '',
-          tags,
-          task.note,
-          task.createdAt,
-          task.updatedAt,
-          task.completedAt ?? '',
-        ]
-          .map(csvCell)
-          .join(','),
-      );
-      walk(task.id);
-    }
-  };
-  walk(null);
+  const path: string[] = [];
+  for (const { task, depth } of archiveRows(state)) {
+    path.length = depth;
+    const fields = [
+      task.id, task.parentId ?? '', path.join(' / '), task.title, task.status, task.priority,
+      String(task.isPinned), String(task.isFocused), task.scheduledAt ?? '', task.scheduledEndAt ?? '',
+      task.dueAt ?? '', task.recurrence ? formatRecurrenceLabel(task.recurrence) : '',
+      liveTagNames(state, task).join('; '), task.note, task.createdAt, task.updatedAt, task.completedAt ?? '',
+    ];
+    rows.push(fields.map(csvCell).join(','));
+    path.push(task.title);
+  }
   return `\uFEFF${rows.join('\r\n')}\r\n`;
 }
 
 /** Exports live tasks as a readable indented Markdown checklist archive grouped by Inbox and Tasks. */
 export function exportMarkdown(state: AppState): string {
-  const children = buildLiveChildrenMap(state);
-  const roots = children.get(null) ?? [];
-  const inboxRoots = roots.filter((t) => t.status === 'inbox');
-  const mainRoots = roots.filter((t) => t.status !== 'inbox');
   const lines: string[] = ['# SiuTracker 导出', ''];
-  const visited = new Set<string>();
-
-  const renderTask = (task: Task, depth: number): void => {
-    if (visited.has(task.id)) return;
-    visited.add(task.id);
+  let inbox: boolean | undefined;
+  for (const { task, depth } of archiveRows(state, true)) {
+    if (depth === 0 && inbox !== (task.status === 'inbox')) {
+      if (inbox !== undefined) lines.push('');
+      inbox = task.status === 'inbox';
+      lines.push(inbox ? '## 收集箱' : '## 待办', '');
+    }
     const indent = '  '.repeat(depth);
     const isAbandoned = task.status === 'abandoned';
     const box = task.status === 'done' ? '[x]' : isAbandoned ? '[-]' : '[ ]';
@@ -1134,34 +1121,20 @@ export function exportMarkdown(state: AppState): string {
       meta.push(task.scheduledEndAt ? `计划:${task.scheduledAt}–${task.scheduledEndAt}` : `计划:${task.scheduledAt}`);
     }
     if (task.dueAt) meta.push(`截止:${task.dueAt}`);
+    else if (task.clearDue && task.scheduledAt) meta.push('无截止');
     if (task.recurrence) meta.push(`重复:${formatRecurrenceLabel(task.recurrence)}`);
-    for (const tid of task.tagIds) {
-      const tag = state.tags[tid];
-      if (tag && tag.deletedAt === null) meta.push(`#${tag.name}`);
-    }
+    for (const name of liveTagNames(state, task)) meta.push(`#${name}`);
     const suffix = meta.length > 0 ? ` _(${meta.join(' · ')})_` : '';
-    const displayTitle = isAbandoned ? `~~${task.title}~~` : task.title;
+    const title = task.title.replace(/\r\n?|\n/g, ' ');
+    const displayTitle = isAbandoned ? `~~${title}~~` : title;
     lines.push(`${indent}- ${box} ${displayTitle}${suffix}`);
     if (task.note.trim()) {
       for (const noteLine of task.note.replace(/\r\n?/g, '\n').split('\n')) {
         lines.push(`${indent}  > ${noteLine}`);
       }
     }
-    for (const child of children.get(task.id) ?? []) {
-      renderTask(child, depth + 1);
-    }
-  };
-
-  if (mainRoots.length > 0) {
-    lines.push('## 待办', '');
-    for (const t of mainRoots) renderTask(t, 0);
-    lines.push('');
   }
-  if (inboxRoots.length > 0) {
-    lines.push('## 收集箱', '');
-    for (const t of inboxRoots) renderTask(t, 0);
-    lines.push('');
-  }
+  if (inbox !== undefined) lines.push('');
   return lines.join('\n');
 }
 
@@ -1191,7 +1164,8 @@ export function parseIcsOverlayEvents(
   rangeStartYmd: string,
   rangeEndYmd: string,
 ): IcsOverlayEvent[] {
-  if (!parseYmd(rangeStartYmd) || !parseYmd(rangeEndYmd) || rangeStartYmd > rangeEndYmd) {
+  if (rangeStartYmd.length !== 10 || rangeEndYmd.length !== 10 || !parseYmd(rangeStartYmd) ||
+      !parseYmd(rangeEndYmd) || rangeStartYmd > rangeEndYmd) {
     return [];
   }
   const { items } = parseIcsComponents(rawText);
@@ -1199,7 +1173,7 @@ export function parseIcsOverlayEvents(
 
   const overriddenKeys = new Set<string>();
   for (const item of items) {
-    if (item.kind === 'VEVENT' && item.uid && item.recurrenceIdYmd) {
+    if (item.kind === 'VEVENT' && item.uid && item.recurrenceIdYmd && (item.scheduledAt || item.status === 'CANCELLED')) {
       overriddenKeys.add(dedupKey(item.uid, item.recurrenceIdYmd));
     }
   }
@@ -1208,26 +1182,44 @@ export function parseIcsOverlayEvents(
   const seenInstanceIds = new Set<string>();
 
   for (const item of items) {
-    if (item.kind !== 'VEVENT') continue;
-    if (item.status === 'CANCELLED') continue;
-    if (!item.scheduledAt) continue;
-
-    const baseStartYmd = item.scheduledAt.slice(0, 10);
-    const baseEndYmd = item.scheduledEndAt ? item.scheduledEndAt.slice(0, 10) : baseStartYmd;
-    const spanDays = Math.max(0, diffDaysYmd(baseStartYmd, baseEndYmd));
-    const allDay = !item.scheduledHasTime;
-    const startTime =
-      item.scheduledHasTime && item.scheduledAt.length >= 16 ? item.scheduledAt.slice(11, 16) : null;
-    const endTime =
-      item.scheduledHasTime && item.scheduledEndAt && item.scheduledEndAt.length >= 16
-        ? item.scheduledEndAt.slice(11, 16)
-        : null;
+    if (item.kind !== 'VEVENT' || item.status === 'CANCELLED' || !item.scheduledAt) continue;
+    const start = item.scheduledAt;
+    const baseDay = start.slice(0, 10);
+    const span = item.scheduledEndAt ? diffDaysYmd(baseDay, item.scheduledEndAt) : 0;
     const eventId = item.uid ?? `ev-${item.index}`;
+    const zone = item.zonedStart;
+    const rule = item.recurrence;
+    const excluded = new Set(rule?.skipDates);
+    const until = item.rruleUntil;
 
-    const emitInstance = (occStartYmd: string, occEndYmd: string): void => {
-      let instanceId = `${meta.id}:${eventId}:${occStartYmd}`;
+    // Expand on the source calendar. The same wall time can have a different
+    // local day and offset after either zone moves into or out of DST.
+    const emit = (day: string): void => {
+      let startYmd = day;
+      let startTime = item.scheduledHasTime ? start.slice(11, 16) : null;
+      let endTime = item.scheduledHasTime && item.scheduledEndAt ? item.scheduledEndAt.slice(11, 16) : null;
+      let endYmd: string | undefined;
+      if (zone) {
+        const parsed = parseIcsDateValue(day.replace(/-/g, '') + zone.suffix, zone.params);
+        if ('invalid' in parsed || parsed.epochMs === undefined) return;
+        startYmd = parsed.value.slice(0, 10);
+        startTime = parsed.value.slice(11, 16);
+        if (zone.durationMs !== undefined) {
+          const end = formatLocalIso(new Date(parsed.epochMs + zone.durationMs));
+          endYmd = end.slice(0, 10);
+          endTime = end.slice(11, 16);
+        }
+      }
+      endYmd ??= span ? addDaysYmd(startYmd, span) : startYmd;
+      if (startYmd > rangeEndYmd || endYmd < rangeStartYmd) return;
+      // Keep the true endpoint for copying into a task, but do not count a
+      // midnight finish as occupying the following day.
+      if (endYmd === rangeStartYmd && startYmd < endYmd && endTime === '00:00') return;
+      if (until && (until.length === 10 ? day : `${startYmd}T${startTime ?? '00:00'}`) > until) return;
+      if (excluded.has(startYmd) || (!item.recurrenceId && item.uid && overriddenKeys.has(dedupKey(item.uid, startYmd)))) return;
+      let instanceId = `${meta.id}:${eventId}:${startYmd}`;
       if (seenInstanceIds.has(instanceId)) {
-        instanceId = `${instanceId}:${item.index}`;
+        instanceId += `:${item.index}:${day}`;
       }
       seenInstanceIds.add(instanceId);
       events.push({
@@ -1236,80 +1228,60 @@ export function parseIcsOverlayEvents(
         subscriptionId: meta.id,
         calendarName: meta.name,
         color,
-        title: item.summary,
+        title: item.summary || '（无标题）',
         description: item.description,
-        allDay,
-        startYmd: occStartYmd,
-        endYmd: occEndYmd,
+        allDay: !item.scheduledHasTime,
+        startYmd,
+        endYmd,
         startTime,
         endTime,
       });
     };
 
-    if (!item.recurrence) {
-      if (baseEndYmd >= rangeStartYmd && baseStartYmd <= rangeEndYmd) {
-        emitInstance(baseStartYmd, baseEndYmd);
-      }
+    let cursor = zone?.ymd ?? baseDay;
+    if (!rule) {
+      emit(cursor);
       continue;
     }
-
-    const rule = item.recurrence;
-    const effectiveEndYmd = rule.endDate && rule.endDate < rangeEndYmd ? rule.endDate : rangeEndYmd;
-    if (baseStartYmd > effectiveEndYmd) continue;
-
-    const exdateSet = new Set(item.exdates);
-    const maxSteps = rule.freq === 'daily' || rule.freq === 'interval_days' ? 2000 : 400;
-    const useMonthlyBySetPos =
-      rule.freq === 'monthly' &&
-      !rule.monthDayNth &&
-      item.rruleBySetPos !== undefined &&
-      item.rruleByDayList !== undefined &&
-      item.rruleByDayList.length > 0;
-
-    const rawRule: RecurrenceRule = {
-      ...rule,
-      skipDates: undefined,
-      skipWeekdays: undefined,
-      holidayMode: undefined,
-    };
-
-    let zeroMonth: number | null = null;
-    if (useMonthlyBySetPos) {
-      const parsedBase = parseYmd(baseStartYmd);
-      if (parsedBase) zeroMonth = parsedBase.year * 12 + (parsedBase.month - 1);
-    }
-
-    let cursor: string | null = baseStartYmd;
-    let occCount = 0;
-    let steps = 0;
-
-    while (cursor !== null && cursor <= effectiveEndYmd && steps < maxSteps) {
-      steps += 1;
-      occCount += 1;
-      if (rule.maxCount !== undefined && occCount > rule.maxCount) break;
-
-      const occEndYmd = spanDays > 0 ? addDaysYmd(cursor, spanDays) : cursor;
-      const isExcluded = exdateSet.has(cursor);
-      const isOverridden = item.uid !== null && overriddenKeys.has(dedupKey(item.uid, cursor));
-      if (!isExcluded && !isOverridden && occEndYmd >= rangeStartYmd && cursor <= rangeEndYmd) {
-        emitInstance(cursor, occEndYmd);
+    const endDay = until && until.slice(0, 10) < rangeEndYmd ? until.slice(0, 10) : rangeEndYmd;
+    const last = zone && endDay < '9999-12-30' ? addDaysYmd(endDay, 2) : endDay;
+    if (cursor > last) continue;
+    // Skip whole cycles instead of dropping series older than a fixed step cap.
+    // COUNT includes EXDATEs and overridden instances, not invalid calendar days.
+    const elapsed = diffDaysYmd(cursor, rangeStartYmd) - span - (zone ? 2 : 0);
+    let count = 0;
+    if (elapsed > 0 && (rule.freq === 'daily' || rule.freq === 'weekly')) {
+      const period = rule.interval * (rule.freq === 'weekly' ? 7 : 1);
+      const cycles = Math.floor(elapsed / period);
+      if (cycles > 0 && (!rule.weekdays || rule.weekdays.includes(weekdayOfYmd(cursor)))) {
+        cursor = addDaysYmd(cursor, cycles * period);
+        count = cycles * (rule.weekdays?.length ?? 1);
       }
-
-      if (rule.maxCount !== undefined && occCount >= rule.maxCount) break;
-
-      if (useMonthlyBySetPos && zeroMonth !== null) {
-        let nextFound: string | null = null;
-        for (let jump = 0; jump < 24; jump += 1) {
-          zeroMonth += Math.max(1, rule.interval);
-          const nextYear = Math.floor(zeroMonth / 12);
-          const nextMonth = ((zeroMonth % 12) + 12) % 12 + 1;
-          const picked = pickMonthlyBySetPos(nextYear, nextMonth, item.rruleByDayList!, item.rruleBySetPos!);
-          if (picked && picked > cursor) {
-            nextFound = picked;
-            break;
-          }
+    }
+    const rawRule = { ...rule, skipDates: undefined };
+    const bySetPos = rule.freq === 'monthly' && !rule.monthDayNth ? item.rruleBySetPos : undefined;
+    const byDay = item.rruleByDayList;
+    while (cursor.length === 10 && cursor <= last && (item.rruleCount === undefined || count < item.rruleCount)) {
+      const clamped = (rule.freq === 'yearly' || rule.freq === 'monthly') && rule.anchorDay &&
+        Number(cursor.slice(8)) !== rule.anchorDay && cursor !== (zone?.ymd ?? baseDay);
+      if (!clamped) {
+        count += 1;
+        emit(cursor);
+      }
+      if (item.rruleCount !== undefined && count >= item.rruleCount) break;
+      if (bySetPos && byDay) {
+        const date = parseYmd(cursor)!;
+        let monthIndex = date.year * 12 + date.month - 1;
+        let next: string | null = null;
+        while (!next) {
+          monthIndex += rule.interval;
+          const year = Math.floor(monthIndex / 12);
+          const month = monthIndex % 12 + 1;
+          if (year > 9999 || buildYmd(year, month, 1) > last) break;
+          next = pickMonthlyBySetPos(year, month, byDay, bySetPos);
         }
-        cursor = nextFound;
+        if (!next) break;
+        cursor = next;
       } else {
         const nextCursor = advanceDateByRule(cursor, rawRule);
         if (nextCursor <= cursor) break;

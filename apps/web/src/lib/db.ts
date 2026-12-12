@@ -10,7 +10,6 @@ import {
   type Tag,
   type Task,
   type ThemePreference,
-  type ViewConfig,
 } from '@siutracker/core';
 
 export interface LocalUiPrefs {
@@ -47,14 +46,39 @@ function clonePlain<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-export const dexieStorage: StoragePort = {
+// Core snapshots are immutable. Diff against the last *committed* snapshot, never
+// the last attempted save: a failed transaction must not lose its dirty rows.
+let committed: AppState | null = null;
+let committedSync: SyncLocalStore | undefined;
+let revision = 0;
+
+export class StaleSnapshotError extends Error {}
+
+function rowChanges<T>(before: Record<string, T> | undefined, after: Record<string, T>) {
+  const puts: T[] = [];
+  const deletes: string[] = [];
+  if (before !== after) {
+    for (const id in after) {
+      if (after[id] !== before?.[id]) puts.push(clonePlain(after[id]!));
+    }
+    if (before) {
+      for (const id in before) if (!Object.hasOwn(after, id)) deletes.push(id);
+    }
+  }
+  return { puts, deletes };
+}
+
+export const dexieStorage = {
   async load(): Promise<AppState | null> {
-    const [taskRows, tagRows, configRow, legacyPrefsRow] = await Promise.all([
-      db.tasks.toArray(),
-      db.tags.toArray(),
-      db.meta.get('viewConfig'),
-      db.meta.get('prefs'),
-    ]);
+    const [taskRows, tagRows, configRow, legacyPrefsRow, stamp] = await db.transaction(
+      'r', db.tasks, db.tags, db.meta, () => Promise.all([
+        db.tasks.toArray(), db.tags.toArray(), db.meta.get('viewConfig'),
+        db.meta.get('prefs'), db.meta.get('snapshotRevision'),
+      ]),
+    );
+    revision = Number(stamp?.value ?? 0);
+    committed = null;
+    committedSync = undefined;
     if (taskRows.length === 0 && tagRows.length === 0 && !configRow && !legacyPrefsRow) {
       return null;
     }
@@ -68,33 +92,45 @@ export const dexieStorage: StoragePort = {
     const tags: Record<string, Tag> = {};
     for (const row of tagRows) tags[row.id] = row;
     const rawConfig = configRow?.value ?? legacyPrefsRow?.value;
-    return {
+    committed = {
       tasks,
       tags,
       viewConfig: normalizeViewConfig(rawConfig),
     };
+    return committed;
   },
 
-  async save(state: AppState): Promise<void> {
-    const plainTasks = Object.values(state.tasks).map((t) => clonePlain(t));
-    const plainTags = Object.values(state.tags).map((t) => clonePlain(t));
-    const plainConfig: ViewConfig = clonePlain(state.viewConfig);
-
+  async save(state: AppState, sync?: SyncLocalStore, actionIds?: string[]): Promise<void> {
+    const tasks = rowChanges(committed?.tasks, state.tasks);
+    const tags = rowChanges(committed?.tags, state.tags);
+    const expected = revision;
     await db.transaction('rw', db.tasks, db.tags, db.meta, async () => {
-      const existingTaskIds = await db.tasks.toCollection().primaryKeys();
-      const removedTaskIds = existingTaskIds.filter((id) => !(id in state.tasks));
-      if (removedTaskIds.length > 0) await db.tasks.bulkDelete(removedTaskIds);
-      if (plainTasks.length > 0) await db.tasks.bulkPut(plainTasks);
-
-      const existingTagIds = await db.tags.toCollection().primaryKeys();
-      const removedTagIds = existingTagIds.filter((id) => !(id in state.tags));
-      if (removedTagIds.length > 0) await db.tags.bulkDelete(removedTagIds);
-      if (plainTags.length > 0) await db.tags.bulkPut(plainTags);
-
-      await db.meta.put({ key: 'viewConfig', value: plainConfig });
+      const stored = await db.meta.get('snapshotRevision');
+      if (Number(stored?.value ?? 0) !== expected) throw new StaleSnapshotError();
+      if (tasks.deletes.length) await db.tasks.bulkDelete(tasks.deletes);
+      if (tasks.puts.length) await db.tasks.bulkPut(tasks.puts);
+      if (tags.deletes.length) await db.tags.bulkDelete(tags.deletes);
+      if (tags.puts.length) await db.tags.bulkPut(tags.puts);
+      if (committed?.viewConfig !== state.viewConfig) {
+        await db.meta.put({ key: 'viewConfig', value: clonePlain(state.viewConfig) });
+      }
+      if (sync) {
+        await db.meta.put({ key: 'syncMeta', value: clonePlain(sync.meta ?? createEmptySyncMeta()) });
+        if (sync.peerCache !== committedSync?.peerCache) {
+          await db.meta.put({ key: 'syncPeerCache', value: clonePlain(sync.peerCache) });
+        }
+        if (sync.conflicts !== committedSync?.conflicts) {
+          await db.meta.put({ key: 'syncConflicts', value: clonePlain(sync.conflicts) });
+        }
+      }
+      if (actionIds) await db.meta.put({ key: 'reminderActionIds', value: actionIds });
+      await db.meta.put({ key: 'snapshotRevision', value: expected + 1 });
     });
+    committed = state;
+    committedSync = sync;
+    revision = expected + 1;
   },
-};
+} satisfies StoragePort;
 
 const DEFAULT_UI_PREFS: LocalUiPrefs = {
   expandedIds: [],
@@ -146,11 +182,11 @@ export interface SyncLocalStore {
 }
 
 export async function loadSyncLocalStore(): Promise<SyncLocalStore> {
-  const [metaRow, peerRow, conflictRow] = await Promise.all([
-    db.meta.get('syncMeta'),
-    db.meta.get('syncPeerCache'),
-    db.meta.get('syncConflicts'),
-  ]);
+  const [metaRow, peerRow, conflictRow, stamp] = await db.transaction('r', db.meta, () => Promise.all([
+    db.meta.get('syncMeta'), db.meta.get('syncPeerCache'), db.meta.get('syncConflicts'),
+    db.meta.get('snapshotRevision'),
+  ]));
+  if (Number(stamp?.value ?? 0) !== revision) throw new StaleSnapshotError();
   return {
     meta:
       metaRow && typeof metaRow.value === 'object' && metaRow.value !== null
@@ -164,10 +200,7 @@ export async function loadSyncLocalStore(): Promise<SyncLocalStore> {
   };
 }
 
-export async function saveSyncLocalStore(data: SyncLocalStore): Promise<void> {
-  await db.transaction('rw', db.meta, async () => {
-    await db.meta.put({ key: 'syncMeta', value: clonePlain(data.meta ?? createEmptySyncMeta()) });
-    await db.meta.put({ key: 'syncPeerCache', value: clonePlain(data.peerCache) });
-    await db.meta.put({ key: 'syncConflicts', value: clonePlain(data.conflicts) });
-  });
+export async function loadReminderActionIds(): Promise<string[]> {
+  const row = await db.meta.get('reminderActionIds');
+  return Array.isArray(row?.value) ? row.value : [];
 }

@@ -374,3 +374,54 @@ func TestWebDavProxyCrossHostRedirectStripsAuth(t *testing.T) {
 		t.Fatalf("expected Authorization stripped across redirect hosts, got %q", destAuth)
 	}
 }
+
+func TestProxyConfigurationDoesNotEchoSecrets(t *testing.T) {
+	getenv := func(name string) string {
+		if name == "SIUTRACKER_PROXY_TOKEN" {
+			return "private-fixture-token"
+		}
+		return ""
+	}
+	var usage bytes.Buffer
+	if _, err := ParseConfig([]string{"--help"}, getenv, &usage); err == nil || strings.Contains(usage.String(), getenv("SIUTRACKER_PROXY_TOKEN")) {
+		t.Fatal("help must not disclose the configured proxy token")
+	}
+	_, err := ParseAllowlist("https://user:private-fixture-token@dav.example.com/vault")
+	if err == nil || strings.Contains(err.Error(), getenv("SIUTRACKER_PROXY_TOKEN")) {
+		t.Fatal("invalid URL diagnostics must not echo embedded credentials")
+	}
+	cfg, err := ParseConfig([]string{"--proxy-enabled", "--proxy-allow=https://dav.example.com"}, getenv, io.Discard)
+	if err != nil || cfg.ProxyToken != getenv("SIUTRACKER_PROXY_TOKEN") {
+		t.Fatal("configured authentication must still be enforced")
+	}
+}
+
+func TestProxyDoesNotReportRedirectedGetAsSuccessfulWrite(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/landing", http.StatusFound)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=7200")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	cfg, err := ParseConfig([]string{"--proxy-enabled", "--proxy-allow=" + upstream.URL}, func(string) string { return "" }, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(cfg, sampleStaticFS(), upstream.Client(), nil)
+	for _, method := range []string{http.MethodPut, http.MethodDelete, "PROPFIND"} {
+		req := httptest.NewRequest(method, proxyPathFor(cfg.ProxyPrefix, upstream.URL+"/start"), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s redirect was accepted as a different method: %d", method, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, proxyPathFor(cfg.ProxyPrefix, upstream.URL+"/start"), nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("valid redirected reads must remain private")
+	}
+}

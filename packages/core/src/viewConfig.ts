@@ -292,20 +292,33 @@ export function createDefaultViewConfig(): ViewConfig {
   };
 }
 
+function isChoice<K extends string>(valid: Record<K, true>, value: unknown): value is K {
+  return typeof value === 'string' && Object.hasOwn(valid, value);
+}
+
+function uniqueIds<T extends { id: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter(({ id }) => {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
 /** Guarantees strictly one undeletable persistent-menu slot in any navigation list. */
 export function ensurePersistentMenu(items: readonly NavEntryRef[]): NavEntryRef[] {
   const result: NavEntryRef[] = [];
   let seenMenu = false;
+  const menuId = items.find((item) => item.kind === 'persistent-menu')?.id || PERSISTENT_MENU_ENTRY.id;
   const seenIds = new Set<string>();
   for (const item of items) {
     if (item.kind === 'persistent-menu') {
       if (seenMenu) continue;
       seenMenu = true;
-      result.push({ ...item, id: item.id || PERSISTENT_MENU_ENTRY.id });
-      seenIds.add(item.id || PERSISTENT_MENU_ENTRY.id);
+      result.push({ ...item, id: menuId });
       continue;
     }
-    if (seenIds.has(item.id)) continue;
+    if (item.id === menuId || seenIds.has(item.id)) continue;
     seenIds.add(item.id);
     result.push({ ...item });
   }
@@ -322,12 +335,12 @@ function sanitizeNavEntry(raw: unknown): NavEntryRef | null {
   const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined;
   switch (raw.kind) {
     case 'builtin-view':
-      return VALID_VIEW[raw.view as BuiltinViewId]
-        ? { id: raw.id, kind: 'builtin-view', view: raw.view as BuiltinViewId, ...(label ? { label } : {}) }
+      return isChoice(VALID_VIEW, raw.view)
+        ? { id: raw.id, kind: 'builtin-view', view: raw.view, ...(label ? { label } : {}) }
         : null;
     case 'action':
-      return VALID_ACTION[raw.action as NavActionId]
-        ? { id: raw.id, kind: 'action', action: raw.action as NavActionId, ...(label ? { label } : {}) }
+      return isChoice(VALID_ACTION, raw.action)
+        ? { id: raw.id, kind: 'action', action: raw.action, ...(label ? { label } : {}) }
         : null;
     case 'custom-page':
       return typeof raw.pageId === 'string' && raw.pageId
@@ -352,22 +365,40 @@ function sanitizeSectionSource(raw: unknown): SectionSource {
   if (!isPlainObject(raw) || typeof raw.kind !== 'string') return { kind: 'all-active' };
   if (raw.kind === 'focus') return { kind: 'focus' };
   if (raw.kind === 'inbox') return { kind: 'inbox' };
-  if (raw.kind === 'tag' && typeof raw.tagId === 'string') return { kind: 'tag', tagId: raw.tagId };
-  if (raw.kind === 'parent' && typeof raw.parentId === 'string') return { kind: 'parent', parentId: raw.parentId };
+  if (raw.kind === 'tag') return { kind: 'tag', tagId: typeof raw.tagId === 'string' ? raw.tagId : '' };
+  if (raw.kind === 'parent') return { kind: 'parent', parentId: typeof raw.parentId === 'string' ? raw.parentId : '' };
   return { kind: 'all-active' };
+}
+
+function sanitizeFilter(raw: unknown): TaskFilterSpec {
+  if (!isPlainObject(raw)) return {};
+  const filter: TaskFilterSpec = {};
+  if (typeof raw.query === 'string') filter.query = raw.query;
+  if (Array.isArray(raw.tagIds)) filter.tagIds = [...new Set(raw.tagIds.filter((id): id is string => typeof id === 'string' && !!id))];
+  if (raw.tagMatch === 'any' || raw.tagMatch === 'all') filter.tagMatch = raw.tagMatch;
+  if (Array.isArray(raw.statuses)) {
+    filter.statuses = raw.statuses.filter((s) => s === 'active' || s === 'inbox' || s === 'abandoned' || s === 'done');
+  }
+  if (Array.isArray(raw.priorities)) {
+    filter.priorities = raw.priorities.filter((p) => isChoice(VALID_PRIORITY, p) && p !== 'inherit');
+  }
+  const due = raw.dueState;
+  if (due === 'any' || due === 'has-due' || due === 'no-due' || due === 'overdue' || due === 'today' ||
+      due === 'week' || due === 'due-soon' || due === 'later-or-none') filter.dueState = due;
+  if (raw.dateState === 'any' || raw.dateState === 'has-date' || raw.dateState === 'no-date') filter.dateState = raw.dateState;
+  for (const field of ['focusedOnly', 'pinnedOnly', 'leavesOnly'] as const) {
+    if (typeof raw[field] === 'boolean') filter[field] = raw[field];
+  }
+  return filter;
 }
 
 function sanitizeSection(raw: unknown): PageSectionConfig | null {
   if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id) return null;
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '区块';
-  const presentation = VALID_PRESENTATION[raw.presentation as SectionPresentation]
-    ? (raw.presentation as SectionPresentation)
-    : 'list';
-  const sort = VALID_SORT[raw.sort as SortField] ? (raw.sort as SortField) : 'manual';
-  const boardDimension = VALID_BOARD_DIM[raw.boardDimension as BoardDimension]
-    ? (raw.boardDimension as BoardDimension)
-    : undefined;
-  const filter: TaskFilterSpec = isPlainObject(raw.filter) ? (raw.filter as TaskFilterSpec) : {};
+  const presentation = isChoice(VALID_PRESENTATION, raw.presentation) ? raw.presentation : 'list';
+  const sort = isChoice(VALID_SORT, raw.sort) ? raw.sort : 'manual';
+  const boardDimension = isChoice(VALID_BOARD_DIM, raw.boardDimension) ? raw.boardDimension : undefined;
+  const filter = sanitizeFilter(raw.filter);
   let rowDisplayOverride: PageSectionConfig['rowDisplayOverride'];
   if (isPlainObject(raw.rowDisplayOverride)) {
     const ov = raw.rowDisplayOverride;
@@ -378,7 +409,7 @@ function sanitizeSection(raw: unknown): PageSectionConfig | null {
       }
     }
     rowDisplayOverride = {
-      ...(VALID_DENSITY[ov.density as ListDensity] ? { density: ov.density as ListDensity } : {}),
+      ...(isChoice(VALID_DENSITY, ov.density) ? { density: ov.density } : {}),
       ...(typeof ov.showBreadcrumb === 'boolean' ? { showBreadcrumb: ov.showBreadcrumb } : {}),
       ...(Object.keys(vf).length > 0 ? { visibleFields: vf } : {}),
     };
@@ -429,7 +460,7 @@ function sanitizeTemplateReminderOffsets(raw: unknown): number[] | undefined {
 
 function sanitizeTemplateRecurrence(raw: unknown): RecurrenceRule | null | undefined {
   if (raw === null) return null;
-  if (!isPlainObject(raw) || typeof raw.freq !== 'string' || !VALID_FREQ[raw.freq as RecurrenceFreq]) {
+  if (!isPlainObject(raw) || !isChoice(VALID_FREQ, raw.freq)) {
     return undefined;
   }
   const interval =
@@ -473,8 +504,8 @@ function sanitizeTaskTemplateNode(raw: unknown, depth: number): TaskTemplateNode
   if (!title) return null;
   const note = typeof raw.note === 'string' ? raw.note : '';
   const priority: ExplicitPriority =
-    typeof raw.priority === 'string' && VALID_PRIORITY[raw.priority as ExplicitPriority]
-      ? (raw.priority as ExplicitPriority)
+    isChoice(VALID_PRIORITY, raw.priority)
+      ? raw.priority
       : 'inherit';
   const tagIds = Array.isArray(raw.tagIds)
     ? [...new Set(raw.tagIds.filter((s): s is string => typeof s === 'string' && s.length > 0))]
@@ -519,9 +550,9 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
       const seen = new Set<RowFieldKey>();
       const ordered: RowFieldKey[] = [];
       for (const item of raw.rowDisplay.fieldOrder) {
-        if (VALID_FIELD[item as RowFieldKey] && !seen.has(item as RowFieldKey)) {
-          seen.add(item as RowFieldKey);
-          ordered.push(item as RowFieldKey);
+        if (isChoice(VALID_FIELD, item) && !seen.has(item)) {
+          seen.add(item);
+          ordered.push(item);
         }
       }
       for (const fallback of DEFAULT_ROW_FIELD_ORDER) {
@@ -542,12 +573,12 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
       const a0 = raw.rowDisplay.rowActions[0];
       const a1 = raw.rowDisplay.rowActions[1];
       rd.rowActions = [
-        VALID_ROW_QUICK_ACTION[a0 as RowQuickAction] ? (a0 as RowQuickAction) : rd.rowActions[0],
-        VALID_ROW_QUICK_ACTION[a1 as RowQuickAction] ? (a1 as RowQuickAction) : rd.rowActions[1],
+        isChoice(VALID_ROW_QUICK_ACTION, a0) ? a0 : rd.rowActions[0],
+        isChoice(VALID_ROW_QUICK_ACTION, a1) ? a1 : rd.rowActions[1],
       ];
     }
     if (typeof raw.rowDisplay.addChildInSwipe === 'boolean') rd.addChildInSwipe = raw.rowDisplay.addChildInSwipe;
-    if (VALID_DENSITY[raw.rowDisplay.density as ListDensity]) rd.density = raw.rowDisplay.density as ListDensity;
+    if (isChoice(VALID_DENSITY, raw.rowDisplay.density)) rd.density = raw.rowDisplay.density;
     if (typeof raw.rowDisplay.priorityTint === 'boolean') rd.priorityTint = raw.rowDisplay.priorityTint;
   } else if (typeof raw.priorityTint === 'boolean') {
     // Migrate v1 top-level priorityTint into rowDisplay.
@@ -598,21 +629,21 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
       : defaults.nav.mobile;
 
   const menu: MenuGroup[] = Array.isArray(raw.menu)
-    ? raw.menu
+    ? uniqueIds(raw.menu
         .filter((g): g is Record<string, unknown> => isPlainObject(g) && typeof g.id === 'string' && Boolean(g.id))
         .map((g) => ({
           id: g.id as string,
           title: typeof g.title === 'string' && g.title.trim() ? g.title.trim() : '分组',
           items: Array.isArray(g.items)
-            ? g.items
+            ? uniqueIds(g.items
                 .map(sanitizeNavEntry)
-                .filter((x): x is NavEntryRef => x !== null && x.kind !== 'persistent-menu')
+                .filter((x): x is NavEntryRef => x !== null && x.kind !== 'persistent-menu'))
             : [],
-        }))
+        })))
     : defaults.menu;
 
   const customPages: CustomPageConfig[] = Array.isArray(raw.customPages)
-    ? raw.customPages
+    ? uniqueIds(raw.customPages
         .filter((p): p is Record<string, unknown> => isPlainObject(p) && typeof p.id === 'string' && Boolean(p.id))
         .map((p) => ({
           id: p.id as string,
@@ -620,9 +651,9 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
           icon: typeof p.icon === 'string' && p.icon.trim() ? p.icon.trim() : 'dashboard',
           ...(p.layout === 'grid-2' ? { layout: 'grid-2' as const } : {}),
           sections: Array.isArray(p.sections)
-            ? p.sections.map(sanitizeSection).filter((x): x is PageSectionConfig => x !== null)
+            ? uniqueIds(p.sections.map(sanitizeSection).filter((x): x is PageSectionConfig => x !== null))
             : [],
-        }))
+        })))
     : [];
 
   const homeParsed = sanitizeNavEntry(raw.defaultHomeTarget);
@@ -631,12 +662,19 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
       ? homeParsed
       : defaults.defaultHomeTarget;
 
+  const seenTargets = new Set<string>();
   const recentTargets = Array.isArray(raw.recentTargets)
     ? raw.recentTargets
         .filter(
           (r): r is { kind: 'parent' | 'tag'; id: string } =>
             isPlainObject(r) && (r.kind === 'parent' || r.kind === 'tag') && typeof r.id === 'string',
         )
+        .filter((item) => {
+          const key = item.kind + ':' + item.id;
+          if (seenTargets.has(key)) return false;
+          seenTargets.add(key);
+          return true;
+        })
         .slice(0, 5)
     : [];
 
@@ -732,9 +770,9 @@ export function normalizeViewConfig(raw: unknown): ViewConfig {
 
   return {
     rowDisplay: rd,
-    theme: VALID_THEME[raw.theme as ThemePreference] ? (raw.theme as ThemePreference) : defaults.theme,
+    theme: isChoice(VALID_THEME, raw.theme) ? raw.theme : defaults.theme,
     themeColor: normalizeHexColor(raw.themeColor) ?? defaults.themeColor,
-    defaultSort: VALID_SORT[raw.defaultSort as SortField] ? (raw.defaultSort as SortField) : defaults.defaultSort,
+    defaultSort: isChoice(VALID_SORT, raw.defaultSort) ? raw.defaultSort : defaults.defaultSort,
     defaultHomeTarget,
     showCompleted: typeof raw.showCompleted === 'boolean' ? raw.showCompleted : defaults.showCompleted,
     createDefaults: cd,

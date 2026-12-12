@@ -50,6 +50,16 @@ function hmToMinutes(hm: string): number {
   return (h ?? 0) * 60 + (m ?? 0);
 }
 
+function calendarRule(task: Task): string | null {
+  const rule = task.recurrence;
+  // Rules that RFC 5545 cannot faithfully represent follow the active occurrence only.
+  if (!rule || rule.basis !== 'scheduled' || rule.skipDates?.length || rule.skipWeekdays?.length ||
+    (rule.holidayMode && rule.holidayMode !== 'none') || (rule.endDate && rule.maxCount)) return null;
+  if (rule.maxCount === undefined) return formatRrule(rule);
+  const remaining = rule.maxCount - (rule.completedCount ?? 0);
+  return remaining > 1 ? formatRrule(rule) : null;
+}
+
 function buildPushItem(
   task: Task,
   rawStart: string,
@@ -57,14 +67,9 @@ function buildPushItem(
   hasTime: boolean,
 ): CalendarPushItem {
   const startYmd = rawStart.slice(0, 10);
-  const rrule =
-    task.recurrence && task.recurrence.basis === 'scheduled' ? formatRrule(task.recurrence) : null;
-
-  let allDay = !hasTime;
-  const startTimeHm = hasTime ? extractTimeHm(rawStart, true) : null;
-  if (hasTime && !startTimeHm) {
-    allDay = true;
-  }
+  const rrule = calendarRule(task);
+  const startTimeHm = extractTimeHm(rawStart, hasTime);
+  const allDay = startTimeHm === null;
 
   let endExclusiveYmd: string;
   let endYmd: string;
@@ -80,20 +85,17 @@ function buildPushItem(
     endTimeHm = null;
     durationIso = `P${spanDays}D`;
   } else {
-    const startHm = startTimeHm!;
-    const fallbackEndIso = addMinutesToLocalIso(
-      combineDateAndTime(startYmd, startHm),
-      DEFAULT_TIMED_DURATION_MIN,
-    );
-    const candidateEndYmd = rawEnd ? rawEnd.slice(0, 10) : fallbackEndIso.slice(0, 10);
-    const candidateEndHm = rawEnd ? (extractTimeHm(rawEnd, true) ?? fallbackEndIso.slice(11, 16)) : fallbackEndIso.slice(11, 16);
-    const deltaDays = diffDaysYmd(startYmd, candidateEndYmd);
-    const deltaMinutes = deltaDays * 1440 + (hmToMinutes(candidateEndHm) - hmToMinutes(startHm));
+    const startHm = startTimeHm;
+    const candidateEndYmd = rawEnd?.slice(0, 10) ?? startYmd;
+    const candidateEndHm = extractTimeHm(rawEnd, true);
+    const deltaMinutes = candidateEndHm === null ? 0 :
+      diffDaysYmd(startYmd, candidateEndYmd) * 1440 + hmToMinutes(candidateEndHm) - hmToMinutes(startHm);
     if (deltaMinutes > 0) {
       endYmd = candidateEndYmd;
       endTimeHm = candidateEndHm;
       durationIso = `PT${Math.max(MIN_TIMED_DURATION_SEC, deltaMinutes * 60)}S`;
     } else {
+      const fallbackEndIso = addMinutesToLocalIso(combineDateAndTime(startYmd, startHm), DEFAULT_TIMED_DURATION_MIN);
       endYmd = fallbackEndIso.slice(0, 10);
       endTimeHm = fallbackEndIso.slice(11, 16);
       durationIso = `PT${DEFAULT_TIMED_DURATION_MIN * 60}S`;
@@ -174,49 +176,32 @@ export function projectWidgetSummary(
   todayYmd: string,
   maxItems = 5,
 ): WidgetSummary {
-  const live = Object.values(state.tasks).filter((t) => t.deletedAt === null);
-  const inboxCount = live.filter((t) => t.status === 'inbox').length;
-  const focused = live
-    .filter((t) => !isTaskClosed(t.status) && t.isFocused)
-    .sort(
-      (a, b) =>
-        (a.focusOrder ?? Number.MAX_SAFE_INTEGER) - (b.focusOrder ?? Number.MAX_SAFE_INTEGER) ||
-        a.order - b.order ||
-        a.id.localeCompare(b.id),
-    );
-
+  let focusCount = 0;
+  let inboxCount = 0;
   const picked: Task[] = [];
-  const seen = new Set<string>();
-  const pushUnique = (list: Task[]) => {
-    for (const t of list) {
-      if (picked.length >= maxItems) break;
-      if (seen.has(t.id)) continue;
-      seen.add(t.id);
-      picked.push(t);
-    }
+  const compare = (a: Task, b: Task) => {
+    if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1;
+    if (!a.isFocused && a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+    const rankA = a.isFocused ? a.focusOrder : a.isPinned ? a.pinnedOrder : null;
+    const rankB = b.isFocused ? b.focusOrder : b.isPinned ? b.pinnedOrder : null;
+    return (rankA ?? Number.MAX_SAFE_INTEGER) - (rankB ?? Number.MAX_SAFE_INTEGER) ||
+      a.order - b.order || a.id.localeCompare(b.id);
   };
-
-  pushUnique(focused);
-
-  if (picked.length < maxItems) {
-    const activeRoots = live
-      .filter((t) => t.status === 'active' && t.parentId === null)
-      .sort((a, b) => {
-        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-        if (a.isPinned && b.isPinned) {
-          return (
-            (a.pinnedOrder ?? Number.MAX_SAFE_INTEGER) - (b.pinnedOrder ?? Number.MAX_SAFE_INTEGER) ||
-            a.order - b.order ||
-            a.id.localeCompare(b.id)
-          );
-        }
-        return a.order - b.order || a.id.localeCompare(b.id);
-      });
-    pushUnique(activeRoots);
+  // The widget has five rows. Keep just those rows rather than sorting the entire tree.
+  for (const task of Object.values(state.tasks)) {
+    if (task.deletedAt !== null || isTaskClosed(task.status)) continue;
+    if (task.status === 'inbox') inboxCount++;
+    if (task.isFocused) focusCount++;
+    else if (task.status !== 'active' || task.parentId !== null) continue;
+    let index = picked.length;
+    while (index > 0 && compare(task, picked[index - 1]!) < 0) index--;
+    if (index >= maxItems) continue;
+    picked.splice(index, 0, task);
+    if (picked.length > maxItems) picked.pop();
   }
 
   return {
-    focusCount: focused.length,
+    focusCount,
     inboxCount,
     items: picked.map((t) => ({
       id: t.id,

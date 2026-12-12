@@ -17,21 +17,24 @@
             class="meta-pill"
             class:sync-pill-error={!reminderStatus.notificationsGranted || !reminderStatus.canScheduleExactAlarms}
           >
-            {reminderStatus.notificationsGranted
-              ? reminderStatus.canScheduleExactAlarms
-                ? '可准时提醒'
-                : '可能延迟（省电受限）'
-              : '未开通知权限'}
+            {!reminderStatus.notificationsGranted
+              ? '未开通知权限'
+              : !store.notificationsEnabled
+                ? '未开启提醒'
+                : reminderStatus.canScheduleExactAlarms ? '可准时提醒' : '可能延迟（省电受限）'}
           </span>
         {/if}
       </div>
 
       <span class="setting-desc">
-        到点后由手机系统直接弹窗提醒，不需要把应用挂在后台；重启手机或换时区后也会自动重新排好。
+        提醒由手机系统发送，无需保持应用打开。重启或换时区后会自动重排。
         {#if reminderStatus?.scheduledCount !== undefined && store.notificationsEnabled}
-          当前已排好 {reminderStatus.scheduledCount} 条后续提醒。
+          当前已排好 {reminderStatus.scheduledCount} 条提醒，最多同时排 64 条，其余自动补入。
         {/if}
       </span>
+      {#if store.android.reminderError}
+        <span class="backup-error" role="alert">{store.android.reminderError}</span>
+      {/if}
 
       {#if reminderStatus && (!reminderStatus.notificationsGranted || (!reminderStatus.canScheduleExactAlarms && reminderStatus.sdkInt >= 31))}
         <div class="triage-actions">
@@ -39,7 +42,7 @@
             <m3e-button
               variant="tonal"
               size="small"
-              onclick={() => void store.android.requestReminderPermission()}
+              onclick={() => void store.setNotificationsEnabled(true)}
             >
               <Icon slot="icon" name="notifications" size={16} />
               开启通知权限
@@ -65,7 +68,7 @@
       <div class="detail-section-head">
         <h2 class="settings-heading">手机系统日历</h2>
         <span class="meta-pill">
-          {store.android.calendarPermissions.read ? '已开启权限' : '未开启权限'}
+          {store.android.calendarPermissions.read ? store.android.calendarPermissions.write ? '可读写' : '只读' : '未开启权限'}
         </span>
       </div>
 
@@ -85,12 +88,15 @@
             开启日历权限
           </m3e-button>
         </div>
-      {:else}
+      {/if}
+      {#if store.android.calendarPrefs.readFailed}
+        <m3e-button variant="outlined" size="small" onclick={() => void store.android.refreshCalendarState()}>重新读取绑定</m3e-button>
+      {:else if (store.android.calendarPermissions.read && store.android.calendarPermissions.write) || store.android.calendarPrefs.pushEnabled}
         <div class="setting-row">
           <div class="setting-copy">
             <span class="setting-label">把待办推送到系统日历</span>
             <span class="setting-desc">
-              开启后会同步所有未完成且带「计划时间」或手动勾选推送的待办；在系统日历里手动改过的内容，下次同步会被这里覆盖。
+              不能准确表示的重复规则只推送当前一次。关闭后将清理本应用推送的日程。
             </span>
           </div>
           <m3e-switch
@@ -99,7 +105,9 @@
             aria-label="把待办推送到系统日历"
             onchange={(e: Event) => {
               const el = e.currentTarget as HTMLElement & { checked?: boolean };
-              void store.android.setCalendarPushEnabled(Boolean(el.checked));
+              void store.android.setCalendarPushEnabled(Boolean(el.checked)).then(() => {
+                el.checked = store.android.calendarPrefs.pushEnabled;
+              });
             }}
           ></m3e-switch>
         </div>
@@ -110,10 +118,17 @@
             <select
               class="native-input"
               value={store.android.calendarPrefs.targetCalendarId ?? ''}
-              disabled={store.android.calendarBusy}
-              onchange={(e) =>
-                void store.android.selectTargetCalendar((e.currentTarget as HTMLSelectElement).value)}
+              disabled={store.android.calendarBusy || !store.android.calendarPermissions.write}
+              onchange={(e) => {
+                const el = e.currentTarget as HTMLSelectElement;
+                void store.android.selectTargetCalendar(el.value).then(() => {
+                  el.value = store.android.calendarPrefs.targetCalendarId ?? '';
+                });
+              }}
             >
+              {#if !store.android.selectedTargetCalendar?.writable}
+                <option value={store.android.calendarPrefs.targetCalendarId ?? ''} disabled>请重新选择可写日历</option>
+              {/if}
               {#each writableCalendars as cal (cal.id)}
                 <option value={cal.id}>
                   {cal.displayName}{cal.isManaged ? '（本机专用，推荐）' : cal.isLocal ? '（本机日历）' : `（${cal.accountName || cal.accountType}）`}
@@ -132,7 +147,7 @@
             <m3e-button
               variant="tonal"
               size="small"
-              disabled={store.android.calendarBusy}
+              disabled={store.android.calendarBusy || !store.android.calendarPermissions.write || !store.android.selectedTargetCalendar?.writable}
               onclick={() => void store.android.pushCalendarNow(true)}
             >
               <Icon slot="icon" name="sync" size={16} />
@@ -140,11 +155,22 @@
             </m3e-button>
           </div>
         {/if}
-
-        {#if store.android.calendarStatusMessage}
-          <span class="trash-meta">{store.android.calendarStatusMessage}</span>
-        {/if}
-
+      {/if}
+      {#if store.android.calendarPrefs.cleanupPending}
+        <div class="triage-actions">
+          <span class="backup-error" role="status">已停止推送，仍需清理原先推送的日程。</span>
+          <m3e-button variant="outlined" size="small"
+            disabled={store.android.calendarBusy || !store.android.calendarPermissions.read || !store.android.calendarPermissions.write}
+            onclick={() => void store.android.setCalendarPushEnabled(false)}>重试清理</m3e-button>
+        </div>
+      {/if}
+      {#if store.android.calendarStatusMessage}
+        <span class="trash-meta" role="status">{store.android.calendarStatusMessage}</span>
+      {/if}
+      {#if store.android.calendarReadError}
+        <span class="backup-error" role="alert">{store.android.calendarReadError}</span>
+      {/if}
+      {#if store.android.calendarPermissions.read}
         <m3e-divider></m3e-divider>
 
         <div class="detail-section-head">
@@ -169,7 +195,6 @@
               <div class="editor-slot-row">
                 <m3e-checkbox
                   checked={store.android.calendarPrefs.readCalendarIds.includes(cal.id)}
-                  disabled={isActiveTarget}
                   aria-label={`显示日历 ${cal.displayName}`}
                   onchange={(e: Event) => {
                     const el = e.currentTarget as HTMLElement & { checked?: boolean };
@@ -180,7 +205,7 @@
                 <div class="setting-copy" style="flex: 1; min-width: 0;">
                   <span class="editor-slot-label">{cal.displayName}</span>
                   <span class="trash-meta">
-                    {isActiveTarget ? '正在接收待办推送（已自动隐藏，避免重复）' : cal.accountName || (cal.isLocal ? '本机日历' : cal.accountType)}
+                    {isActiveTarget ? '只隐藏由本应用推送的日程' : cal.accountName || (cal.isLocal ? '本机日历' : cal.accountType)}
                   </span>
                 </div>
               </div>

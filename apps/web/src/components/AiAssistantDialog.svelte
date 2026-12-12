@@ -27,6 +27,7 @@
   ];
 
   let sessionKeyInput = $state('');
+  let stats = $derived(aiController.previewContextStats);
 
   let targetTask = $derived(
     aiController.scenario === 'capture-breakdown' &&
@@ -50,6 +51,12 @@
     }
     return '输入待办相关问题或调度需求（例如：今天优先做哪 3 件事？留空则推荐今日焦点）…';
   });
+
+  function changePrompt(value: string): void {
+    if (aiController.busy || value === aiController.prompt) return;
+    aiController.discardProposal();
+    aiController.prompt = value;
+  }
 
   async function handleSubmit(): Promise<void> {
     const keyOverride = sessionKeyInput.trim();
@@ -76,10 +83,11 @@
   <span slot="header">AI 助手</span>
 
   <div class="detail-body ai-dialog-body">
-    <div class="ai-scenario-tabs" role="tablist" aria-label="AI 使用场景">
+    <div class="ai-scenario-tabs" role="group" aria-label="AI 使用场景">
       {#each SCENARIOS as item (item.id)}
         <m3e-button
           variant={aiController.scenario === item.id ? 'tonal' : 'outlined'}
+          aria-pressed={aiController.scenario === item.id}
           size="small"
           disabled={aiController.busy}
           onclick={() => aiController.setScenario(item.id)}
@@ -105,14 +113,22 @@
           </m3e-icon-button>
         </span>
       </div>
+    {:else if aiController.scenario === 'capture-breakdown' && aiController.targetTaskId}
+      <div class="backup-error" role="alert">
+        拆解目标已删除。
+        <m3e-button variant="text" disabled={aiController.busy} onclick={() => aiController.clearTargetTask()}>
+          清除目标，改为创建待办
+        </m3e-button>
+      </div>
     {/if}
 
     <div class="ai-context-summary" aria-live="polite">
       <Icon name="info" size={15} />
       <span>
-        本次仅发送：{aiController.previewContextStats.taskCount} 条待办 ·
-        {aiController.previewContextStats.tagCount} 个标签 · 约
-        {aiController.previewContextStats.approxChars} 字符（不含回收站、同步数据与密钥）
+        发送范围：{stats.taskCount} 条待办（可含备注） · {stats.tagCount} 个标签
+        {#if stats.ancestorCount} · {stats.ancestorCount} 级父路径{/if}
+        {#if stats.pageCount} · {stats.pageCount} 个页面概览{/if}
+        · 约 {stats.approxChars} 字符（不含回收站、同步数据与密钥）
       </span>
     </div>
 
@@ -134,7 +150,7 @@
         {#each BOARD_DESIGN_STARTERS as starter (starter.label)}
           <m3e-assist-chip
             disabled={aiController.busy}
-            onclick={() => (aiController.prompt = starter.prompt)}
+            onclick={() => changePrompt(starter.prompt)}
           >
             {starter.label}
           </m3e-assist-chip>
@@ -149,7 +165,9 @@
         class="native-input ai-prompt-textarea"
         rows="3"
         placeholder={promptPlaceholder}
-        bind:value={aiController.prompt}
+        disabled={aiController.busy}
+        value={aiController.prompt}
+        oninput={(event) => changePrompt(event.currentTarget.value)}
         onkeydown={handlePromptKeydown}
       ></textarea>
       <div class="ai-prompt-footer">
@@ -181,7 +199,7 @@
       <div class="ai-warning-box" role="alert">
         <div class="ai-warning-head">
           <Icon name="warning" size={16} />
-          <strong>部分建议未通过本地结构校验，已拦截写入</strong>
+          <strong>建议未通过本地校验，没有写入任何修改</strong>
         </div>
         <ul class="ics-warn-list">
           {#each aiController.proposalErrors as err, idx (idx)}
@@ -215,7 +233,7 @@
           <div class="ai-staleness-banner" role="alert">
             <div class="ai-warning-head">
               <Icon name="warning" size={16} />
-              <strong>以下待办刚才有改动，已暂停应用：</strong>
+              <strong>预览已过期，已暂停应用：</strong>
             </div>
             <ul class="ics-warn-list">
               {#each aiController.staleness.reasons as reason, idx (idx)}
@@ -281,6 +299,14 @@
   </div>
 
   <div slot="actions">
-    <m3e-button variant="text" onclick={() => aiController.closeDialog()}>关闭</m3e-button>
+    <m3e-button variant="text" onclick={() => aiController.closeDialog()}>{aiController.busy ? '取消生成并关闭' : '关闭'}</m3e-button>
   </div>
 </m3e-dialog>
+
+<style>
+  .ai-diff-before,
+  .ai-diff-after {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+</style>

@@ -40,10 +40,12 @@ class MainActivity : BridgeActivity() {
 
     override fun onResume() {
         super.onResume()
+        CaptureQueueStore.onChanged = { nativePlugin()?.emitLifecycle("queueChanged") }
         nativePlugin()?.emitLifecycle("appResumed")
     }
 
     override fun onPause() {
+        CaptureQueueStore.onChanged = null
         nativePlugin()?.emitLifecycle("appPaused")
         super.onPause()
     }
@@ -55,7 +57,8 @@ class MainActivity : BridgeActivity() {
         intent.removeExtra(ReminderScheduler.EXTRA_TASK_ID)
         if (notifyLive) {
             val plugin = nativePlugin()
-            if (plugin != null) {
+            if (plugin != null && plugin.hasTaskListeners()) {
+                pendingLaunchTaskId.set(null)
                 plugin.emitLifecycle("openTask", JSObject().put("taskId", taskId))
                 return
             }

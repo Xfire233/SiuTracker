@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { AI_TOOL_DEFINITIONS, executeAiTool, isPlainObject } from '@siutracker/core';
+import { AI_TOOL_DEFINITIONS, isPlainObject } from '@siutracker/core';
 import {
-  createToolContext,
+  runExternalTool,
   parseDatasourceFlags,
   requireDatasource,
   type ExternalDatasource,
@@ -44,7 +44,7 @@ Commands:
   overdue-upcoming             Get overdue, upcoming (--days N), and dateless urgent/high tasks
   propose                      Build Proposal diff (--ops <json|-> | --ops-file <path>, --summary <text>)
   apply                        Apply Proposal ops (--ops <json|-> | --ops-file <path>, --summary <text>, --base-file <path>, --dry-run, --allow-write)
-  tool <name>                  Execute raw tool (--args <json|-> | --args-file <path>, --allow-write)
+  tool <name>                  Execute raw tool (--args <json|-> | --args-file <path>, --allow-write, --dry-run for apply_changes)
   serve                        Start loopback HTTP API (--host 127.0.0.1, --port 3789, --token <tok>, --cors-origin <origin>, --allow-write)
   --help, -h                   Show help
 `;
@@ -56,7 +56,7 @@ function readValueArg(args: string[], index: number, flag: string): { value: str
     return { value: arg.slice(eqIdx + 1), nextIndex: index };
   }
   const next = args[index + 1];
-  if (next === undefined) {
+  if (next === undefined || next.startsWith('--')) {
     throw new CliError('INVALID_ARGS', `Missing value for ${flag}.`);
   }
   return { value: next, nextIndex: index + 1 };
@@ -285,14 +285,9 @@ async function runToolAndPrint(
   rawArgs: unknown,
   allowWrite: boolean,
 ): Promise<void> {
-  const ctx = createToolContext(allowWrite);
-  const loaded = await datasource.load();
-  const res = executeAiTool(loaded.state, toolName, rawArgs, ctx);
+  const res = await runExternalTool(datasource, toolName, rawArgs, allowWrite);
   if (!res.ok) {
     throw new CliError(res.code, res.message, res.details);
-  }
-  if (res.mutated && res.nextState) {
-    await datasource.save(res.nextState, loaded, ctx.nowIso);
   }
   console.log(JSON.stringify({ ok: true, data: res.data }));
 }
@@ -483,6 +478,7 @@ async function main(): Promise<void> {
       }
       let argsInline: string | undefined;
       let argsFile: string | undefined;
+      let dryRun = false;
       for (let i = 1; i < rest.length; i++) {
         const arg = rest[i]!;
         if (arg === '--args' || arg.startsWith('--args=')) {
@@ -493,6 +489,8 @@ async function main(): Promise<void> {
           const read = readValueArg(rest, i, '--args-file');
           argsFile = read.value;
           i = read.nextIndex;
+        } else if (arg === '--dry-run' && toolName === 'apply_changes') {
+          dryRun = true;
         } else {
           throw new CliError('INVALID_ARGS', `Unknown option for tool: ${arg}`);
         }
@@ -506,6 +504,7 @@ async function main(): Promise<void> {
               fileFlag: '--args-file',
             })
           : {};
+      if (dryRun && isPlainObject(toolArgs)) toolArgs.dryRun = true;
       await runToolAndPrint(datasource, toolName, toolArgs, parsedFlags.allowWrite);
       return;
     }
@@ -557,7 +556,7 @@ async function main(): Promise<void> {
           url: handle.url,
           mode: parsedFlags.allowWrite ? 'read-write' : 'read-only',
           tokenGenerated: handle.tokenGenerated,
-          token: handle.token,
+          ...(handle.tokenGenerated ? { token: handle.token } : {}),
         }),
       );
 

@@ -1,8 +1,12 @@
 import { PRIORITY_ORDER, resolveEffectivePriority } from './priority';
-import { appendChildren, buildTreeIndex, makeTaskRow, sortUndoneSiblings } from './project';
+import {
+  appendChildren, buildTreeIndex, collectDescendants, groupTasksByTag, projectMappedRows, sortUndoneSiblings,
+  type TreeIndex,
+} from './project';
+import { sortFilteredTasks } from './search';
 import { listActiveTags } from './tags';
-import { addDaysYmd, isDueOverdue, resolveDue } from './time';
-import { isTaskClosed, moveTask, updateTask } from './tree';
+import { addDaysYmd, isDueOverdue, parseYmd, resolveDue } from './time';
+import { getEffectiveSort, isTaskClosed, moveTask, updateTask } from './tree';
 import type {
   AppState,
   BoardColumn,
@@ -39,16 +43,18 @@ export function classifyDueBucket(
   due: ResolvedDue | null,
   todayYmd: string,
   nowLocalIso: string,
+  endOfWeek?: string,
 ): DueBucketId {
   if (due === null) return 'none';
   if (isDueOverdue(due, todayYmd, nowLocalIso)) return 'overdue';
   const ymd = due.value.slice(0, 10);
   if (ymd === todayYmd) return 'today';
-  if (ymd <= addDaysYmd(todayYmd, 6)) return 'week';
+  if (ymd <= (endOfWeek ?? addDaysYmd(todayYmd, 6))) return 'week';
   return 'later';
 }
 
 export interface ProjectBoardOptions {
+  index?: TreeIndex;
   dimension: BoardDimension;
   /** Optional narrowed candidate list (e.g. from a Custom Page section). Defaults to undone active tasks. */
   tasks?: readonly Task[];
@@ -66,67 +72,62 @@ export interface ProjectBoardOptions {
 }
 
 export function projectBoardColumns(state: AppState, options: ProjectBoardOptions): BoardProjection {
-  const index = buildTreeIndex(state.tasks);
+  const index = options.index ?? buildTreeIndex(state.tasks);
   const keyPrefix = options.keyPrefix ?? `board:${options.dimension}:`;
   const matchesTask = options.matchesTask;
-  const candidates = options.tasks !== undefined
-    ? options.tasks.filter((t) => t.deletedAt === null && !isTaskClosed(t.status) && (!matchesTask || matchesTask(t)))
-    : options.dimension === 'parent'
-      ? []
-      : Object.values(state.tasks).filter((t) => t.deletedAt === null && t.status === 'active' && (!matchesTask || matchesTask(t)));
-
-  const toRows = (items: readonly Task[], colId: string, showBreadcrumb: boolean): ProjectedRow[] => {
-    const colPrefix = `${keyPrefix}${colId}:`;
-    const sorted = sortUndoneSiblings(items, options.sortField, state.tasks);
-    const out: ProjectedRow[] = [];
-    for (const item of sorted) {
-      const children = index.childrenByParent.get(item.id) ?? [];
-      const isExpanded = !matchesTask && options.expandedIds.has(`${colPrefix}${item.id}`);
-      out.push(
-        makeTaskRow(
-          item,
-          colPrefix,
-          0,
-          isExpanded && children.length > 0,
-          false,
-          showBreadcrumb,
-          options.sortField,
-          index,
-          state.tasks,
-          options.todayYmd,
-          options.nowLocalIso,
-          Boolean(matchesTask),
-        ),
-      );
-      if (isExpanded && children.length > 0) {
-        appendChildren(
-          out,
-          item.id,
-          children,
-          1,
-          colPrefix,
-          options.expandedIds,
-          options.expandedDoneGroupKeys,
-          options.showCompleted,
-          state,
-          index,
-          options.todayYmd,
-          options.nowLocalIso,
-        );
-      }
+  const narrowed = options.tasks !== undefined;
+  const flat = narrowed || Boolean(matchesTask);
+  const candidates: Task[] = [];
+  if (options.tasks) {
+    const seen = new Set<string>();
+    for (const item of options.tasks) {
+      const task = state.tasks[item.id];
+      if (!task || task.deletedAt !== null || seen.has(task.id)) continue;
+      seen.add(task.id);
+      if (!options.showCompleted && isTaskClosed(task.status)) continue;
+      if (!matchesTask || matchesTask(task)) candidates.push(task);
     }
-    return out;
-  };
+  } else if (options.dimension !== 'parent') {
+    for (const task of index.liveTasks) {
+      if (task.status === 'active' && (!matchesTask || matchesTask(task))) candidates.push(task);
+    }
+  }
+
+  function toRows(items: readonly Task[], colId: string): ProjectedRow[] {
+    if (!items.length) return [];
+    const sortField = options.dimension === 'parent'
+      ? getEffectiveSort(colId, state.tasks, options.sortField) : options.sortField;
+    const sorted = narrowed && options.showCompleted
+      ? sortFilteredTasks(state, index, items, sortField)
+      : sortUndoneSiblings(items, sortField, state.tasks, index);
+    return projectMappedRows(state, index, sorted, {
+      ...options, sortField, keyPrefix: `${keyPrefix}${colId}:`, flat,
+      rootId: options.dimension === 'parent' ? colId : undefined,
+    });
+  }
+
+  const byColumn = new Map<string, Task[]>();
+  if (options.dimension === 'priority' || options.dimension === 'due-bucket') {
+    const weekEnd = options.dimension === 'due-bucket' ? addDaysYmd(options.todayYmd, 6) : undefined;
+    for (const task of candidates) {
+      const id = options.dimension === 'priority'
+        ? resolveEffectivePriority(task.id, state.tasks, index.priorityMemo).value
+        : classifyDueBucket(resolveDue(task), options.todayYmd, options.nowLocalIso, weekEnd);
+      const list = byColumn.get(id);
+      if (list) list.push(task);
+      else byColumn.set(id, [task]);
+    }
+  }
 
   if (options.dimension === 'priority') {
     const columns: BoardColumn[] = PRIORITY_ORDER.map((prio) => {
-      const matched = candidates.filter((t) => resolveEffectivePriority(t.id, state.tasks).value === prio);
+      const matched = byColumn.get(prio) ?? [];
       return {
         id: prio,
         title: PRIORITY_COLUMN_LABELS[prio],
         priority: prio,
         count: matched.length,
-        rows: toRows(matched, prio, true),
+        rows: toRows(matched, prio),
         createDefaults: { status: 'active', priority: prio },
       };
     });
@@ -135,28 +136,29 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
 
   if (options.dimension === 'tag') {
     const allTags = listActiveTags(state.tags);
+    const byTag = groupTasksByTag(candidates);
     const filterSet =
       options.selectedTagIds && options.selectedTagIds.length > 0 ? new Set(options.selectedTagIds) : null;
     const shownTags = filterSet ? allTags.filter((t) => filterSet.has(t.id)) : allTags;
 
     const columns: BoardColumn[] = shownTags.map((tag) => {
-      const matched = candidates.filter((t) => t.tagIds.includes(tag.id));
+      const matched = byTag.get(tag.id) ?? [];
       return {
         id: tag.id,
         title: tag.name,
         accent: tag.color,
         count: matched.length,
-        rows: toRows(matched, tag.id, true),
+        rows: toRows(matched, tag.id),
         createDefaults: { status: 'active', tagIds: [tag.id] },
       };
     });
 
-    const untagged = candidates.filter((t) => t.tagIds.length === 0);
+    const untagged = byTag.get(null) ?? [];
     columns.push({
       id: UNTAGGED_COLUMN_ID,
       title: '未分类',
       count: untagged.length,
-      rows: toRows(untagged, UNTAGGED_COLUMN_ID, true),
+      rows: toRows(untagged, UNTAGGED_COLUMN_ID),
       createDefaults: { status: 'active' },
     });
     return { dimension: 'tag', missingParent: false, columns };
@@ -164,9 +166,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
 
   if (options.dimension === 'due-bucket') {
     const columns: BoardColumn[] = DUE_BUCKET_ORDER.map(({ id, title }) => {
-      const matched = candidates.filter(
-        (t) => classifyDueBucket(resolveDue(t), options.todayYmd, options.nowLocalIso) === id,
-      );
+      const matched = byColumn.get(id) ?? [];
       const createDefaults =
         id === 'overdue'
           ? { status: 'active' as const, dueAt: addDaysYmd(options.todayYmd, -1), dueHasTime: false }
@@ -182,7 +182,7 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
         title,
         bucket: id,
         count: matched.length,
-        rows: toRows(matched, id, true),
+        rows: toRows(matched, id),
         createDefaults,
       };
     });
@@ -199,30 +199,35 @@ export function projectBoardColumns(state: AppState, options: ProjectBoardOption
   }
   const columnParents = sortUndoneSiblings(
     (index.childrenByParent.get(parentId) ?? []).filter((t) =>
-      parentId === null ? t.status === 'active' : !isTaskClosed(t.status),
+      (parentId !== null || t.status !== 'inbox') &&
+      (!isTaskClosed(t.status) || index.undoneDescendantMemo.has(t.id)),
     ),
-    'manual',
+    getEffectiveSort(parentId, state.tasks, 'manual'),
     state.tasks,
+    index,
   );
-  const candidateSet = options.tasks !== undefined ? new Set(candidates.map((t) => t.id)) : null;
-  function collectBoardMatches(parent: string, matches: (task: Task) => boolean, out: Task[]): void {
-    for (const child of index.childrenByParent.get(parent) ?? []) {
-      if (candidateSet ? candidateSet.has(child.id) : !isTaskClosed(child.status) && matches(child)) {
-        out.push(child);
-      }
-      collectBoardMatches(child.id, matches, out);
-    }
-  }
+  const candidateSet = narrowed ? new Set(candidates.map((t) => t.id)) : null;
   const columns: BoardColumn[] = columnParents.map((colParent) => {
-    const children: Task[] = matchesTask ? [] : (index.childrenByParent.get(colParent.id) ?? []).filter(
-      (c) => !isTaskClosed(c.status) && (candidateSet === null || candidateSet.has(c.id)),
-    );
-    if (matchesTask) collectBoardMatches(colParent.id, matchesTask, children);
+    if (flat) {
+      const matches = collectDescendants(index, colParent.id, (task) => candidateSet
+        ? candidateSet.has(task.id) : !isTaskClosed(task.status) && matchesTask!(task));
+      return {
+        id: colParent.id, title: colParent.title, count: matches.length,
+        rows: toRows(matches, colParent.id), createDefaults: { parentId: colParent.id },
+      };
+    }
+    const children = index.childrenByParent.get(colParent.id) ?? [];
+    const rows: ProjectedRow[] = [];
+    let count = 0;
+    for (const child of children) if (!isTaskClosed(child.status)) count++;
+    appendChildren(rows, colParent.id, children, 0, `${keyPrefix}${colParent.id}:`, options.expandedIds,
+      options.expandedDoneGroupKeys, options.showCompleted, state, index, options.todayYmd, options.nowLocalIso,
+      undefined, options.sortField);
     return {
       id: colParent.id,
       title: colParent.title,
-      count: children.length,
-      rows: toRows(children, colParent.id, Boolean(matchesTask)),
+      count,
+      rows,
       createDefaults: { parentId: colParent.id },
     };
   });
@@ -245,16 +250,21 @@ export function applyBoardDrop(
 ): BoardDropResult {
   const task = state.tasks[drop.taskId];
   if (!task || task.deletedAt !== null) return { ok: false, reason: 'NOT_FOUND' };
+  if (isTaskClosed(task.status)) return { ok: false, reason: 'NO_OP' };
   if (drop.sourceColumnId === drop.targetColumnId) return { ok: false, reason: 'NO_OP' };
 
   if (drop.dimension === 'priority') {
     const targetPrio = drop.targetColumnId as EffectivePriority;
+    if (!PRIORITY_ORDER.includes(targetPrio)) return { ok: false, reason: 'NOT_FOUND' };
     // Dropping into 'none' writes explicit 'none' to block ancestor inheritance.
     const next = updateTask(state, task.id, { priority: targetPrio }, now, todayYmd);
     return { ok: true, state: next, label: `优先级已改为「${PRIORITY_COLUMN_LABELS[targetPrio]}」` };
   }
 
   if (drop.dimension === 'tag') {
+    if (drop.targetColumnId !== UNTAGGED_COLUMN_ID && state.tags[drop.targetColumnId]?.deletedAt !== null) {
+      return { ok: false, reason: 'NOT_FOUND' };
+    }
     const withoutSource =
       drop.sourceColumnId === UNTAGGED_COLUMN_ID
         ? [...task.tagIds]
@@ -265,7 +275,13 @@ export function applyBoardDrop(
         : withoutSource.includes(drop.targetColumnId)
           ? withoutSource
           : [...withoutSource, drop.targetColumnId];
+    if (nextTags.length === task.tagIds.length && nextTags.every((id, i) => id === task.tagIds[i])) {
+      return { ok: false, reason: 'NO_OP' };
+    }
     const next = updateTask(state, task.id, { tagIds: nextTags }, now, todayYmd);
+    if (drop.targetColumnId === UNTAGGED_COLUMN_ID && nextTags.length > 0) {
+      return { ok: true, state: next, label: '已移除来源标签，保留其他标签' };
+    }
     const colLabel =
       drop.targetColumnId === UNTAGGED_COLUMN_ID
         ? '未分类'
@@ -275,6 +291,7 @@ export function applyBoardDrop(
 
   if (drop.dimension === 'due-bucket') {
     const bucket = drop.targetColumnId as DueBucketId;
+    if (!DUE_BUCKET_ORDER.some((entry) => entry.id === bucket)) return { ok: false, reason: 'NOT_FOUND' };
     if (bucket === 'none') {
       // Silence schedule-to-due fallback without touching scheduledAt.
       const next = updateTask(state, task.id, { clearDue: true }, now, todayYmd);
@@ -290,7 +307,9 @@ export function applyBoardDrop(
       );
       return { ok: true, state: next, label: '截止日期已设为今天' };
     }
-    if (!drop.explicitDateYmd) {
+    const date = drop.explicitDateYmd;
+    if (!date || date.length !== 10 || !parseYmd(date) ||
+        classifyDueBucket({ value: date, hasTime: false, fromSchedule: false }, todayYmd, todayYmd) !== bucket) {
       const suggestedYmd =
         bucket === 'overdue'
           ? addDaysYmd(todayYmd, -1)
@@ -302,11 +321,11 @@ export function applyBoardDrop(
     const next = updateTask(
       state,
       task.id,
-      { dueAt: drop.explicitDateYmd, dueHasTime: false, clearDue: false },
+      { dueAt: date, dueHasTime: false, clearDue: false },
       now,
       todayYmd,
     );
-    return { ok: true, state: next, label: `截止日期已改为 ${drop.explicitDateYmd}` };
+    return { ok: true, state: next, label: `截止日期已改为 ${date}` };
   }
 
   const moved = moveTask(state, task.id, drop.targetColumnId, {}, now);

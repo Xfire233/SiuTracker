@@ -57,8 +57,10 @@ export const webCryptoPort: CryptoPort = {
         new Uint8Array(ciphertext),
       );
       return new Uint8Array(out);
-    } catch {
-      return null;
+    } catch (error) {
+      // An unavailable crypto backend is not evidence that a peer is corrupt.
+      if (error instanceof Error && error.name === 'OperationError') return null;
+      throw error;
     }
   },
 };

@@ -7,22 +7,23 @@
   import QuickAdd from './QuickAdd.svelte';
   import TreeList from './TreeList.svelte';
 
-  let currentItem = $derived(store.inboxQueue[0] ?? null);
+  let currentItem = $derived(store.inboxMode === 'process' ? store.inboxQueue[0] ?? null : null);
+  let sourceTitle = $state('');
   let editingTitle = $state('');
   let lastItemId = $state<string | null>(null);
 
   $effect(() => {
     const id = currentItem?.id ?? null;
-    if (id !== lastItemId) {
+    if (id !== lastItemId || (editingTitle === sourceTitle && (currentItem?.title ?? '') !== sourceTitle)) {
       lastItemId = id;
-      editingTitle = currentItem?.title ?? '';
+      sourceTitle = currentItem?.title ?? '';
+      editingTitle = sourceTitle;
     }
   });
 
   let directChildren = $derived(
     currentItem
-      ? Object.values(store.state.tasks)
-          .filter((t) => t.deletedAt === null && t.parentId === currentItem.id)
+      ? [...(store.treeIndex.childrenByParent.get(currentItem.id) ?? [])]
           .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
       : [],
   );
@@ -32,7 +33,7 @@
     for (const target of store.state.viewConfig.recentTargets) {
       if (target.kind === 'parent') {
         const p = store.state.tasks[target.id];
-        if (p && p.deletedAt === null && p.status !== 'inbox' && Boolean(p.isList || p.nonCompletable) && p.id !== currentItem?.id) {
+        if (p && p.deletedAt === null && p.status === 'active' && Boolean(p.isList || p.nonCompletable) && p.id !== currentItem?.id) {
           chips.push({ key: `p:${p.id}`, kind: 'parent', id: p.id, label: p.title });
         }
       } else {
@@ -49,7 +50,13 @@
   function commitTitle(): void {
     if (!currentItem) return;
     const trimmed = editingTitle.trim();
+    if (currentItem.id !== lastItemId || currentItem.title !== sourceTitle) {
+      editingTitle = currentItem.title;
+      sourceTitle = currentItem.title;
+      return;
+    }
     if (trimmed && trimmed !== currentItem.title) {
+      sourceTitle = trimmed;
       store.patchTask(currentItem.id, { title: trimmed }, '重命名');
     } else {
       editingTitle = currentItem.title;
@@ -89,11 +96,11 @@
     </div>
   {/if}
 {:else if currentItem}
-  {@const prio = resolveEffectivePriority(currentItem.id, store.state.tasks)}
+  {@const prio = resolveEffectivePriority(currentItem.id, store.state.tasks, store.treeIndex.priorityMemo)}
   {@const due = resolveDue(currentItem)}
   <div class="triage-shell">
     <div class="triage-progress">
-      <span>剩余 {store.inboxQueue.length} 条待整理</span>
+      <span role="status">{store.taskDisplayMatches ? '符合筛选 · ' : ''}剩余 {store.inboxQueue.length} 条待整理</span>
       <m3e-button variant="text" size="extra-small" onclick={() => store.setInboxMode('list')}>
         返回列表
       </m3e-button>
@@ -135,20 +142,24 @@
             {prio.value === 'none' ? '优先级' : EFFECTIVE_PRIORITY_META[prio.value].label}
           </m3e-assist-chip>
 
+          {#if !currentItem.nonCompletable}
           <m3e-assist-chip onclick={() => (store.dueDialogTaskId = currentItem.id)}>
             <Icon slot="icon" name="event" size={16} />
             {due ? formatDueLabel(due, store.todayYmd) : '截止日期'}
           </m3e-assist-chip>
+          {/if}
 
           <m3e-assist-chip onclick={() => (store.tagDialogTaskId = currentItem.id)}>
             <Icon slot="icon" name="label" size={16} />
             {currentItem.tagIds.length > 0 ? `标签 (${currentItem.tagIds.length})` : '标签'}
           </m3e-assist-chip>
 
+          {#if !currentItem.nonCompletable}
           <m3e-assist-chip onclick={() => store.toggleFocus(currentItem.id)}>
             <Icon slot="icon" name={currentItem.isFocused ? 'star' : 'starOutline'} size={16} />
             {currentItem.isFocused ? '已设焦点' : '今日焦点'}
           </m3e-assist-chip>
+          {/if}
 
           <m3e-assist-chip onclick={() => (store.detailTaskId = currentItem.id)}>
             <Icon slot="icon" name="notes" size={16} />
@@ -195,10 +206,12 @@
             放进清单
           </m3e-button>
 
+          {#if !currentItem.nonCompletable}
           <m3e-button variant="outlined" size="small" onclick={() => store.toggleDone(currentItem.id)}>
             <Icon slot="icon" name="check" size={18} />
             已完成
           </m3e-button>
+          {/if}
 
           <m3e-button variant="text" size="small" onclick={() => store.skipInboxTask(currentItem.id)}>
             <Icon slot="icon" name="skipNext" size={18} />
@@ -216,7 +229,16 @@
 {:else}
   <div class="empty-state">
     <Icon name="check" size={34} />
-    <p class="empty-title">全部整理完成</p>
+    {#if store.inboxSkippedIds.length > 0}
+      <p class="empty-title">本轮整理结束</p>
+      <p class="empty-hint">跳过的待办仍在收集箱。</p>
+      <m3e-button variant="tonal" size="small" onclick={() => store.setInboxMode('process')}>
+        继续整理
+      </m3e-button>
+    {:else}
+      <p class="empty-title">{store.taskDisplayMatches ? '筛选结果已整理完' : '全部整理完成'}</p>
+    {/if}
+    <m3e-button variant="text" size="small" onclick={() => store.setInboxMode('list')}>返回收集箱</m3e-button>
     <m3e-button variant="tonal" size="small" onclick={() => store.navigate('tasks')}>
       回到待办
     </m3e-button>

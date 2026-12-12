@@ -3,7 +3,7 @@ import type { ResolvedDue, Task } from './types';
 export const pad2 = (n: number): string => String(n).padStart(2, '0');
 
 export function formatLocalYmd(date: Date): string {
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  return buildYmd(date.getFullYear(), date.getMonth() + 1, date.getDate());
 }
 
 export function formatLocalIso(date: Date): string {
@@ -11,7 +11,7 @@ export function formatLocalIso(date: Date): string {
 }
 
 export function parseYmd(ymd: string): { year: number; month: number; day: number } | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.slice(0, 10));
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?=$|T)/.exec(ymd);
   if (!m) return null;
   const year = Number(m[1]);
   const month = Number(m[2]);
@@ -27,22 +27,30 @@ export function buildYmd(year: number, month: number, day: number): string {
 }
 
 export function daysInMonth(year: number, month: number): number {
-  return new Date(year, month, 0).getDate();
+  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+// Calendar arithmetic only: no local midnight gaps or Date's 1900 offset for years 00–99.
+function calendarDate(year: number, month: number, day: number): Date {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date;
 }
 
 export function addDaysYmd(baseYmd: string, deltaDays: number): string {
   const parts = parseYmd(baseYmd);
   if (!parts) return baseYmd.slice(0, 10);
-  const d = new Date(parts.year, parts.month - 1, parts.day + deltaDays);
-  return formatLocalYmd(d);
+  const d = calendarDate(parts.year, parts.month, parts.day + deltaDays);
+  return buildYmd(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
 }
 
 export function diffDaysYmd(fromYmd: string, toYmd: string): number {
   const a = parseYmd(fromYmd);
   const b = parseYmd(toYmd);
   if (!a || !b) return 0;
-  const utcA = Date.UTC(a.year, a.month - 1, a.day);
-  const utcB = Date.UTC(b.year, b.month - 1, b.day);
+  const utcA = calendarDate(a.year, a.month, a.day).getTime();
+  const utcB = calendarDate(b.year, b.month, b.day).getTime();
   return Math.round((utcB - utcA) / 86_400_000);
 }
 
@@ -50,7 +58,7 @@ export function diffDaysYmd(fromYmd: string, toYmd: string): number {
 export function weekdayOfYmd(ymd: string): number {
   const p = parseYmd(ymd);
   if (!p) return 0;
-  return new Date(p.year, p.month - 1, p.day).getDay();
+  return calendarDate(p.year, p.month, p.day).getUTCDay();
 }
 
 /** Monday-start week anchor YYYY-MM-DD containing `ymd`. */
@@ -63,7 +71,7 @@ export function startOfWeekYmd(ymd: string): string {
 export function extractTimeHm(value: string | null, hasTime: boolean): string | null {
   if (!value || !hasTime || value.length < 16) return null;
   const hm = value.slice(11, 16);
-  return /^\d{2}:\d{2}$/.test(hm) ? hm : null;
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(hm) ? hm : null;
 }
 
 export function combineDateAndTime(ymd: string, timeHm: string | null): string {
@@ -75,7 +83,9 @@ export function addMinutesToLocalIso(startIso: string, minutes: number): string 
   if (!parts) return startIso;
   const hm = extractTimeHm(startIso, startIso.length >= 16) ?? '00:00';
   const [h, min] = hm.split(':').map(Number);
-  const d = new Date(parts.year, parts.month - 1, parts.day, h!, min! + minutes, 0, 0);
+  const d = new Date(0);
+  d.setFullYear(parts.year, parts.month - 1, parts.day);
+  d.setHours(h!, min! + minutes, 0, 0);
   return `${formatLocalYmd(d)}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
@@ -107,7 +117,7 @@ function dueSortKey(due: ResolvedDue): string {
   if (!due.hasTime) {
     return `${due.value.slice(0, 10)}T23:59:59.999`;
   }
-  return due.value.length === 16 ? `${due.value}:00.000` : due.value;
+  return due.value.length === 16 ? `${due.value}:00` : due.value;
 }
 
 export function compareDue(a: ResolvedDue | null, b: ResolvedDue | null): number {

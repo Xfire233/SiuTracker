@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   advanceDateByRule,
+  applyUndo,
+  completeAllChildren,
   countTasksByStatus,
   createDefaultFuzzyTimes,
   createEmptyState,
   createTag,
   createTask,
+  createUndoEntry,
   parseSnapshotToState,
   deferTasks,
   exportSnapshot,
@@ -24,6 +27,7 @@ import {
   parseQuickCapture,
   purgeExpiredTrash,
   resolveIcsTimeZone,
+  restoreTask,
   setTaskAbandoned,
   softDeleteTask,
   toggleTaskDone,
@@ -142,6 +146,76 @@ describe('advanced recurrence (yearly, nth weekday, end limits, lunar, CN 2026-2
     expect(r2.repeatedNextDate).toBeNull();
     expect(r2.recurrenceEnded).toBe(true);
     expect(r2.state.tasks[task!.id]!.status).toBe('done');
+    const reopened = toggleTaskDone(r2.state, task!.id, NOW, '2026-12-12');
+    expect(reopened.state.tasks[task!.id]!.recurrence!.completedCount).toBe(1);
+    const redone = toggleTaskDone(reopened.state, task!.id, NOW, '2026-12-12');
+    expect(redone.state.tasks[task!.id]!.recurrence!.completedCount).toBe(2);
+    const stopped = toggleTaskDone(redone.state, task!.id, NOW, TODAY, { stopRecurrence: true });
+    expect(stopped.state.tasks[task!.id]).toMatchObject({ status: 'done', recurrence: null });
+  });
+
+  it('anchors monthly completion intervals on the actual completion and preserves wall-time spans', () => {
+    const created = createTask(createEmptyState(), {
+      title: 'Service', status: 'active', scheduledAt: '2026-01-31T10:00', scheduledHasTime: true,
+      scheduledEndAt: '2026-02-01T11:00', dueAt: '2026-02-02',
+      recurrence: { freq: 'monthly', interval: 1, anchorDay: 31, basis: 'completion', resetChildrenOnRepeat: false },
+    }, NOW, TODAY, idGen());
+    const advanced = toggleTaskDone(created.state, created.task!.id, NOW, '2026-02-05');
+    expect(advanced.state.tasks[created.task!.id]).toMatchObject({
+      scheduledAt: '2026-03-05T10:00', scheduledEndAt: '2026-03-06T11:00', dueAt: '2026-03-07',
+    });
+  });
+
+  it('keeps the next monthly slot after an excluded month-end rolls into the following month', () => {
+    const created = createTask(createEmptyState(), {
+      title: 'Month end', dueAt: '2026-09-30',
+      recurrence: {
+        freq: 'monthly', interval: 1, anchorDay: 31, basis: 'scheduled', skipWeekdays: [6, 0],
+        resetChildrenOnRepeat: false, endDate: '2026-11-30',
+      },
+    }, NOW, TODAY, idGen());
+    const key = created.task!.id;
+    const first = toggleTaskDone(created.state, key, NOW, TODAY);
+    expect(first.repeatedNextDate).toBe('2026-11-02');
+    const second = toggleTaskDone(first.state, key, NOW, TODAY);
+    expect(second.repeatedNextDate).toBe('2026-11-30');
+    const last = toggleTaskDone(second.state, key, NOW, TODAY);
+    expect(last.recurrenceEnded).toBe(true);
+    expect(last.state.tasks[key]).toMatchObject({ dueAt: '2026-11-30', status: 'done' });
+  });
+
+  it('does not silently schedule an excluded weekday years in the future when no slot is possible', () => {
+    const created = createTask(createEmptyState(), {
+      title: 'No available slot', scheduledAt: TODAY,
+      recurrence: {
+        freq: 'weekly', interval: 1, weekdays: [5], skipWeekdays: [5], basis: 'scheduled', resetChildrenOnRepeat: false,
+      },
+    }, NOW, TODAY, idGen());
+    const result = toggleTaskDone(created.state, created.task!.id, NOW, TODAY);
+    expect(result.repeatedNextDate).toBeNull();
+    expect(result.state.tasks[created.task!.id]).toMatchObject({ status: 'done', scheduledAt: TODAY });
+  });
+
+  it('advances each recurring child once, resets its checklist and reverses the whole operation together', () => {
+    const id = idGen();
+    const root = createTask(createEmptyState(), { title: 'Parent', status: 'active' }, NOW, TODAY, id);
+    const recurring = createTask(root.state, {
+      title: 'Daily', parentId: root.task!.id, dueAt: TODAY,
+      recurrence: { freq: 'daily', interval: 1, basis: 'scheduled', resetChildrenOnRepeat: true },
+    }, NOW, TODAY, id);
+    const leaf = createTask(recurring.state, { title: 'Check', status: 'done', parentId: recurring.task!.id }, NOW, TODAY, id);
+    const abandoned = createTask(leaf.state, { title: 'Dropped', status: 'abandoned', parentId: recurring.task!.id }, NOW, TODAY, id);
+    const all = completeAllChildren(abandoned.state, root.task!.id, NOW);
+    expect(all.tasks[recurring.task!.id]).toMatchObject({ status: 'active', dueAt: '2026-12-12', recurrence: { completedCount: 1 } });
+    expect(all.tasks[leaf.task!.id]).toMatchObject({ status: 'active', completedAt: null });
+    expect(all.tasks[abandoned.task!.id]).toBe(abandoned.task);
+    const undo = createUndoEntry('All', abandoned.state, all, id)!;
+    const undone = applyUndo(all, undo, NOW);
+    expect(undone.ok).toBe(true);
+    if (!undone.ok) return;
+    expect(undone.state.tasks[recurring.task!.id]!.dueAt).toBe(TODAY);
+    expect(undone.state.tasks[recurring.task!.id]!.recurrence?.completedCount).toBeUndefined();
+    expect(undone.state.tasks[leaf.task!.id]).toMatchObject({ status: 'done', completedAt: NOW });
   });
 });
 
@@ -369,6 +443,11 @@ describe('abandoned status, deferTasks, purgeExpiredTrash, and task subtree temp
     expect(deferred.state.tasks[t1.task!.id]!.dueAt).toBe('2026-12-15');
     expect(deferred.state.tasks[t2.task!.id]!.dueAt).toBe('2026-12-13');
 
+    const monday = deferTasks(s, [t1.task!.id], { kind: 'next-monday' }, NOW, TODAY);
+    expect(monday.state.tasks[t1.task!.id]).toMatchObject({
+      scheduledAt: '2026-12-14T08:00', scheduledEndAt: '2026-12-16T18:00', dueAt: '2026-12-16',
+    });
+
     const oldDel = softDeleteTask(s, t1.task!.id, '2026-10-01T00:00:00.000Z');
     const mixedDel = softDeleteTask(oldDel, t2.task!.id, '2026-12-05T00:00:00.000Z');
     const kept = purgeExpiredTrash(mixedDel, NOW, 0);
@@ -377,6 +456,25 @@ describe('abandoned status, deferTasks, purgeExpiredTrash, and task subtree temp
     expect(purged.purgedCount).toBe(1);
     expect(purged.state.tasks[t1.task!.id]).toBeUndefined();
     expect(purged.state.tasks[t2.task!.id]).toBeDefined();
+  });
+
+  it('purges by each record’s own timestamp, keeping newer and malformed entries restorable', () => {
+    const id = idGen();
+    const parent = createTask(createEmptyState(), { title: 'Older' }, NOW, TODAY, id);
+    const newer = createTask(parent.state, { title: 'Newer', parentId: parent.task!.id }, NOW, TODAY, id);
+    const invalid = createTask(newer.state, { title: 'Invalid stamp', parentId: parent.task!.id }, NOW, TODAY, id);
+    const mixed = softDeleteTask(
+      softDeleteTask(softDeleteTask(invalid.state, newer.task!.id, NOW), invalid.task!.id, '2026-02-31T01:00:00.000Z'),
+      parent.task!.id, '2026-10-01T00:00:00.000Z',
+    );
+    const result = purgeExpiredTrash(mixed, NOW, 30);
+    expect(result.purgedCount).toBe(1);
+    expect(result.state.tasks[parent.task!.id]).toBeUndefined();
+    expect(result.state.tasks[invalid.task!.id]!.parentId).toBeNull();
+    expect(result.state.tasks[newer.task!.id]).toMatchObject({ parentId: null, deletedAt: NOW });
+    expect(restoreTask(result.state, newer.task!.id, NOW).tasks[newer.task!.id]).toMatchObject({
+      parentId: null, deletedAt: null, title: 'Newer',
+    });
   });
 
   it('extracts and instantiates a subtree template stripping deleted tags and completedCount', () => {

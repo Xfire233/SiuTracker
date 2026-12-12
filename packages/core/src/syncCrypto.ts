@@ -119,6 +119,8 @@ export function base64Decode(raw: string): Uint8Array | null {
     const v1 = c1 < 128 ? B64_LOOKUP[c1]! : -1;
     const v2 = c2 === 61 ? 0 : c2 < 128 ? B64_LOOKUP[c2]! : -1;
     const v3 = c3 === 61 ? 0 : c3 < 128 ? B64_LOOKUP[c3]! : -1;
+    if ((c2 === 61 || c3 === 61) && i + 4 !== cleaned.length) return null;
+    if (c2 === 61 ? c3 !== 61 || (v1 & 15) !== 0 : c3 === 61 && (v2 & 3) !== 0) return null;
     if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
     const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
     if (pos < byteLen) out[pos++] = (triple >> 16) & 0xff;
@@ -255,10 +257,14 @@ export function parseVaultManifest(rawText: string): { ok: true; manifest: Vault
     typeof enc.iterations === 'number' &&
     Number.isInteger(enc.iterations) &&
     enc.iterations >= 10_000 &&
+    enc.iterations <= 10_000_000 &&
     typeof enc.saltB64 === 'string' &&
     isPlainObject(enc.keyCheck) &&
     typeof enc.keyCheck.ivB64 === 'string' &&
-    typeof enc.keyCheck.ciphertextB64 === 'string'
+    typeof enc.keyCheck.ciphertextB64 === 'string' &&
+    base64Decode(enc.saltB64)?.length === 16 &&
+    base64Decode(enc.keyCheck.ivB64)?.length === 12 &&
+    base64Decode(enc.keyCheck.ciphertextB64)?.length === keyCheckPlaintext(parsed.vaultId).length + 16
   ) {
     return {
       ok: true,
@@ -301,6 +307,20 @@ async function checkKeyAgainstManifest(
   return utf8Decode(plain) === `siutracker-vault-v1:${manifest.vaultId}`;
 }
 
+/** Also verify the key for empty vaults and cached peers, where no envelope is opened. */
+export async function verifyVaultKey(
+  manifest: VaultManifest,
+  key: SymmetricKeyHandle | null,
+  crypto: CryptoPort,
+): Promise<SyncError | null> {
+  if (manifest.encryption.mode === 'none') return null;
+  if (!key) return { ok: false, code: 'PASSPHRASE_REQUIRED', message: '仓库已加密，请先输入口令解锁。' };
+  if (!(await checkKeyAgainstManifest(manifest, key, crypto))) {
+    return { ok: false, code: 'WRONG_PASSPHRASE', message: '加密密钥与仓库不匹配，请重新解锁。' };
+  }
+  return null;
+}
+
 export async function unlockVaultWithPassphrase(
   manifest: VaultManifest,
   passphrase: string,
@@ -341,11 +361,15 @@ export async function unlockVaultWithRawKey(
   return { ok: true, key };
 }
 
+function validRecordId(id: string): boolean {
+  return !!id && !Object.hasOwn(Object.prototype, id);
+}
+
 function parseHlcRecord(raw: unknown): Record<string, HlcString> | null {
   if (!isPlainObject(raw)) return null;
   const out: Record<string, HlcString> = {};
   for (const [k, v] of Object.entries(raw)) {
-    if (!isValidHlc(v)) return null;
+    if (!validRecordId(k) || !isValidHlc(v)) return null;
     out[k] = v;
   }
   return out;
@@ -359,7 +383,7 @@ function parseFieldClocksMap<G extends string>(
   const allowedSet = new Set<string>(allowed);
   const out: Record<string, Partial<Record<G, HlcString>>> = {};
   for (const [entityId, entry] of Object.entries(raw)) {
-    if (!isPlainObject(entry)) return null;
+    if (!validRecordId(entityId) || !isPlainObject(entry)) return null;
     const inner: Partial<Record<G, HlcString>> = {};
     for (const [group, clock] of Object.entries(entry)) {
       if (!allowedSet.has(group)) continue;
@@ -395,21 +419,33 @@ function validateDevicePayload(raw: unknown, expectedDeviceId: string): { ok: tr
   if (typeof raw.hlc !== 'string' || (raw.hlc !== '' && !isValidHlc(raw.hlc))) {
     return fail(`设备 ${expectedDeviceId} 快照逻辑时钟无效。`);
   }
+  if (typeof raw.syncedAt !== 'string' || !Number.isFinite(Date.parse(raw.syncedAt))) {
+    return fail(`设备 ${expectedDeviceId} 快照同步时间无效。`);
+  }
+  if (!isPlainObject(raw.viewConfig)) return fail(`设备 ${expectedDeviceId} 快照缺少界面配置。`);
   const vectorClock = parseHlcRecord(raw.vectorClock);
   if (!vectorClock) return fail(`设备 ${expectedDeviceId} 快照 vectorClock 无效。`);
   if (!Array.isArray(raw.tasks) || !Array.isArray(raw.tags)) {
     return fail(`设备 ${expectedDeviceId} 快照缺少 tasks/tags 数组。`);
   }
   const tasks: Task[] = [];
+  const taskIds = new Set<string>();
   for (const item of raw.tasks) {
     const clean = sanitizeTask(item);
-    if (!clean) return fail(`设备 ${expectedDeviceId} 快照包含损坏的待办条目。`);
+    if (!clean || !validRecordId(clean.id) || taskIds.has(clean.id) || (clean.parentId && !validRecordId(clean.parentId))) {
+      return fail(`设备 ${expectedDeviceId} 快照包含损坏或重复的待办条目。`);
+    }
+    taskIds.add(clean.id);
     tasks.push(clean);
   }
   const tags: Tag[] = [];
+  const tagIds = new Set<string>();
   for (const item of raw.tags) {
     const clean = sanitizeTag(item);
-    if (!clean) return fail(`设备 ${expectedDeviceId} 快照包含损坏的标签条目。`);
+    if (!clean || !validRecordId(clean.id) || tagIds.has(clean.id)) {
+      return fail(`设备 ${expectedDeviceId} 快照包含损坏或重复的标签条目。`);
+    }
+    tagIds.add(clean.id);
     tags.push(clean);
   }
   const taskClocks = parseFieldClocksMap<TaskFieldGroup>(raw.taskClocks, TASK_FIELD_GROUPS);
@@ -443,7 +479,7 @@ function validateDevicePayload(raw: unknown, expectedDeviceId: string): { ok: tr
       deviceLabel: typeof raw.deviceLabel === 'string' && raw.deviceLabel.trim() ? raw.deviceLabel.trim() : expectedDeviceId,
       hlc: raw.hlc,
       vectorClock,
-      syncedAt: typeof raw.syncedAt === 'string' ? raw.syncedAt : '',
+      syncedAt: raw.syncedAt,
       tasks,
       tags,
       viewConfig: normalizeViewConfig(raw.viewConfig),
@@ -549,7 +585,8 @@ export async function openDeviceEnvelope(input: {
   }
 
   if (input.manifest.encryption.mode === 'aes-gcm-v1') {
-    if (parsed.cipher !== 'aes-256-gcm' || typeof parsed.ivB64 !== 'string' || typeof parsed.ciphertextB64 !== 'string') {
+    if ('payload' in parsed || 'sha256' in parsed || parsed.cipher !== 'aes-256-gcm' ||
+        typeof parsed.ivB64 !== 'string' || typeof parsed.ciphertextB64 !== 'string') {
       return {
         ok: false,
         code: 'ENCRYPTION_MISMATCH',
@@ -562,7 +599,7 @@ export async function openDeviceEnvelope(input: {
     }
     const iv = base64Decode(parsed.ivB64);
     const cipher = base64Decode(parsed.ciphertextB64);
-    if (!iv || !cipher) {
+    if (!iv || iv.length !== 12 || !cipher || cipher.length < 16) {
       return { ok: false, code: 'DECRYPT_FAILED', peerDeviceId, message: `设备 ${peerDeviceId} 的密文编码损坏。` };
     }
     const plainBytes = await input.crypto.decryptAesGcm(
@@ -588,7 +625,7 @@ export async function openDeviceEnvelope(input: {
     return validateDevicePayload(payloadRaw, peerDeviceId);
   }
 
-  if ('cipher' in parsed) {
+  if ('cipher' in parsed || 'ciphertextB64' in parsed || 'ivB64' in parsed) {
     return {
       ok: false,
       code: 'ENCRYPTION_MISMATCH',

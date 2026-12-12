@@ -67,6 +67,7 @@ SiuTracker/
 - `nav.desktop` 与 `nav.mobile`：独立槽位数组，元素为判别联合 `NavEntryRef`（`builtin-view` | `action` | `custom-page` | `tag` | `task` | `persistent-menu`）；校验器强制两端各有唯一不可删 `persistent-menu`。
 - `menu`：两级分组结构，固定保留不可删的「编辑导航 / 菜单」与「恢复默认」系统入口。
 - `customPages[]`：`id`、`title`、`icon`、`sections[]`（`source`、`filter`、`presentation`、`sort`、`rowDisplayOverride`）。
+- 自定义时段、模板、隐藏空列与回收站清理周期随配置同步。日历订阅地址可能包含私密访问令牌，不进入 WebDAV 设备快照。
 
 ### 3.4 仅存本机的数据（禁止同步、普通导出与日志）
 - `deviceId`、WebDAV 凭据、可选 E2EE 派生缓存、所有 LLM API Key（Web 端允许本机浏览器存储并首次提示风险，另提供「仅本次会话」开关；Android 存系统安全存储）。
@@ -78,6 +79,7 @@ SiuTracker/
 ## 4. 关键平台与性能约束
 
 - **性能与低常驻消耗（全阶段）**：
+  - 本机保存以最近一次成功写入的快照为基准；待办、标签变更、显示设置、同步进度与原生操作回执在同一事务提交。其他窗口已提交更新时阻止旧快照覆盖；存储失败不确认原生队列、不发布未保存的修改。
   - 严格事件驱动，禁止常驻 `setInterval` 轮询；跨日 `Carried-over Focus` 仅注册指向当地次日 `00:00` 的单次定时器并监听 `visibilitychange`。
   - 折叠子树不挂载 DOM；`@m3e/web` 一律按组件子路径 ESM 导入（禁止全量 barrel import）。
   - 轻量指标以同一 Vite 生产构建下的默认首页实际压缩传输量与实机/浏览器交互响应为准，不拿 npm 解包体积代替。

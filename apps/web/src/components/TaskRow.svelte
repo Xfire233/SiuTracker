@@ -1,4 +1,8 @@
 <script module lang="ts">
+  import { MediaQuery } from 'svelte/reactivity';
+
+  const coarsePointer = new MediaQuery('(pointer: coarse)');
+
   interface ScrollTracker {
     lastScrollAt: number;
     count: number;
@@ -84,7 +88,7 @@
   let editInput = $state<HTMLInputElement | null>(null);
   let rowEl = $state<HTMLElement | null>(null);
   let shellEl = $state<HTMLElement | null>(null);
-  let isCoarsePointer = $state(false);
+  let isCoarsePointer = $derived(coarsePointer.current);
 
   let swipeX = $state(0);
   let isSwiping = $state(false);
@@ -105,6 +109,9 @@
   let mouseLongPressTimer: number | null = null;
   let cancelHoldFn: (() => void) | null = null;
   let scrollElRef: HTMLElement | null = null;
+  let dragFrame: number | null = null;
+  let dragX = 0;
+  let dragY = 0;
   let display = $derived(resolveEffectiveRowDisplay(store.rowDisplay, rowDisplayOverride));
   let isEditing = $derived(store.editingRowKey === row.rowKey);
   let isActive = $derived(store.outlineMode && store.activeRowKey === row.rowKey);
@@ -150,17 +157,6 @@
   let rightTrayWidth = $derived(rightCount * 62);
 
   $effect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(pointer: coarse)');
-    isCoarsePointer = mq.matches;
-    const onChange = (ev: MediaQueryListEvent) => {
-      isCoarsePointer = ev.matches;
-    };
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  });
-
-  $effect(() => {
     if (isEditing) {
       draftTitle = row.task.title;
       queueMicrotask(() => {
@@ -177,7 +173,7 @@
   });
 
   $effect(() => {
-    const el = shellEl ?? rowEl;
+    const el = shellEl;
     if (!el) {
       scrollElRef = null;
       return;
@@ -185,18 +181,17 @@
     const scrollEl = el.closest('.scroll-body') as HTMLElement | null;
     scrollElRef = scrollEl;
     const releaseScrollTracker = scrollEl ? acquireScrollTracker(scrollEl) : null;
-    const onTouchMove = (e: TouchEvent) => {
-      if (pointerMode === 'hold' || pointerMode === 'drag' || pointerMode === 'swipe') {
-        if (e.cancelable) e.preventDefault();
-      }
-    };
-    el.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
     return () => {
-      el.removeEventListener('touchmove', onTouchMove, true);
       releaseScrollTracker?.();
       if (scrollElRef === scrollEl) scrollElRef = null;
     };
   });
+
+  // Let vertical scrolling stay on the compositor. Block scrolling only while
+  // a long press actually owns the gesture; horizontal swipes use touch-action.
+  function blockHeldScroll(e: TouchEvent): void {
+    if (e.cancelable) e.preventDefault();
+  }
 
   function clearTimers(): void {
     if (longPressTimer !== null) {
@@ -211,6 +206,11 @@
 
   function resetPointerState(): void {
     clearTimers();
+    if (pointerMode === 'hold' || pointerMode === 'drag') {
+      document.removeEventListener('touchmove', blockHeldScroll, true);
+    }
+    if (dragFrame !== null) cancelAnimationFrame(dragFrame);
+    dragFrame = null;
     if (cancelHoldFn && activeCancelHold === cancelHoldFn) {
       activeCancelHold = null;
     }
@@ -286,7 +286,7 @@
     if (wantDone !== isDone) {
       store.toggleDone(row.task.id);
       // Recurring tasks advance in place and remain active; snap checkbox back visually.
-      if (row.task.recurrence !== null && wantDone) {
+      if (wantDone && store.getTaskById(row.task.id)?.status !== 'done') {
         queueMicrotask(() => {
           target.checked = false;
         });
@@ -333,8 +333,18 @@
     }
   }
 
+  function queuePointerDropTarget(e: PointerEvent): void {
+    dragX = e.clientX;
+    dragY = e.clientY;
+    if (dragFrame !== null) return;
+    dragFrame = requestAnimationFrame(() => {
+      dragFrame = null;
+      updatePointerDropTarget(dragX, dragY);
+    });
+  }
+
   function updatePointerDropTarget(clientX: number, clientY: number): void {
-    const scrollBody = rowEl?.closest('.scroll-body') as HTMLElement | null;
+    const scrollBody = scrollElRef;
     if (scrollBody) {
       const bodyRect = scrollBody.getBoundingClientRect();
       const edge = 56;
@@ -377,12 +387,9 @@
     const targetIsList = targetEl.dataset.isList === 'true';
     const rect = targetEl.getBoundingClientRect();
     const ratio = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
-    store.dropTarget = {
-      rowKey: targetRowKey,
-      taskId: targetTaskId,
-      position: computeDropPosition(ratio, targetIsList),
-      context,
-    };
+    const position = computeDropPosition(ratio, targetIsList);
+    if (store.dropTarget?.rowKey === targetRowKey && store.dropTarget.position === position) return;
+    store.dropTarget = { rowKey: targetRowKey, taskId: targetTaskId, position, context };
   }
 
   function handleDragStart(e: DragEvent): void {
@@ -430,7 +437,7 @@
     if (activePointerId === null && gripPointerId === null) suppressClickUntil = 0;
     // Pointer events from m3e's shadow DOM are retargeted to the checkbox host.
     const target = e.target instanceof Element ? e.target : null;
-    const onControl = Boolean(target?.closest('button, m3e-icon-button, m3e-checkbox, input, a, .row-drag-handle'));
+    const onControl = Boolean(target?.closest('button:not(.row-title), m3e-icon-button, m3e-checkbox, input, a, .row-drag-handle'));
 
     if (e.pointerType === 'mouse') {
       if (onControl) return;
@@ -495,6 +502,7 @@
           Math.abs(currentScrollTop - scrollTopAtDown) <= 2
         ) {
           pointerMode = 'hold';
+          document.addEventListener('touchmove', blockHeldScroll, { capture: true, passive: false });
           isHoldArmed = true;
           suppressClickUntil = Date.now() + 500;
           hadSelectionBeforeHold = store.selectionMode;
@@ -540,7 +548,7 @@
         pointerMode = 'swipe';
         isSwiping = true;
         store.activeSwipeRowKey = row.rowKey;
-        shellEl?.setPointerCapture(e.pointerId);
+        if (shellEl?.isConnected) shellEl.setPointerCapture(e.pointerId);
         swipeX = Math.max(-rightTrayWidth, Math.min(leftTrayWidth, swipeBaseX + dx));
         return;
       }
@@ -572,14 +580,14 @@
         store.draggingTaskId = row.task.id;
         store.draggingContext = context;
         store.draggingBoardColId = null;
-        updatePointerDropTarget(e.clientX, e.clientY);
+        queuePointerDropTarget(e);
       }
       return;
     }
 
     if (pointerMode === 'drag') {
       if (e.cancelable) e.preventDefault();
-      updatePointerDropTarget(e.clientX, e.clientY);
+      queuePointerDropTarget(e);
     }
   }
 
@@ -597,6 +605,7 @@
 
     const mode = pointerMode;
     const baseX = swipeBaseX;
+    if (mode === 'drag') updatePointerDropTarget(e.clientX, e.clientY);
     resetPointerState();
     if (mode === 'hold' || mode === 'scroll') {
       suppressClickUntil = Date.now() + 450;
@@ -646,21 +655,22 @@
     store.draggingTaskId = row.task.id;
     store.draggingContext = context;
     store.draggingBoardColId = null;
-    updatePointerDropTarget(e.clientX, e.clientY);
+    queuePointerDropTarget(e);
   }
 
   function handleGripPointerMove(e: PointerEvent): void {
     if (e.pointerId !== gripPointerId) return;
     e.stopPropagation();
     if (e.cancelable) e.preventDefault();
-    updatePointerDropTarget(e.clientX, e.clientY);
+    queuePointerDropTarget(e);
   }
 
   function handleGripPointerUp(e: PointerEvent): void {
     if (e.pointerId !== gripPointerId) return;
     e.stopPropagation();
     gripPointerId = null;
-    pointerMode = 'idle';
+    updatePointerDropTarget(e.clientX, e.clientY);
+    resetPointerState();
     suppressClickUntil = Date.now() + 350;
     const gripEl = e.currentTarget as HTMLElement;
     try {
@@ -677,7 +687,7 @@
     if (e.pointerId !== gripPointerId) return;
     e.stopPropagation();
     gripPointerId = null;
-    pointerMode = 'idle';
+    resetPointerState();
     const gripEl = e.currentTarget as HTMLElement;
     try {
       if (gripEl.hasPointerCapture?.(e.pointerId)) {
@@ -771,7 +781,7 @@
             store.toggleExpand(expandKey);
           }}
         >
-          <Icon name={row.isExpanded ? 'expandMore' : 'chevronRight'} size={18} />
+          <Icon name="chevronRight" class="disclosure-icon" size={18} />
         </m3e-icon-button>
       {/if}
     </span>
@@ -792,11 +802,13 @@
           ? row.isExpanded
             ? `折叠清单 ${row.task.title}`
             : `展开清单 ${row.task.title}`
-          : `持久清单 ${row.task.title}`}
-        title="持久清单（不可完成）"
+          : '查看清单 ' + row.task.title}
+        aria-expanded={row.hasChildren ? row.isExpanded : undefined}
+        title={row.hasChildren ? '展开或折叠清单' : '查看清单'}
         onclick={(e) => {
           e.stopPropagation();
           if (row.hasChildren) store.toggleExpand(expandKey);
+          else store.detailTaskId = row.task.id;
         }}
       >
         <Icon name={row.isExpanded ? 'folderOpen' : 'folder'} size={18} />
@@ -854,7 +866,17 @@
             }}
           />
         {:else}
-          <span class="row-title">{row.task.title}</span>
+          <button
+            type="button"
+            class="row-title"
+            aria-label={(store.selectionMode ? '切换选择 ' : '查看详情 ') + row.task.title}
+            onkeydown={(event) => {
+              if (event.key === 'F2' && !store.selectionMode) {
+                event.preventDefault();
+                store.editingRowKey = row.rowKey;
+              }
+            }}
+          >{row.task.title}</button>
         {/if}
 
         <span class="row-meta-inline">
@@ -873,8 +895,15 @@
                   {row.childDone}/{row.childTotal}
                 </span>
               {:else if field === 'priority' && showPrioPill && !isClosed}
-                <span
+                <button
+                  type="button"
                   class="meta-pill prio-pill"
+                  disabled={store.selectionMode}
+                  aria-label={'修改优先级，当前' + (row.priorityInherited ? '继承' : '') + prioMeta.label}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    store.openPriorityMenu(row.task.id, event.currentTarget);
+                  }}
                   data-prio={row.effectivePriority}
                   data-inherited={row.priorityInherited ? 'true' : 'false'}
                   title={row.priorityInherited
@@ -885,7 +914,7 @@
                 >
                   <Icon name={prioMeta.icon} size={13} />
                   {row.task.priority === 'none' ? '无' : prioMeta.label}
-                </span>
+                </button>
               {:else if field === 'scheduled' && row.task.scheduledAt}
                 <span class="meta-pill sched-pill" title="计划时间">
                   <Icon name="schedule" size={12} />
@@ -896,15 +925,22 @@
                     store.todayYmd,
                   )}
                 </span>
-              {:else if field === 'due' && row.effectiveDue}
-                <span
+              {:else if field === 'due' && row.effectiveDue && !(row.effectiveDue.fromSchedule && display.visibleFields.scheduled)}
+                <button
+                  type="button"
+                  disabled={isClosed || isNonCompletable || store.selectionMode}
+                  aria-label={'修改截止日期，当前' + formatDueLabel(row.effectiveDue, store.todayYmd)}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    store.dueDialogTaskId = row.task.id;
+                  }}
                   class="meta-pill"
                   class:due-overdue={row.overdue}
                   title={row.effectiveDue.fromSchedule ? '计划 / 截止时间' : '截止时间'}
                 >
                   <Icon name={row.effectiveDue.fromSchedule ? 'schedule' : 'event'} size={12} />
                   {formatDueLabel(row.effectiveDue, store.todayYmd)}
-                </span>
+                </button>
               {:else if field === 'recurrence' && recurrenceLabel}
                 <span class="meta-pill" title={`重复：${recurrenceLabel}`}>
                   <Icon name="repeat" size={12} />
@@ -936,7 +972,7 @@
             </span>
           {/if}
           {#if row.isCarriedFocus && context === 'focus'}
-            <span class="meta-pill carried">昨日未完</span>
+            <span class="meta-pill carried">延续</span>
           {/if}
 
           {#if row.task.childSortOverride !== null}

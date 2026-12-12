@@ -7,8 +7,10 @@ import {
   initializeRemoteVault,
   inspectRemoteVault,
   isPeerStale,
+  isCorruptPeerError,
   joinRemoteVault,
   normalizeBaseUrl,
+  rebaseSyncResult,
   recordStateDelta,
   rekeyRemoteVault,
   removeRemotePeer,
@@ -21,6 +23,7 @@ import {
   type AppState,
   type ConflictRecord,
   type FirstBindResolution,
+  type HttpRequest,
   type PeerCacheEntry,
   type SymmetricKeyHandle,
   type SyncBinding,
@@ -29,7 +32,7 @@ import {
   type VaultManifest,
   type WebDavEndpoint,
 } from '@siutracker/core';
-import { loadSyncLocalStore, saveSyncLocalStore } from './db';
+import { loadSyncLocalStore, type SyncLocalStore } from './db';
 import {
   getCredentialStore,
   getOrCreateLocalDeviceId,
@@ -38,7 +41,6 @@ import {
   saveLocalDeviceLabel,
   saveStoredSyncConfig,
   type CredentialRememberMode,
-  type StoredSyncConfig,
 } from './syncStorage';
 import { webCryptoPort } from './webCrypto';
 import { webHttpPort } from './webHttp';
@@ -59,6 +61,7 @@ export interface PendingBindPrompt {
 export interface SyncHostHooks {
   getState: () => AppState;
   applySyncedState: (next: AppState, label?: string) => void;
+  persistSnapshot: (state: AppState, sync: SyncLocalStore) => Promise<void>;
   nowIso: () => string;
   nextId: () => string;
 }
@@ -82,10 +85,26 @@ function hasUserData(state: AppState): boolean {
   );
 }
 
+type ActionResult = { ok: true; message: string } | { ok: false; message: string };
+
+interface SyncResult {
+  state: AppState;
+  meta: SyncMetadata;
+  peerCache: Record<string, PeerCacheEntry>;
+  conflicts: ConflictRecord[];
+  lastPublishedHlc?: string;
+  syncedAt?: string;
+  changed?: boolean;
+}
+
+const CANCELLED = { ok: false, message: '同步配置已变更，本次操作已取消。' } as const;
+const UNSAVED = { ok: false, message: '本机数据尚未保存，请先重试本地保存。' } as const;
+const CONFIG_ERROR = '无法保存同步设置，请检查本机存储权限和剩余空间。';
+
 export class SyncController {
   deviceId = $state('');
   deviceLabel = $state('');
-  binding = $state<SyncBinding | null>(null);
+  binding = $state.raw<SyncBinding | null>(null);
   rememberMode = $state<CredentialRememberMode>('local');
   wifiOnly = $state(false);
   phase = $state<SyncPhase>('unbound');
@@ -93,9 +112,9 @@ export class SyncController {
   failedPeerId = $state<string | null>(null);
   lastSyncedAt = $state<string | null>(null);
   backoffUntilMs = $state(0);
-  peerCache = $state<Record<string, PeerCacheEntry>>({});
-  conflicts = $state<ConflictRecord[]>([]);
-  pendingBind = $state<PendingBindPrompt | null>(null);
+  peerCache = $state.raw<Record<string, PeerCacheEntry>>({});
+  conflicts = $state.raw<ConflictRecord[]>([]);
+  pendingBind = $state.raw<PendingBindPrompt | null>(null);
   busyAction = $state(false);
 
   private meta: SyncMetadata = createEmptySyncMeta();
@@ -105,13 +124,16 @@ export class SyncController {
   private localDirty = false;
   private lastPullAttemptMs = 0;
   private consecutiveRateLimits = 0;
-  private inFlight = false;
   private rerunRequested = false;
   private bindingEpoch = 0;
   private debounceTimer: number | null = null;
   private backoffTimer: number | null = null;
   private hosts: SyncHostHooks;
   private initialized = false;
+  private persisted = Promise.resolve(true);
+  private secretMutation = Promise.resolve();
+  private bindPreviewState: AppState | null = null;
+  private requests: AbortController | null = null;
 
   peerList = $derived(
     Object.values(this.peerCache)
@@ -125,9 +147,17 @@ export class SyncController {
     this.hosts = hosts;
   }
 
-  private deps() {
+  private deps(epoch: number) {
+    const requests = this.requests ??= new AbortController();
     return {
-      http: webHttpPort,
+      http: {
+        request: (req: HttpRequest) => {
+          // Native traffic may already have been dispatched. Even then, no
+          // later PUT/DELETE may run after a backup restore or unbind.
+          if (epoch !== this.bindingEpoch) throw new Error(CANCELLED.message);
+          return webHttpPort.request({ ...req, signal: requests.signal });
+        },
+      },
       crypto: webCryptoPort,
       nowIso: () => this.hosts.nowIso(),
       nowMs: () => Date.now(),
@@ -135,12 +165,9 @@ export class SyncController {
     };
   }
 
-  private persistConfig(): void {
-    if (!this.binding) {
-      saveStoredSyncConfig(null);
-      return;
-    }
-    const cfg: StoredSyncConfig = {
+  private persistConfig(): boolean {
+    if (!this.binding) return true;
+    const saved = saveStoredSyncConfig({
       binding: this.binding,
       rememberMode: this.rememberMode,
       wifiOnly: this.wifiOnly,
@@ -149,533 +176,508 @@ export class SyncController {
       localDirty: this.localDirty,
       backoffUntilMs: this.backoffUntilMs,
       consecutiveRateLimits: this.consecutiveRateLimits,
-    };
-    saveStoredSyncConfig(cfg);
+    });
+    if (!saved) {
+      if (this.phase !== 'locked') this.phase = 'error';
+      this.statusMessage = CONFIG_ERROR;
+    }
+    return saved;
   }
 
-  private persistLocalStore(): void {
-    void saveSyncLocalStore({
-      meta: this.meta,
-      peerCache: this.peerCache,
-      conflicts: this.conflicts,
+  // Enqueue synchronously with the matching immutable AppState. The host
+  // serializes both stores in one transaction and owns the retry prompt.
+  private persistLocalStore(state: AppState): Promise<boolean> {
+    const epoch = this.bindingEpoch;
+    const save = this.hosts.persistSnapshot(state, {
+      meta: this.meta, peerCache: this.peerCache, conflicts: this.conflicts,
     });
+    this.persisted = save.then(() => true, () => {
+      if (epoch === this.bindingEpoch && this.binding) {
+        this.localDirty = true;
+        if (this.phase !== 'locked') this.phase = 'error';
+        this.statusMessage = UNSAVED.message;
+      }
+      return false;
+    });
+    return this.persisted;
+  }
+
+  async retryPersistence(): Promise<void> {
+    const epoch = this.bindingEpoch;
+    if (await this.persistLocalStore(this.hosts.getState()) && epoch === this.bindingEpoch && this.binding) {
+      this.persistConfig();
+      if (this.localDirty) await this.runAutoSync('write');
+    }
   }
 
   private clearTimers(): void {
-    if (this.debounceTimer !== null) {
-      window.clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    if (this.backoffTimer !== null) {
-      window.clearTimeout(this.backoffTimer);
-      this.backoffTimer = null;
-    }
+    this.requests?.abort();
+    this.requests = null;
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    if (this.backoffTimer !== null) window.clearTimeout(this.backoffTimer);
+    this.debounceTimer = null;
+    this.backoffTimer = null;
   }
 
   private scheduleBackoffExpiry(): void {
-    if (this.backoffTimer !== null) {
-      window.clearTimeout(this.backoffTimer);
-      this.backoffTimer = null;
-    }
+    if (this.backoffTimer !== null) window.clearTimeout(this.backoffTimer);
     const remaining = this.backoffUntilMs - Date.now();
-    if (remaining <= 0) {
-      this.backoffUntilMs = 0;
-      if (this.phase === 'rate-limited') this.phase = this.binding ? 'idle' : 'unbound';
-      return;
-    }
     this.backoffTimer = window.setTimeout(() => {
       this.backoffTimer = null;
+      if (this.backoffUntilMs > Date.now()) {
+        this.scheduleBackoffExpiry();
+        return;
+      }
       this.backoffUntilMs = 0;
       if (this.phase === 'rate-limited') {
         this.phase = 'idle';
         this.statusMessage = '限流等待已结束，可继续同步。';
       }
       this.persistConfig();
-      if (this.localDirty) void this.runAutoSync('write');
+      void this.runAutoSync('write');
     }, Math.min(remaining, 2_147_483_000));
   }
 
-  private async saveSecrets(password: string, key: SymmetricKeyHandle | null): Promise<void> {
-    let rawKeyB64: string | null = null;
-    if (key) {
-      const raw = await webCryptoPort.exportKeyRaw(key);
-      rawKeyB64 = base64Encode(raw);
-    }
-    await getCredentialStore().write(this.rememberMode, { password, rawKeyB64 });
+  private async saveSecrets(
+    epoch: number, mode: CredentialRememberMode, password: string, key: SymmetricKeyHandle | null,
+  ): Promise<boolean> {
+    const rawKeyB64 = key ? base64Encode(await webCryptoPort.exportKeyRaw(key)) : null;
+    if (epoch !== this.bindingEpoch) return false;
+    const write = this.secretMutation.then(async () => {
+      if (epoch === this.bindingEpoch) await getCredentialStore().write(mode, { password, rawKeyB64 });
+    });
+    // A disconnect during a native write must clear *after* that write.
+    this.secretMutation = write.catch(() => undefined);
+    await write;
+    if (epoch !== this.bindingEpoch) return false;
     this.password = password;
     this.key = key;
+    this.rememberMode = mode;
+    return true;
   }
 
   async init(currentState: AppState): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    const epoch = this.bindingEpoch;
     this.deviceId = getOrCreateLocalDeviceId();
     this.deviceLabel = loadLocalDeviceLabel();
-
-    const [storedLocal, storedCfg] = await Promise.all([
-      loadSyncLocalStore(),
-      Promise.resolve(loadStoredSyncConfig()),
-    ]);
-
-    this.meta = ensureSyncMetadata(currentState, storedLocal.meta, this.deviceId, Date.now());
-    this.peerCache = storedLocal.peerCache;
-    this.conflicts = storedLocal.conflicts;
-
-    if (!storedCfg) {
-      this.phase = 'unbound';
+    const cfg = loadStoredSyncConfig();
+    if (cfg) this.deviceId = cfg.binding.deviceId;
+    const local = await loadSyncLocalStore();
+    if (epoch !== this.bindingEpoch) return;
+    this.meta = ensureSyncMetadata(currentState, local.meta, this.deviceId, Date.now());
+    this.conflicts = local.conflicts;
+    if (!cfg) return;
+    if (cfg.lastPublishedHlc && !local.meta?.hlc) {
+      // The binding can outlive IndexedDB. Do not replace the sole remote
+      // snapshot with a newly created empty local library on startup.
+      await this.disconnect();
+      M3eSnackbar.open('本机同步记录缺失，已停止自动同步。请重新连接网盘以恢复数据。', { duration: 5000 });
       return;
     }
 
-    this.binding = storedCfg.binding;
-    this.deviceId = storedCfg.binding.deviceId;
-    this.rememberMode = storedCfg.rememberMode;
-    this.wifiOnly = storedCfg.wifiOnly;
-    this.lastPublishedHlc = storedCfg.lastPublishedHlc;
-    this.lastSyncedAt = storedCfg.lastSyncedAt;
-    this.localDirty = storedCfg.localDirty;
-    this.backoffUntilMs = storedCfg.backoffUntilMs;
-    this.consecutiveRateLimits = storedCfg.consecutiveRateLimits;
-
-    const secrets = await getCredentialStore().read(this.rememberMode);
-    if (!secrets) {
-      this.phase = 'locked';
-      this.statusMessage = '当前为仅本次会话记住凭据模式，请输入密码以恢复同步。';
+    this.binding = cfg.binding;
+    this.peerCache = local.peerCache;
+    this.rememberMode = cfg.rememberMode;
+    this.wifiOnly = cfg.wifiOnly;
+    this.lastPublishedHlc = cfg.lastPublishedHlc;
+    this.lastSyncedAt = cfg.lastSyncedAt;
+    this.localDirty = cfg.localDirty || this.meta.hlc !== this.lastPublishedHlc;
+    this.backoffUntilMs = cfg.backoffUntilMs;
+    this.consecutiveRateLimits = cfg.consecutiveRateLimits;
+    this.phase = 'locked';
+    try {
+      const secrets = await getCredentialStore().read(this.rememberMode);
+      if (epoch !== this.bindingEpoch) return;
+      if (!secrets) {
+        this.statusMessage = '请重新输入网盘凭据以恢复同步。';
+        return;
+      }
+      if (cfg.binding.manifest.encryption.mode === 'aes-gcm-v1') {
+        if (!secrets.rawKeyB64) {
+          this.statusMessage = '请输入端到端加密口令以解锁同步。';
+          return;
+        }
+        const unlocked = await unlockVaultWithRawKey(cfg.binding.manifest, secrets.rawKeyB64, webCryptoPort);
+        if (epoch !== this.bindingEpoch) return;
+        if (!unlocked.ok) {
+          this.statusMessage = unlocked.message;
+          return;
+        }
+        this.key = unlocked.key;
+      }
+      this.password = secrets.password;
+    } catch {
+      if (epoch === this.bindingEpoch) this.statusMessage = '本机凭据读取失败，请重新解锁。';
       return;
     }
-
-    this.password = secrets.password;
-    if (this.binding.manifest.encryption.mode === 'aes-gcm-v1') {
-      if (!secrets.rawKeyB64) {
-        this.phase = 'locked';
-        this.statusMessage = '请输入端到端加密口令以解锁同步。';
-        return;
-      }
-      const unlocked = await unlockVaultWithRawKey(this.binding.manifest, secrets.rawKeyB64, webCryptoPort);
-      if (!unlocked.ok) {
-        this.phase = 'locked';
-        this.statusMessage = unlocked.message;
-        return;
-      }
-      this.key = unlocked.key;
-    }
-
     if (this.backoffUntilMs > Date.now()) {
       this.phase = 'rate-limited';
       this.scheduleBackoffExpiry();
       return;
     }
-
     this.phase = 'idle';
-    void this.runAutoSync('resume');
+    // Give startup trash purging a chance to record and persist tombstones.
+    window.setTimeout(() => {
+      if (epoch === this.bindingEpoch) void this.runAutoSync('resume');
+    }, 0);
   }
 
   dispose(): void {
+    this.bindingEpoch += 1;
     this.clearTimers();
   }
 
   updateDeviceLabel(nextLabel: string): void {
-    const cleaned = nextLabel.trim() || this.deviceLabel;
+    const cleaned = nextLabel.trim();
+    if (!cleaned || cleaned === this.deviceLabel) return;
     this.deviceLabel = cleaned;
     saveLocalDeviceLabel(cleaned);
+    this.scheduleWrite();
   }
 
   setWifiOnly(enabled: boolean): void {
     this.wifiOnly = enabled;
     this.persistConfig();
+    if (!enabled && this.localDirty) void this.runAutoSync('write');
   }
 
-  /** Called right after every local state commit so changed field groups get monotonic HLC clocks. */
   recordLocalCommit(prev: AppState, next: AppState): void {
-    if (!this.deviceId) return;
-    const res = recordStateDelta(prev, next, this.meta, this.deviceId, Date.now());
-    if (!res.dirty) return;
+    const res = recordStateDelta(prev, next, this.meta, this.deviceId, Date.now(), true);
     this.meta = res.meta;
-    this.localDirty = true;
-    this.persistLocalStore();
+    void this.persistLocalStore(next);
+    if (res.dirty) this.scheduleWrite();
+  }
+
+  private scheduleWrite(): void {
     if (!this.binding) return;
+    this.localDirty = true;
     this.persistConfig();
     if (this.phase === 'locked' || this.phase === 'rate-limited') return;
-
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = null;
-      void this.runAutoSync('write');
+      if (this.localDirty) void this.runAutoSync('write');
     }, SYNC_WRITE_DEBOUNCE_MS);
   }
 
   handleForegroundResume(): void {
-    if (!this.binding || this.phase === 'locked') return;
     void this.runAutoSync('resume');
   }
 
   handleBackgroundHide(): void {
-    if (!this.binding || !this.localDirty || this.phase === 'locked') return;
-    if (this.debounceTimer !== null) {
-      window.clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
+    if (!this.binding || !this.localDirty) return;
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
     void this.runAutoSync('flush');
   }
 
   handleOnline(): void {
-    if (!this.binding || this.phase === 'locked') return;
-    void this.runAutoSync(this.localDirty ? 'write' : 'resume');
-  }
-
-  private async canAutoSync(): Promise<boolean> {
-    if (!this.binding || this.password === null) return false;
-    if (this.binding.manifest.encryption.mode === 'aes-gcm-v1' && !this.key) return false;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
-    if (this.backoffUntilMs > Date.now()) {
-      this.phase = 'rate-limited';
-      this.scheduleBackoffExpiry();
-      return false;
-    }
-    if (this.wifiOnly && !(await networkWifiCheck())) {
-      return false;
-    }
-    return true;
+    void this.runAutoSync(this.localDirty || this.phase === 'error' ? 'write' : 'resume');
   }
 
   async runAutoSync(trigger: 'resume' | 'write' | 'flush'): Promise<void> {
-    if (!(await this.canAutoSync())) return;
-    if (trigger === 'resume' && !this.localDirty && Date.now() - this.lastPullAttemptMs < SYNC_FOREGROUND_COOLDOWN_MS) {
+    if (!this.binding || this.password === null || this.phase === 'locked') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.backoffUntilMs > Date.now()) return;
+    if (trigger === 'resume' && !this.localDirty && Date.now() - this.lastPullAttemptMs < SYNC_FOREGROUND_COOLDOWN_MS) return;
+    const epoch = this.bindingEpoch;
+    try {
+      if (this.wifiOnly && !(await networkWifiCheck())) return;
+    } catch {
+      if (epoch === this.bindingEpoch) this.statusMessage = '无法确认 Wi-Fi 连接，已暂停自动同步。';
+      return;
+    }
+    if (epoch !== this.bindingEpoch) return;
+    if (this.busyAction) {
+      this.rerunRequested = true;
       return;
     }
     await this.executeSync(false);
   }
 
-  async syncNow(): Promise<{ ok: boolean; message: string }> {
-    if (!this.binding) return { ok: false, message: '尚未绑定 WebDAV 仓库。' };
-    if (this.password === null || (this.binding.manifest.encryption.mode === 'aes-gcm-v1' && !this.key)) {
-      this.phase = 'locked';
-      return { ok: false, message: '请先解锁 WebDAV 凭据。' };
-    }
-    return this.executeSync(true);
+  async syncNow(): Promise<ActionResult> {
+    const result = await this.executeSync(true);
+    if (result !== CANCELLED) M3eSnackbar.open(result.message, { duration: result.ok ? 2800 : 4500 });
+    return result;
   }
 
-  private handleSyncError(err: SyncError): void {
-    this.failedPeerId = err.peerDeviceId ?? null;
-    this.statusMessage = err.message;
-    if (err.code === 'RATE_LIMITED') {
+  private fail(error: SyncError): ActionResult {
+    this.failedPeerId = isCorruptPeerError(error) ? error.peerDeviceId ?? null : null;
+    this.statusMessage = error.message;
+    this.lastPullAttemptMs = 0;
+    if (error.code === 'RATE_LIMITED') {
       this.consecutiveRateLimits += 1;
-      const waitMs = computeRateLimitBackoffMs(this.consecutiveRateLimits, err.retryAfterMs);
-      this.backoffUntilMs = Date.now() + waitMs;
-      this.phase = 'rate-limited';
+      this.backoffUntilMs = Date.now() + computeRateLimitBackoffMs(this.consecutiveRateLimits, error.retryAfterMs);
+      this.phase = this.password === null ? 'locked' : 'rate-limited';
       this.scheduleBackoffExpiry();
+    } else if (error.code === 'AUTH_FAILED' || this.password === null) {
+      this.password = null;
+      this.key = null;
+      this.phase = 'locked';
     } else {
       this.phase = 'error';
     }
     this.persistConfig();
+    return { ok: false, message: error.message };
   }
 
-  private async executeSync(manual: boolean): Promise<{ ok: boolean; message: string }> {
-    if (!this.binding || this.password === null) {
-      return { ok: false, message: '尚未解锁同步配置。' };
-    }
-    if (this.inFlight) {
-      this.rerunRequested = true;
-      return { ok: true, message: '同步正在进行中…' };
-    }
+  /** One writer for sync, bind, unlock, key rotation and retirement. A backup
+   * restore invalidates all continuations without blocking local editing. */
+  private async runExclusive(action: (epoch: number) => Promise<ActionResult>): Promise<ActionResult> {
+    if (this.busyAction) return { ok: false, message: '已有同步操作正在进行，请稍后再试。' };
+    if (this.backoffUntilMs > Date.now()) return { ok: false, message: '服务器正在限流，请稍后再试。' };
     const epoch = this.bindingEpoch;
-    this.inFlight = true;
-    this.lastPullAttemptMs = Date.now();
-    this.phase = 'syncing';
-    this.failedPeerId = null;
+    this.busyAction = true;
     try {
-      const stateBefore = this.hosts.getState();
-      const dirtyBefore = this.localDirty;
-      const res = await syncOnce({
-        binding: this.binding,
-        password: this.password,
-        key: this.key,
-        localState: stateBefore,
-        localMeta: this.meta,
-        localDirty: dirtyBefore,
-        lastPublishedHlc: this.lastPublishedHlc,
-        deviceLabel: this.deviceLabel,
-        peerCache: this.peerCache,
-        verifyManifest: manual,
-        deps: this.deps(),
-      });
-
-      if (epoch !== this.bindingEpoch) {
-        return { ok: false, message: '同步配置已变更。' };
+      // Wait for the *latest* commit, not only the one active on entry.
+      for (;;) {
+        const pending = this.persisted;
+        const saved = await pending;
+        if (epoch !== this.bindingEpoch) return CANCELLED;
+        if (pending !== this.persisted) continue;
+        if (!saved) return UNSAVED;
+        break;
       }
-      if (!res.ok) {
-        this.handleSyncError(res);
-        if (manual) M3eSnackbar.open(res.message, { duration: 4500 });
-        return { ok: false, message: res.message };
+      const result = await action(epoch);
+      return epoch === this.bindingEpoch ? result : CANCELLED;
+    } catch {
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      const message = '同步未完成，请检查安全连接、加密和本机存储权限后重试。';
+      this.lastPullAttemptMs = 0;
+      if (this.binding) {
+        this.phase = this.password === null ? 'locked' : 'error';
+        this.statusMessage = message;
       }
-
-      this.consecutiveRateLimits = 0;
-      this.backoffUntilMs = 0;
-      this.peerCache = res.peerCache;
-      this.lastPublishedHlc = res.lastPublishedHlc;
-      this.lastSyncedAt = res.syncedAt;
-      // Preserve dirty bit only if a fresh local edit occurred while the network pass was awaiting.
-      const editedDuringSync = this.hosts.getState() !== stateBefore;
-      if (editedDuringSync) {
-        this.rerunRequested = true;
-        this.localDirty = true;
-      } else {
-        this.meta = res.meta;
-        this.localDirty = false;
-        if (res.changed) {
-          this.hosts.applySyncedState(res.state);
+      return { ok: false, message };
+    } finally {
+      if (epoch === this.bindingEpoch) {
+        this.busyAction = false;
+        if (this.rerunRequested) {
+          this.rerunRequested = false;
+          void this.runAutoSync('write');
         }
       }
-      if (res.conflicts.length > 0) {
-        this.conflicts = [...res.conflicts, ...this.conflicts].slice(0, 200);
-        M3eSnackbar.open(`同步完成，保留了 ${res.conflicts.length} 条冲突记录供查看。`, { duration: 4500 });
-      }
-      this.phase = 'idle';
-      const summary =
-        res.pulledPeers === 0 && !res.pushed
-          ? '已是最新状态。'
-          : `已同步（拉取 ${res.pulledPeers} 台设备${res.pushed ? '，已推送本机变更' : ''}）。`;
-      this.statusMessage = summary;
-      this.persistConfig();
-      this.persistLocalStore();
-      if (manual && res.conflicts.length === 0) {
-        M3eSnackbar.open(summary, { duration: 2800 });
-      }
-      return { ok: true, message: summary };
-    } finally {
-      this.inFlight = false;
-      if (epoch !== this.bindingEpoch) {
-        this.rerunRequested = false;
-      } else if (this.rerunRequested) {
-        this.rerunRequested = false;
-        void this.runAutoSync('write');
-      }
     }
   }
 
-  async inspectForBind(input: {
+  private async commitResult(
+    epoch: number, before: AppState, label: string, result: SyncResult, message: string,
+  ): Promise<ActionResult> {
+    if (epoch !== this.bindingEpoch) return CANCELLED;
+    const latest = this.hosts.getState();
+    const edited = latest !== before;
+    const merged = edited
+      ? rebaseSyncResult(before, latest, this.meta, result, this.deviceId, this.hosts.nowIso(), () => this.hosts.nextId())
+      : result;
+    const unchanged = merged.state === latest && merged.meta === this.meta &&
+      result.peerCache === this.peerCache && !merged.conflicts.length;
+    this.meta = merged.meta;
+    this.peerCache = result.peerCache;
+    this.failedPeerId = null;
+    this.consecutiveRateLimits = 0;
+    this.backoffUntilMs = 0;
+    if (result.lastPublishedHlc !== undefined) this.localDirty = false;
+    if (edited || label !== this.deviceLabel) {
+      this.localDirty = true;
+      this.rerunRequested = true;
+    }
+    if (merged.conflicts.length) this.conflicts = [...merged.conflicts, ...this.conflicts].slice(0, 200);
+    if (merged.changed !== false && merged.state !== latest) this.hosts.applySyncedState(merged.state);
+    const saved = await (unchanged ? this.persisted : this.persistLocalStore(this.hosts.getState()));
+    if (epoch !== this.bindingEpoch) return CANCELLED;
+    if (!saved) return UNSAVED;
+    if (result.lastPublishedHlc !== undefined) this.lastPublishedHlc = result.lastPublishedHlc;
+    if (result.syncedAt) this.lastSyncedAt = result.syncedAt;
+    if (this.localDirty) message = '本次操作已完成，本机仍有变更待同步。';
+    if (merged.conflicts.length) message += ` 已保留 ${merged.conflicts.length} 条冲突记录。`;
+    this.phase = 'idle';
+    this.statusMessage = message;
+    if (!this.persistConfig()) return { ok: false, message: CONFIG_ERROR };
+    return { ok: true, message };
+  }
+
+  private executeSync(manual: boolean, unlock?: { password: string; passphrase: string }): Promise<ActionResult> {
+    return this.runExclusive(async (epoch) => {
+      const binding = this.binding;
+      const password = unlock?.password ?? this.password;
+      if (!binding || password === null) return { ok: false, message: '尚未绑定或解锁同步配置。' };
+      const before = this.hosts.getState();
+      const label = this.deviceLabel;
+      const localMeta = this.meta;
+      const localDirty = this.localDirty;
+      let key = this.key;
+      if (unlock && binding.manifest.encryption.mode === 'aes-gcm-v1') {
+        const opened = await unlockVaultWithPassphrase(binding.manifest, unlock.passphrase, webCryptoPort);
+        if (epoch !== this.bindingEpoch) return CANCELLED;
+        if (!opened.ok) return opened;
+        key = opened.key;
+      }
+      this.lastPullAttemptMs = Date.now();
+      if (!unlock) this.phase = 'syncing';
+      this.failedPeerId = null;
+      const res = await syncOnce({
+        binding, password, key, localState: before, localMeta, localDirty,
+        lastPublishedHlc: this.lastPublishedHlc, deviceLabel: label, peerCache: this.peerCache,
+        verifyManifest: manual, deps: this.deps(epoch),
+      });
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      // An integrity error is still a failed sync, but authenticated users
+      // must be able to inspect and remove a damaged retired peer.
+      if (unlock && (res.ok || isCorruptPeerError(res))) {
+        if (!(await this.saveSecrets(epoch, this.rememberMode, password, key))) return CANCELLED;
+        if (epoch !== this.bindingEpoch) return CANCELLED;
+      }
+      if (!res.ok) return this.fail(res);
+      const summary = res.pulledPeers === 0 && !res.pushed
+        ? '已是最新状态。'
+        : `已同步（拉取 ${res.pulledPeers} 台设备${res.pushed ? '，已推送本机变更' : ''}）。`;
+      const result = await this.commitResult(epoch, before, label, res, summary);
+      if (!manual && result.ok && res.conflicts.length) M3eSnackbar.open(result.message, { duration: 4500 });
+      return result;
+    });
+  }
+
+  inspectForBind(input: {
     baseUrl: string;
     username: string;
     password: string;
     passphrase: string;
     rememberMode: CredentialRememberMode;
-  }): Promise<{ ok: true } | { ok: false; message: string }> {
-    this.busyAction = true;
-    try {
-      const endpoint: WebDavEndpoint = {
-        baseUrl: normalizeBaseUrl(input.baseUrl),
-        username: input.username.trim(),
-        password: input.password,
+  }): Promise<ActionResult> {
+    return this.runExclusive(async (epoch) => {
+      if (this.binding) return { ok: false, message: '请先断开已连接的网盘。' };
+      this.pendingBind = null;
+      this.bindPreviewState = null;
+      const endpoint = {
+        baseUrl: normalizeBaseUrl(input.baseUrl), username: input.username.trim(), password: input.password,
       };
-      const res = await inspectRemoteVault(endpoint, this.deps());
-      if (!res.ok) return { ok: false, message: res.message };
-
+      const res = await inspectRemoteVault(endpoint, this.deps(epoch));
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      if (!res.ok) return res;
       let unlockedKey: SymmetricKeyHandle | null = null;
       if (res.kind === 'vault') {
         if (res.manifest.encryption.mode === 'aes-gcm-v1') {
           const unlock = await unlockVaultWithPassphrase(res.manifest, input.passphrase, webCryptoPort);
-          if (!unlock.ok) return { ok: false, message: unlock.message };
+          if (epoch !== this.bindingEpoch) return CANCELLED;
+          if (!unlock.ok) return unlock;
           unlockedKey = unlock.key;
         } else if (input.passphrase.trim()) {
-          return {
-            ok: false,
-            message: '远端仓库当前未启用端到端加密，请留空加密口令后再加入（加入后可在设置中切换加密）。',
-          };
+          return { ok: false, message: '远端仓库未启用加密，请留空加密口令后再加入。' };
         }
       }
-
+      this.bindPreviewState = this.hosts.getState();
       this.pendingBind = {
-        kind: res.kind,
-        endpoint,
-        passphrase: input.passphrase,
-        rememberMode: input.rememberMode,
+        kind: res.kind, endpoint, passphrase: input.passphrase, rememberMode: input.rememberMode,
         manifest: res.kind === 'vault' ? res.manifest : undefined,
         remotePeerCount: res.kind === 'vault' ? res.peerFiles.length : 0,
-        localHasData: hasUserData(this.hosts.getState()),
-        unlockedKey,
+        localHasData: hasUserData(this.bindPreviewState), unlockedKey,
       };
-      return { ok: true };
-    } finally {
-      this.busyAction = false;
-    }
+      return { ok: true, message: '已检查网盘。' };
+    });
   }
 
   cancelPendingBind(): void {
+    if (!this.pendingBind) return;
+    if (this.busyAction) {
+      // Escape / system back can dismiss the dialog while a request is pending.
+      void this.disconnect();
+      return;
+    }
     this.pendingBind = null;
+    this.bindPreviewState = null;
   }
 
-  async confirmPendingBind(resolution: FirstBindResolution = 'merge'): Promise<{ ok: true } | { ok: false; message: string }> {
-    const pending = this.pendingBind;
-    if (!pending) return { ok: false, message: '没有待确认的绑定操作。' };
-    this.busyAction = true;
-    try {
-      const res =
-        pending.kind === 'empty'
-          ? await initializeRemoteVault({
-              endpoint: pending.endpoint,
-              localState: this.hosts.getState(),
-              localMeta: this.meta,
-              deviceId: this.deviceId,
-              deviceLabel: this.deviceLabel,
-              passphrase: pending.passphrase.trim() ? pending.passphrase : null,
-              deps: this.deps(),
-            })
-          : await joinRemoteVault({
-              endpoint: pending.endpoint,
-              manifest: pending.manifest!,
-              key: pending.unlockedKey,
-              localState: this.hosts.getState(),
-              localMeta: this.meta,
-              deviceId: this.deviceId,
-              deviceLabel: this.deviceLabel,
-              resolution,
-              deps: this.deps(),
-            });
-
-      if (!res.ok) return { ok: false, message: res.message };
-
-      this.bindingEpoch += 1;
-      this.rememberMode = pending.rememberMode;
-      this.binding = res.binding;
-      this.meta = res.meta;
-      this.peerCache = res.peerCache;
-      this.lastPublishedHlc = res.lastPublishedHlc;
-      this.lastSyncedAt = res.syncedAt;
-      this.localDirty = false;
-      this.backoffUntilMs = 0;
-      this.consecutiveRateLimits = 0;
-      this.failedPeerId = null;
-      await this.saveSecrets(pending.endpoint.password, res.key);
-
-      if (res.conflicts.length > 0) {
-        this.conflicts = [...res.conflicts, ...this.conflicts].slice(0, 200);
+  confirmPendingBind(resolution: FirstBindResolution = 'merge'): Promise<ActionResult> {
+    return this.runExclusive(async (epoch) => {
+      const pending = this.pendingBind;
+      if (!pending || this.binding) return { ok: false, message: '没有待确认的绑定操作。' };
+      const before = this.hosts.getState();
+      if (resolution === 'remote-overwrite' && before !== this.bindPreviewState) {
+        return { ok: false, message: '检查后本机数据已变更，请取消并重新检查，或选择合并。' };
       }
+      const common = {
+        endpoint: pending.endpoint, localState: before, localMeta: this.meta,
+        deviceId: this.deviceId, deviceLabel: this.deviceLabel, deps: this.deps(epoch),
+      };
+      const res = pending.kind === 'empty'
+        ? await initializeRemoteVault({ ...common, passphrase: pending.passphrase.trim() ? pending.passphrase : null })
+        : await joinRemoteVault({ ...common, manifest: pending.manifest!, key: pending.unlockedKey, resolution });
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      if (!res.ok) return res;
+      if (resolution === 'remote-overwrite' && before !== this.hosts.getState()) {
+        return { ok: false, message: '本机数据已变更，为避免丢失新内容，已取消覆盖。请重新确认。' };
+      }
+      if (!(await this.saveSecrets(epoch, pending.rememberMode, pending.endpoint.password, res.key))) return CANCELLED;
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      this.binding = res.binding;
       this.pendingBind = null;
-      this.phase = 'idle';
-      this.statusMessage = '已绑定并完成首次同步。';
-      this.hosts.applySyncedState(res.state);
-      this.persistConfig();
-      this.persistLocalStore();
-      M3eSnackbar.open('WebDAV 仓库已绑定并完成同步。', { duration: 3500 });
-      return { ok: true };
-    } finally {
-      this.busyAction = false;
-    }
-  }
-
-  async unlockSession(password: string, passphrase: string): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (!this.binding) return { ok: false, message: '尚未绑定仓库。' };
-    this.busyAction = true;
-    try {
-      let key: SymmetricKeyHandle | null = null;
-      if (this.binding.manifest.encryption.mode === 'aes-gcm-v1') {
-        const res = await unlockVaultWithPassphrase(this.binding.manifest, passphrase, webCryptoPort);
-        if (!res.ok) return { ok: false, message: res.message };
-        key = res.key;
+      this.bindPreviewState = null;
+      if (resolution === 'remote-overwrite' && before !== this.hosts.getState()) {
+        await this.disconnect();
+        return { ok: false, message: '绑定期间本机有新修改，已取消覆盖。请重新检查。' };
       }
-      await this.saveSecrets(password, key);
-      this.phase = 'idle';
-      this.statusMessage = '已解锁。';
-      void this.syncNow();
-      return { ok: true };
-    } finally {
-      this.busyAction = false;
-    }
+      if (resolution === 'remote-overwrite') this.conflicts = [];
+      const result = await this.commitResult(epoch, before, common.deviceLabel, res, '已绑定并完成首次同步。');
+      if (result.ok) M3eSnackbar.open(result.message, { duration: 3500 });
+      return result;
+    });
   }
 
-  async rekeyVault(newPassphrase: string | null): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (!this.binding || this.password === null) {
-      return { ok: false, message: '请先绑定并解锁 WebDAV 仓库。' };
-    }
-    this.busyAction = true;
-    try {
+  unlockSession(password: string, passphrase: string): Promise<ActionResult> {
+    return this.executeSync(true, { password, passphrase });
+  }
+
+  rekeyVault(newPassphrase: string | null): Promise<ActionResult> {
+    return this.runExclusive(async (epoch) => {
+      if (!this.binding || this.password === null) return { ok: false, message: '请先绑定并解锁 WebDAV 仓库。' };
+      const before = this.hosts.getState();
+      const label = this.deviceLabel;
       const res = await rekeyRemoteVault({
-        binding: this.binding,
-        password: this.password,
-        currentKey: this.key,
-        newPassphrase: newPassphrase && newPassphrase.trim() ? newPassphrase : null,
-        localState: this.hosts.getState(),
-        localMeta: this.meta,
-        deviceLabel: this.deviceLabel,
-        deps: this.deps(),
+        binding: this.binding, password: this.password, currentKey: this.key,
+        newPassphrase: newPassphrase?.trim() ? newPassphrase : null,
+        localState: before, localMeta: this.meta, deviceLabel: label, deps: this.deps(epoch),
       });
-      if (!res.ok) {
-        this.handleSyncError(res);
-        return { ok: false, message: res.message };
-      }
-      this.bindingEpoch += 1;
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      if (!res.ok) return this.fail(res);
+      if (!(await this.saveSecrets(epoch, this.rememberMode, this.password, res.key))) return CANCELLED;
+      if (epoch !== this.bindingEpoch) return CANCELLED;
       this.binding = res.binding;
-      this.meta = res.meta;
-      this.peerCache = {};
-      this.lastPublishedHlc = res.lastPublishedHlc;
-      this.lastSyncedAt = res.syncedAt;
-      this.localDirty = false;
-      this.failedPeerId = null;
-      await this.saveSecrets(this.password, res.key);
-      if (res.conflicts.length > 0) {
-        this.conflicts = [...res.conflicts, ...this.conflicts].slice(0, 200);
-      }
-      this.hosts.applySyncedState(res.state);
-      this.phase = 'idle';
-      this.statusMessage =
-        res.binding.manifest.encryption.mode === 'aes-gcm-v1'
-          ? '已更新端到端加密并重建仓库 ID，其他设备需重新绑定。'
-          : '已切换为明文模式并重建仓库 ID，其他设备需重新绑定。';
-      this.persistConfig();
-      this.persistLocalStore();
-      M3eSnackbar.open(this.statusMessage, { duration: 4500 });
-      return { ok: true };
-    } finally {
-      this.busyAction = false;
-    }
+      const message = res.binding.manifest.encryption.mode === 'aes-gcm-v1'
+        ? '已更新端到端加密，其他设备需重新绑定。'
+        : '已切换为明文模式，其他设备需重新绑定。';
+      const result = await this.commitResult(epoch, before, label, res, message);
+      if (result.ok) M3eSnackbar.open(result.message, { duration: 4500 });
+      return result;
+    });
   }
 
-  async retirePeer(peerDeviceId: string, forceCorrupt = false): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (!this.binding || this.password === null) {
-      return { ok: false, message: '请先绑定并解锁 WebDAV 仓库。' };
-    }
-    this.busyAction = true;
-    try {
+  retirePeer(peerDeviceId: string, forceCorrupt = false): Promise<ActionResult> {
+    return this.runExclusive(async (epoch) => {
+      if (!this.binding || this.password === null) return { ok: false, message: '请先绑定并解锁 WebDAV 仓库。' };
+      if (forceCorrupt && this.failedPeerId !== peerDeviceId) return { ok: false, message: '请重新同步并确认设备状态。' };
+      const before = this.hosts.getState();
+      const label = this.deviceLabel;
       const res = await removeRemotePeer({
-        binding: this.binding,
-        password: this.password,
-        key: this.key,
-        peerDeviceId,
-        localState: this.hosts.getState(),
-        localMeta: this.meta,
-        deviceLabel: this.deviceLabel,
-        peerCache: this.peerCache,
-        forceCorrupt,
-        deps: this.deps(),
+        binding: this.binding, password: this.password, key: this.key, peerDeviceId,
+        localState: before, localMeta: this.meta, deviceLabel: label, peerCache: this.peerCache,
+        forceCorrupt, deps: this.deps(epoch),
       });
-      if (!res.ok) return { ok: false, message: res.message };
-      this.meta = res.meta;
-      this.peerCache = res.peerCache;
-      if (res.lastPublishedHlc) this.lastPublishedHlc = res.lastPublishedHlc;
-      if (res.conflicts.length > 0) {
-        this.conflicts = [...res.conflicts, ...this.conflicts].slice(0, 200);
-      }
-      if (this.failedPeerId === peerDeviceId) {
-        this.failedPeerId = null;
-        this.phase = 'idle';
-        this.statusMessage = `已移除损坏设备快照（${peerDeviceId}）。`;
-      }
-      this.hosts.applySyncedState(res.state);
-      this.persistConfig();
-      this.persistLocalStore();
-      M3eSnackbar.open(forceCorrupt ? '已强制移除损坏的远端设备快照。' : '已合并并移除旧设备快照。', {
-        duration: 3200,
-      });
-      return { ok: true };
-    } finally {
-      this.busyAction = false;
-    }
+      if (epoch !== this.bindingEpoch) return CANCELLED;
+      if (!res.ok) return this.fail(res);
+      const result = await this.commitResult(epoch, before, label, res, '已移除远端设备快照。');
+      if (result.ok) M3eSnackbar.open(result.message, { duration: 3200 });
+      return result;
+    });
   }
 
-  /** Disconnects WebDAV binding and clears local credentials (used manually or on JSON backup restore). */
   async disconnect(resetMetadataForState?: AppState): Promise<void> {
-    this.bindingEpoch += 1;
+    const epoch = ++this.bindingEpoch;
+    this.busyAction = false;
     this.rerunRequested = false;
     this.clearTimers();
+    this.bindPreviewState = null;
     this.binding = null;
     this.password = null;
     this.key = null;
@@ -683,6 +685,7 @@ export class SyncController {
     this.peerCache = {};
     this.lastPublishedHlc = '';
     this.lastSyncedAt = null;
+    this.lastPullAttemptMs = 0;
     this.localDirty = false;
     this.backoffUntilMs = 0;
     this.consecutiveRateLimits = 0;
@@ -690,34 +693,43 @@ export class SyncController {
     this.phase = 'unbound';
     this.statusMessage = '';
     if (resetMetadataForState) {
-      this.meta = ensureSyncMetadata(resetMetadataForState, createEmptySyncMeta(), this.deviceId || 'device', Date.now());
+      this.meta = ensureSyncMetadata(resetMetadataForState, null, this.deviceId, Date.now());
       this.conflicts = [];
     }
-    saveStoredSyncConfig(null);
-    await getCredentialStore().clear();
-    this.persistLocalStore();
+    const removed = saveStoredSyncConfig(null);
+    const persisted = this.persistLocalStore(resetMetadataForState ?? this.hosts.getState());
+    const clear = this.secretMutation.then(() => getCredentialStore().clear());
+    this.secretMutation = clear.catch(() => undefined);
+    const cleared = await clear.then(() => true, () => false);
+    if ((!removed || !cleared) && epoch === this.bindingEpoch) {
+      this.statusMessage = '已停止同步，但本机凭据或连接设置未能完全清除，请检查存储权限。';
+      M3eSnackbar.open(this.statusMessage, { duration: 5000 });
+    }
+    await persisted;
   }
 
   resolveConflict(conflictId: string, action: 'keep-winner' | 'restore-loser'): void {
     const record = this.conflicts.find((c) => c.id === conflictId);
     if (!record) return;
+    const prev = this.hosts.getState();
     if (action === 'restore-loser') {
-      const prev = this.hosts.getState();
       const restored = restoreConflictLoser(prev, record, this.hosts.nowIso());
       if (!restored.ok) {
         M3eSnackbar.open(restored.message, { duration: 3500 });
         return;
       }
-      this.recordLocalCommit(prev, restored.state);
+      this.conflicts = this.conflicts.filter((c) => c.id !== conflictId);
       this.hosts.applySyncedState(restored.state);
-      M3eSnackbar.open('已恢复该冲突版本并安排同步。', { duration: 3000 });
+      this.recordLocalCommit(prev, restored.state);
+      M3eSnackbar.open('已恢复该冲突版本。', { duration: 3000 });
+      return;
     }
     this.conflicts = this.conflicts.filter((c) => c.id !== conflictId);
-    this.persistLocalStore();
+    void this.persistLocalStore(prev);
   }
 
   clearAllConflicts(): void {
     this.conflicts = [];
-    this.persistLocalStore();
+    void this.persistLocalStore(this.hosts.getState());
   }
 }

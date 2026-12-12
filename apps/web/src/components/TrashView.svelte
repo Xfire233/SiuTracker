@@ -24,6 +24,7 @@
       value={String(retentionDays)}
       onchange={(e) => {
         const v = (e.currentTarget as HTMLSelectElement).value;
+        e.currentTarget.value = String(retentionDays);
         store.setTrashRetentionDays(Number(v) as TrashRetentionDays);
       }}
     >
@@ -39,7 +40,7 @@
   <div class="empty-state">
     <Icon name="delete" size={32} />
     <p class="empty-title">回收站为空</p>
-    <p class="empty-hint">删除的待办会保留在这里，可随时恢复或彻底清除。</p>
+    <p class="empty-hint">{retentionDays ? '删除后可在 ' + retentionDays + ' 天内恢复。' : '删除的待办会保留在这里，可恢复或彻底删除。'}</p>
   </div>
 {:else}
   <div class="tree-list">

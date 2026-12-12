@@ -38,9 +38,11 @@ import {
   getEffectiveSort,
   instantiateTaskTemplate,
   isTaskClosed,
+  isInInboxScope,
   isDescendant,
   listActiveTags,
-  matchesTaskFilter,
+  buildTreeIndex,
+  createTaskMatcher,
   moveMenuItem,
   moveNavEntry,
   moveRowField,
@@ -114,7 +116,10 @@ import {
 import type { ExternalCalendarEvent, PendingCaptureItem, PendingReminderAction } from './androidBridge';
 import { AndroidController } from './androidController.svelte';
 import { formatShortDate } from './dateFormat';
-import { dexieStorage, loadLocalUiPrefs, saveLocalUiPrefs } from './db';
+import {
+  dexieStorage, loadLocalUiPrefs, loadReminderActionIds, saveLocalUiPrefs,
+  StaleSnapshotError, type SyncLocalStore, type LocalUiPrefs,
+} from './db';
 import { loadIcsOverlayRaw, removeIcsOverlayRaw, saveIcsOverlayRaw } from './icsOverlayCache';
 import { SORT_LABELS } from './priorityMeta';
 import {
@@ -146,6 +151,7 @@ export interface PendingOutlinePaste {
   nodes: OutlineNode[];
   baseInput: Omit<CreateTaskInput, 'title'>;
   onPasteSingle: (singleLine: string) => void;
+  onSplit?: () => void;
 }
 
 export interface PendingBoardDateDrop {
@@ -172,7 +178,13 @@ export function generateId(): string {
 }
 
 class AppStore {
-  state = $state<AppState>(createEmptyState());
+  // Core commands replace immutable snapshots; deep proxies break reference-based deltas and undo.
+  state = $state.raw<AppState>(createEmptyState());
+  // Widgets, alarms and device calendar must never publish an uncommitted edit.
+  private durableState = this.state;
+  loadFailed = $state(false);
+  saveFailure = $state<'stale' | 'storage' | null>(null);
+  retryingSave = $state(false);
   ready = $state(false);
   activeDest = $state<ActiveDestination>({ kind: 'builtin-view', view: 'tasks' });
   zoomTaskId = $state<string | null>(null);
@@ -225,7 +237,7 @@ class AppStore {
   editingCustomPageId = $state<string | null>(null);
   syncingIcsIds = $state<Record<string, boolean>>({});
   icsOverlayVersion = $state(0);
-  settingsFocusSection = $state<'ics-subscriptions' | null>(null);
+  settingsFocusSection = $state<'ics-subscriptions' | 'backup' | null>(null);
   detailTaskId = $state<string | null>(null);
   taskMenu = $state<MenuRequest | null>(null);
   priorityMenu = $state<MenuRequest | null>(null);
@@ -246,6 +258,8 @@ class AppStore {
   private undoStack: UndoEntry[] = [];
   private menuNonce = 0;
   private persistChain: Promise<void> = Promise.resolve();
+  private reminderActionIds: string[] | undefined;
+  private restoreEpoch = 0;
   private midnightTimer: number | null = null;
   private initialized = false;
   private reminderScheduler = new WebReminderScheduler((items) => {
@@ -273,9 +287,11 @@ class AppStore {
   readonly sync = new SyncController({
     getState: () => this.state,
     applySyncedState: (next) => this.applyExternalState(next),
+    persistSnapshot: (state, sync) => this.persistState(state, sync),
     nowIso: () => this.nowIso(),
     nextId: () => generateId(),
   });
+  closeOpenFilter: (() => void) | null = null;
   private overlayBackHandlers: Array<() => boolean> = [];
 
   registerNativeBackHandler(handler: () => boolean): () => void {
@@ -288,7 +304,7 @@ class AppStore {
 
 
   readonly android = new AndroidController({
-    getState: () => this.state,
+    getState: () => this.durableState,
     getTodayYmd: () => this.todayYmd,
     importCapturedItems: (items) => this.importCapturedItems(items),
     applyReminderActions: (items) => this.applyReminderActions(items),
@@ -335,8 +351,10 @@ class AppStore {
     this.effectiveTheme === 'system' ? 'auto' : this.effectiveTheme,
   );
 
-  counts = $derived(countTasksByStatus(this.state.tasks));
-  carriedFocusCount = $derived(this.counts.carriedFocus(this.todayYmd));
+  private taskRecords = $derived(this.state.tasks);
+  // Row previews only; the dedicated zoom path remains complete.
+  treeIndex = $derived(buildTreeIndex(this.taskRecords, 8));
+  counts = $derived(countTasksByStatus(this.taskRecords));
   tags = $derived(listActiveTags(this.state.tags));
 
   taskDisplayFilterCount = $derived(
@@ -351,11 +369,13 @@ class AppStore {
     const state = this.state;
     const todayYmd = this.todayYmd;
     const nowLocalIso = this.nowLocalIso;
-    return (task: Task) => matchesTaskFilter(task, filter, state, todayYmd, nowLocalIso);
+    return createTaskMatcher(filter, state, todayYmd, nowLocalIso, this.treeIndex);
   });
 
   setTaskDisplayFilter(filter: TaskFilterSpec): void {
     this.taskDisplayFilter = filter;
+    this.activeSwipeRowKey = null;
+    this.outlineMode = false;
     if (this.selectionMode) this.clearSelection();
   }
 
@@ -429,13 +449,17 @@ class AppStore {
           this.todayYmd,
           this.nowLocalIso,
           this.taskDisplayMatches,
+          this.treeIndex,
         )
       : [],
   );
+  focusRoots = $derived(this.focusRows.filter((row) => row.kind === 'task' && row.depth === 0));
+  carriedFocusCount = $derived(this.focusRoots.filter((row) => row.kind === 'task' && row.isCarriedFocus).length);
 
   mainRows = $derived(
     projectTreeRows(this.state, {
-      scope: 'active',
+      index: this.treeIndex,
+      scope: this.zoomTask && isInInboxScope(this.state.tasks, this.zoomTask.id) ? 'inbox' : 'active',
       rootId: this.zoomTask?.id ?? null,
       expandedIds: this.expandedIds,
       expandedDoneGroupKeys: this.expandedDoneGroupKeys,
@@ -448,6 +472,7 @@ class AppStore {
 
   inboxRows = $derived(
     projectTreeRows(this.state, {
+      index: this.treeIndex,
       scope: 'inbox',
       expandedIds: this.expandedIds,
       expandedDoneGroupKeys: this.expandedDoneGroupKeys,
@@ -460,10 +485,12 @@ class AppStore {
   );
 
   inboxQueue = $derived.by(() => {
-    const queue = projectInboxQueue(this.state);
-    if (this.inboxSkippedIds.length === 0) return queue;
+    const queue = projectInboxQueue(this.state, this.treeIndex);
+    const matches = this.taskDisplayMatches;
+    const filtered = matches ? queue.filter(matches) : queue;
+    if (this.inboxSkippedIds.length === 0) return filtered;
     const skipped = new Set(this.inboxSkippedIds);
-    return [...queue.filter((t) => !skipped.has(t.id)), ...queue.filter((t) => skipped.has(t.id))];
+    return filtered.filter((task) => !skipped.has(task.id));
   });
 
   tagGroups = $derived(
@@ -475,6 +502,8 @@ class AppStore {
           this.state.viewConfig.showCompleted,
           this.todayYmd,
           this.nowLocalIso,
+          this.treeIndex,
+          this.taskDisplayMatches,
         )
       : [],
   );
@@ -498,21 +527,20 @@ class AppStore {
   async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
-    const [loaded, ui] = await Promise.all([dexieStorage.load(), loadLocalUiPrefs()]);
-    if (loaded) {
-      const purged = purgeExpiredTrash(loaded, this.nowIso(), loaded.viewConfig.trashRetentionDays);
-      this.state = purged.state;
-      if (purged.purgedCount > 0) {
-        this.persistState(purged.state);
+    try {
+      const [loaded, ui] = await Promise.all([dexieStorage.load(), loadLocalUiPrefs()]);
+      if (loaded) this.state = loaded;
+      this.durableState = this.state;
+      await this.sync.init(this.state);
+      if (loaded) {
+        const purged = purgeExpiredTrash(loaded, this.nowIso(), loaded.viewConfig.trashRetentionDays);
+        if (purged.purgedCount > 0) this.commit(purged.state);
       }
+      this.restoreUi(ui);
+    } catch {
+      this.loadFailed = true;
+      return;
     }
-    this.expandedIds.clear();
-    for (const id of ui.expandedIds) this.expandedIds.add(id);
-    this.expandedDoneGroupKeys.clear();
-    for (const key of ui.expandedDoneGroupKeys) this.expandedDoneGroupKeys.add(key);
-    this.localThemeOverride = ui.localThemeOverride;
-    this.notificationsEnabled = ui.notificationsEnabled;
-    this.notificationPermission = getNotificationPermission();
     this.openNavEntry(this.state.viewConfig.defaultHomeTarget);
     this.ready = true;
     if (
@@ -524,11 +552,20 @@ class AppStore {
     }
     this.scheduleMidnightRollover();
     this.syncReminders();
-    void this.sync.init(this.state);
     void this.android.init();
     if (typeof navigator === 'undefined' || navigator.onLine) {
       void this.refreshAllIcsSubscriptions({ silent: true, onlyStale: true });
     }
+  }
+
+  private restoreUi(ui: LocalUiPrefs): void {
+    this.expandedIds.clear();
+    for (const id of ui.expandedIds) this.expandedIds.add(id);
+    this.expandedDoneGroupKeys.clear();
+    for (const key of ui.expandedDoneGroupKeys) this.expandedDoneGroupKeys.add(key);
+    this.localThemeOverride = ui.localThemeOverride;
+    this.notificationsEnabled = ui.notificationsEnabled;
+    this.notificationPermission = getNotificationPermission();
   }
 
   dispose(): void {
@@ -551,9 +588,10 @@ class AppStore {
   }
 
   private syncReminders(): void {
-    const defaultTime = this.state.viewConfig.createDefaults.defaultDateReminderTime;
+    const source = this.android.isNative ? this.durableState : this.state;
+    const defaultTime = source.viewConfig.createDefaults.defaultDateReminderTime;
     if (this.android.isNative) {
-      this.android.syncReminders(this.state.tasks, defaultTime, this.notificationsEnabled);
+      this.android.syncReminders(source.tasks, defaultTime, this.notificationsEnabled);
       return;
     }
     this.reminderScheduler.sync(this.state.tasks, defaultTime, this.notificationsEnabled);
@@ -568,6 +606,7 @@ class AppStore {
           M3eSnackbar.open('通知权限已被拒绝，请在系统应用设置中开启。', { duration: 4000 });
           this.notificationsEnabled = false;
           this.persistUi();
+          this.syncReminders();
           return;
         }
         if (!status.canScheduleExactAlarms && status.sdkInt >= 31) {
@@ -580,6 +619,7 @@ class AppStore {
           M3eSnackbar.open('浏览器通知权限已被拒绝，请在站点设置中开启。', { duration: 4000 });
           this.notificationsEnabled = false;
           this.persistUi();
+          this.syncReminders();
           return;
         }
         if (perm === 'unsupported') {
@@ -610,23 +650,29 @@ class AppStore {
         added += 1;
       }
     }
+    if (added > 0) this.commit(next);
+    // A previous attempt may still exist only in memory. Never ACK an unsaved batch.
+    await this.persistChain;
     if (added > 0) {
-      this.commit(next);
-      await this.persistChain;
       M3eSnackbar.open(`已合入 ${added} 条快捷记录到收集箱`, { duration: 3500 });
     }
   }
 
   private async applyReminderActions(items: PendingReminderAction[]): Promise<void> {
     if (items.length === 0) return;
+    this.reminderActionIds ??= await loadReminderActionIds();
+    const seen = new SvelteSet(this.reminderActionIds);
     const now = this.nowIso();
     let nextState = this.state;
     for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
       const task = nextState.tasks[item.taskId];
       if (!task || task.deletedAt !== null) continue;
       if (item.action === 'complete') {
         if (!isTaskClosed(task.status) && task.nonCompletable !== true) {
-          nextState = toggleTaskDone(nextState, item.taskId, now, this.todayYmd).state;
+          const actionDay = formatLocalYmd(new Date(item.createdAtIso));
+          nextState = toggleTaskDone(nextState, item.taskId, now, actionDay).state;
         }
       } else if (item.snoozedUntilIso) {
         if (!isTaskClosed(task.status) && task.nonCompletable !== true) {
@@ -643,10 +689,13 @@ class AppStore {
         }
       }
     }
+    // The native queue delivers the full pending batch. Store its receipt in
+    // the same transaction as the tasks so a failed ACK cannot repeat a series.
     if (nextState !== this.state) {
+      this.reminderActionIds = items.map((item) => item.id);
       this.commit(nextState);
-      await this.persistChain;
     }
+    await this.persistChain;
   }
 
   dismissActiveReminder(taskId: string, fireAtMs?: number): void {
@@ -655,14 +704,7 @@ class AppStore {
     );
   }
 
-  snoozeTask(
-    taskId: string,
-    preset: '10m' | '15m' | '1h' | 'tomorrow' | { untilLocalIso: string },
-  ): void {
-    const task = this.state.tasks[taskId];
-    if (!task || task.deletedAt !== null || task.nonCompletable === true || isTaskClosed(task.status)) {
-      return;
-    }
+  getSnoozeTime(preset: '10m' | '15m' | '1h' | 'tomorrow' | { untilLocalIso: string }): string | null {
     const nowDate = new Date();
     let snoozedUntil: string;
     if (preset === '10m') {
@@ -684,13 +726,18 @@ class AppStore {
       snoozedUntil = formatLocalIso(tomorrowMorning).slice(0, 16);
     } else {
       const normalized = preset.untilLocalIso.trim().slice(0, 16);
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(normalized)) return;
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(normalized)) return null;
       snoozedUntil = normalized;
     }
+    return Date.parse(snoozedUntil) > nowDate.getTime() ? snoozedUntil : null;
+  }
 
-    const now = nowDate.toISOString();
-    this.todayYmd = formatLocalYmd(nowDate);
-    this.nowLocalIso = formatLocalIso(nowDate);
+  snoozeTask(taskId: string, preset: Parameters<AppStore['getSnoozeTime']>[0]): void {
+    const task = this.getTaskById(taskId);
+    if (!task || task.nonCompletable || isTaskClosed(task.status)) return;
+    const snoozedUntil = this.getSnoozeTime(preset);
+    if (!snoozedUntil) return;
+    const now = this.nowIso();
     const next = updateTask(this.state, taskId, { snoozedUntil }, now, this.todayYmd);
     this.dismissActiveReminder(taskId);
     this.commit(next);
@@ -797,8 +844,24 @@ class AppStore {
       this.activeSwipeRowKey = null;
       return true;
     }
+    if (this.closeOpenFilter) {
+      this.closeOpenFilter();
+      return true;
+    }
+    if (this.inboxMode === 'process' && this.builtinRoute === 'inbox' && !this.zoomTaskId) {
+      this.setInboxMode('list');
+      return true;
+    }
+    if (this.outlineMode) {
+      this.toggleOutlineMode(false);
+      return true;
+    }
     if (this.zoomTaskId) {
       this.navigateBackOneLevel();
+      return true;
+    }
+    if (this.saveFailure) {
+      M3eSnackbar.open('还有未保存的修改，请先重试或导出备份。', { duration: 3500 });
       return true;
     }
     return false;
@@ -853,10 +916,38 @@ class AppStore {
     return now.toISOString();
   }
 
-  private persistState(snapshot: AppState): void {
-    this.persistChain = this.persistChain.then(() => dexieStorage.save(snapshot)).catch(() => {
-      M3eSnackbar.open('本地保存失败，请检查浏览器存储空间。', { duration: 4000 });
-    });
+  private persistState(snapshot: AppState, sync: SyncLocalStore): Promise<void> {
+    const receipts = this.reminderActionIds;
+    const write = async () => {
+      try {
+        await dexieStorage.save(snapshot, sync, receipts);
+        this.saveFailure = null;
+      } catch (error) {
+        this.saveFailure = error instanceof StaleSnapshotError ? 'stale' : 'storage';
+        throw error;
+      }
+      const previous = this.durableState;
+      this.durableState = snapshot;
+      if (this.android.isNative) {
+        if (previous.tasks !== snapshot.tasks) this.android.onTasksMutated();
+        if (previous.tasks !== snapshot.tasks || previous.viewConfig.createDefaults.defaultDateReminderTime !==
+            snapshot.viewConfig.createDefaults.defaultDateReminderTime) this.syncReminders();
+      }
+    };
+    this.persistChain = this.persistChain.then(write, write);
+    return this.persistChain;
+  }
+
+  async retrySave(): Promise<void> {
+    if (this.retryingSave || this.saveFailure !== 'storage') return;
+    this.retryingSave = true;
+    try {
+      await this.sync.retryPersistence();
+    } catch {
+      M3eSnackbar.open('仍未保存，请释放空间或先导出备份。', { duration: 4000 });
+    } finally {
+      this.retryingSave = false;
+    }
   }
 
   private persistUi(): void {
@@ -865,19 +956,14 @@ class AppStore {
       expandedDoneGroupKeys: [...this.expandedDoneGroupKeys],
       localThemeOverride: this.localThemeOverride,
       notificationsEnabled: this.notificationsEnabled,
-    });
+    }).catch(() => M3eSnackbar.open('未能保存本机显示偏好。', { duration: 3000 }));
   }
 
   private commit(next: AppState, undoLabel?: string, notifyUndo = false): void {
     const prev = this.state;
     if (next === prev) return;
-    this.state = next;
-    this.pruneDeletedSelection(next);
-    this.pruneActiveReminders(next);
-    this.persistState(next);
-    this.syncReminders();
+    this.applyExternalState(next);
     this.sync.recordLocalCommit(prev, next);
-    this.android.onTasksMutated();
 
     if (undoLabel) {
       const entry = createUndoEntry(undoLabel, prev, next, generateId);
@@ -894,12 +980,24 @@ class AppStore {
   }
 
   private applyExternalState(next: AppState): void {
+    const prev = this.state;
     this.state = next;
     this.pruneDeletedSelection(next);
     this.pruneActiveReminders(next);
-    this.persistState(next);
-    this.syncReminders();
-    this.android.onTasksMutated();
+    if (this.zoomTaskId && !this.getTaskById(this.zoomTaskId)) this.zoomTaskId = null;
+    if (this.detailTaskId && !this.getTaskById(this.detailTaskId)) this.detailTaskId = null;
+    if (this.addingChildTarget && !this.getTaskById(this.addingChildTarget.parentId)) this.addingChildTarget = null;
+    if (prev.tags !== next.tags) {
+      for (const filter of [this.taskDisplayFilter, this.searchFilter]) {
+        if (filter.tagIds?.some((id) => next.tags[id]?.deletedAt !== null)) {
+          filter.tagIds = filter.tagIds.filter((id) => next.tags[id]?.deletedAt === null);
+        }
+      }
+    }
+    if (!this.android.isNative && (prev.tasks !== next.tasks ||
+        prev.viewConfig.createDefaults.defaultDateReminderTime !== next.viewConfig.createDefaults.defaultDateReminderTime)) {
+      this.syncReminders();
+    }
   }
 
   private pruneActiveReminders(snapshot: AppState): void {
@@ -916,18 +1014,6 @@ class AppStore {
   applyAiProposal(proposal: Proposal): ProposalCommitResult {
     const res = commitProposal(this.state, proposal);
     if (!res.ok) return res;
-    if (
-      this.zoomTaskId &&
-      (!res.state.tasks[this.zoomTaskId] || res.state.tasks[this.zoomTaskId]!.deletedAt !== null)
-    ) {
-      this.zoomTaskId = null;
-    }
-    if (
-      this.detailTaskId &&
-      (!res.state.tasks[this.detailTaskId] || res.state.tasks[this.detailTaskId]!.deletedAt !== null)
-    ) {
-      this.detailTaskId = null;
-    }
     const triagedIds = new Set(
       proposal.operations.filter((op) => op.op === 'triage_inbox').map((op) => op.taskId),
     );
@@ -961,21 +1047,11 @@ class AppStore {
       M3eSnackbar.open('该条目随后已被修改，无法直接撤销。', { duration: 3500 });
       return;
     }
-    this.state = result.state;
-    this.pruneActiveReminders(result.state);
-    this.persistState(result.state);
-    this.syncReminders();
-    if (
-      this.zoomTaskId &&
-      (!this.state.tasks[this.zoomTaskId] || this.state.tasks[this.zoomTaskId]!.deletedAt !== null)
-    ) {
-      this.zoomTaskId = null;
-    }
+    this.commit(result.state);
     M3eSnackbar.open(`已撤销：${entry.label}`, { duration: 2400 });
   }
 
-  navigate(view: BuiltinViewId): void {
-    this.activeDest = { kind: 'builtin-view', view };
+  private resetListInteraction(): void {
     this.zoomTaskId = null;
     this.addingChildTarget = null;
     this.editingRowKey = null;
@@ -985,10 +1061,17 @@ class AppStore {
     this.batchDialogMode = null;
     this.batchPriorityMenu = null;
     this.persistentMenuOpen = false;
-    if (view === 'inbox') this.inboxSkippedIds = [];
+    this.outlineMode = false;
+    this.inboxMode = 'list';
+    this.inboxSkippedIds = [];
   }
 
-  openSettingsSection(section: 'ics-subscriptions'): void {
+  navigate(view: BuiltinViewId): void {
+    this.resetListInteraction();
+    this.activeDest = { kind: 'builtin-view', view };
+  }
+
+  openSettingsSection(section: 'ics-subscriptions' | 'backup'): void {
     this.settingsFocusSection = section;
     this.navigate('settings');
   }
@@ -1017,19 +1100,9 @@ class AppStore {
       if (entry.action === 'quick-add') this.openQuickAdd();
       return;
     }
-    this.persistentMenuOpen = false;
-    this.zoomTaskId = null;
-    this.addingChildTarget = null;
-    this.editingRowKey = null;
-    this.activeRowKey = null;
-    this.selectedTaskIds.clear();
-    this.activeSwipeRowKey = null;
-    this.batchDialogMode = null;
-    this.batchPriorityMenu = null;
-
+    this.resetListInteraction();
     if (entry.kind === 'builtin-view') {
       this.activeDest = { kind: 'builtin-view', view: entry.view };
-      if (entry.view === 'inbox') this.inboxSkippedIds = [];
       return;
     }
     if (entry.kind === 'custom-page') {
@@ -1072,16 +1145,11 @@ class AppStore {
       if (this.activeDest.kind === 'task') {
         this.activeDest = { kind: 'builtin-view', view: 'tasks' };
       }
-      this.addingChildTarget = null;
-      this.editingRowKey = null;
-      this.activeRowKey = null;
-      this.selectedTaskIds.clear();
-      this.activeSwipeRowKey = null;
-      this.batchDialogMode = null;
-      this.batchPriorityMenu = null;
+      this.resetListInteraction();
       return;
     }
     if (!this.state.tasks[taskId] || this.state.tasks[taskId]!.deletedAt !== null) return;
+    this.resetListInteraction();
     if (this.activeDest.kind === 'task') {
       if (taskId === this.activeDest.taskId) {
         this.zoomTaskId = null;
@@ -1097,27 +1165,13 @@ class AppStore {
       }
       this.zoomTaskId = taskId;
     }
-    this.addingChildTarget = null;
-    this.editingRowKey = null;
-    this.activeRowKey = null;
-    this.selectedTaskIds.clear();
-    this.activeSwipeRowKey = null;
-    this.batchDialogMode = null;
-    this.batchPriorityMenu = null;
   }
 
   navigateBackOneLevel(): void {
     if (!this.isDrilledDown || !this.zoomTask) return;
     const parentId = this.zoomTask.parentId;
     if (this.pinnedRootTaskId && (parentId === this.pinnedRootTaskId || parentId === null)) {
-      this.zoomTaskId = null;
-      this.addingChildTarget = null;
-      this.editingRowKey = null;
-      this.activeRowKey = null;
-      this.selectedTaskIds.clear();
-      this.activeSwipeRowKey = null;
-      this.batchDialogMode = null;
-      this.batchPriorityMenu = null;
+      this.resetListInteraction();
     } else {
       this.zoomInto(parentId);
     }
@@ -1125,14 +1179,14 @@ class AppStore {
 
   setInboxMode(mode: InboxMode): void {
     this.inboxMode = mode;
-    if (mode === 'process') {
-      this.inboxSkippedIds = [];
-      this.outlineMode = false;
-    }
+    this.inboxSkippedIds = [];
+    this.outlineMode = false;
+    this.clearSelection();
+    this.activeSwipeRowKey = null;
   }
 
   skipInboxTask(taskId: string): void {
-    this.inboxSkippedIds = [...this.inboxSkippedIds.filter((id) => id !== taskId), taskId];
+    this.inboxSkippedIds.push(taskId);
   }
 
   toggleOutlineMode(force?: boolean): void {
@@ -1283,21 +1337,23 @@ class AppStore {
   }
 
   resetAllViewConfig(): void {
-    const preservedRecent = this.state.viewConfig.recentTargets;
-    const preservedPages = this.state.viewConfig.customPages;
-    const preservedIcs = this.state.viewConfig.icsSubscriptions;
-    const preservedTemplates = this.state.viewConfig.taskTemplates;
-    this.setViewConfig({
-      ...createDefaultViewConfig(),
-      recentTargets: preservedRecent,
-      customPages: preservedPages,
-      icsSubscriptions: preservedIcs,
-      taskTemplates: preservedTemplates,
-    });
-    this.localThemeOverride = null;
-    this.persistUi();
-    this.persistentMenuOpen = false;
-    M3eSnackbar.open('已恢复默认底栏、菜单与显示设置（自定义页面、模板与日历订阅已保留）。', { duration: 3200 });
+    this.confirmDialog = {
+      title: '恢复默认布局？',
+      message: '将重置导航、菜单、外观与显示设置。待办、自定义页面、模板、订阅、快录与清理偏好都会保留。',
+      confirmLabel: '恢复默认布局',
+      onConfirm: () => {
+        const { recentTargets, customPages, icsSubscriptions, taskTemplates, createDefaults,
+          fuzzyTimes, trashRetentionDays } = this.viewConfig;
+        this.setViewConfig({
+          ...createDefaultViewConfig(), recentTargets, customPages, icsSubscriptions, taskTemplates,
+          createDefaults, fuzzyTimes, trashRetentionDays,
+        });
+        this.localThemeOverride = null;
+        this.persistUi();
+        this.persistentMenuOpen = false;
+        M3eSnackbar.open('已恢复默认布局。', { duration: 2400 });
+      },
+    };
   }
 
   setBoardHideEmpty(hide: boolean): void {
@@ -1309,16 +1365,22 @@ class AppStore {
   }
 
   setTrashRetentionDays(days: TrashRetentionDays): void {
-    this.patchViewConfig({ trashRetentionDays: days });
-    if (days > 0) {
-      const purged = purgeExpiredTrash(this.state, this.nowIso(), days);
-      if (purged.purgedCount > 0) {
-        this.state = purged.state;
-        this.persistState(purged.state);
-        this.syncReminders();
-        M3eSnackbar.open(`已清理 ${purged.purgedCount} 条过期回收站记录`, { duration: 2800 });
-      }
+    if (days === this.viewConfig.trashRetentionDays) return;
+    const snapshot = this.state;
+    const { state, purgedCount } = purgeExpiredTrash(snapshot, this.nowIso(), days);
+    if (!purgedCount) {
+      this.patchViewConfig({ trashRetentionDays: days });
+      return;
     }
+    this.confirmDialog = {
+      title: '更改自动清理周期',
+      message: `改为 ${days} 天会立即彻底删除 ${purgedCount} 条过期记录，无法撤销。`,
+      confirmLabel: '更改并清理',
+      onConfirm: () => {
+        if (this.trashSnapshotChanged(snapshot)) return;
+        this.commit(updateViewConfig(state, { trashRetentionDays: days }));
+      },
+    };
   }
 
   openTemplatesDialog(target?: { parentId: string | null; status: 'inbox' | 'active' }): void {
@@ -1352,6 +1414,10 @@ class AppStore {
         parentId: null,
         status: this.createDefaults.defaultDestination,
       };
+    if (resolvedTarget.parentId && !this.getTaskById(resolvedTarget.parentId)) {
+      M3eSnackbar.open('目标清单已删除，请重新选择保存位置。', { duration: 4000 });
+      return false;
+    }
     const res = instantiateTaskTemplate(
       this.state,
       tpl,
@@ -1363,18 +1429,14 @@ class AppStore {
     if (res.count === 0 || res.rootId === null) return false;
     if (resolvedTarget.parentId && res.state.tasks[resolvedTarget.parentId]?.deletedAt === null) {
       this.toggleExpand(resolvedTarget.parentId, true);
-      if (this.builtinRoute === 'inbox') {
+      if (res.state.tasks[res.rootId]?.status === 'inbox') {
         this.toggleExpand(`inbox:${resolvedTarget.parentId}`, true);
       }
     }
-    const rootTask = res.state.tasks[res.rootId];
-    if (
-      rootTask &&
-      Object.values(res.state.tasks).some((t) => t.deletedAt === null && t.parentId === rootTask.id)
-    ) {
-      this.toggleExpand(rootTask.id, true);
-      if (this.builtinRoute === 'inbox' && resolvedTarget.status === 'inbox') {
-        this.toggleExpand(`inbox:${rootTask.id}`, true);
+    if (res.count > 1) {
+      this.toggleExpand(res.rootId, true);
+      if (res.state.tasks[res.rootId]?.status === 'inbox') {
+        this.toggleExpand('inbox:' + res.rootId, true);
       }
     }
     this.commit(res.state, `已从「${tpl.name}」创建 ${res.count} 条待办`, true);
@@ -1534,6 +1596,10 @@ class AppStore {
   }
 
   addTask(input: CreateTaskInput, expandParentKey?: string): string | null {
+    if (input.parentId && !this.getTaskById(input.parentId)) {
+      M3eSnackbar.open('目标清单已删除，未添加待办。请重新选择保存位置。', { duration: 4000 });
+      return null;
+    }
     const res = createTask(this.state, input, this.nowIso(), this.todayYmd, generateId);
     if (!res.task) return null;
     if (input.parentId) {
@@ -1556,6 +1622,10 @@ class AppStore {
     const req = this.pendingOutlinePaste;
     if (!req) return;
     this.pendingOutlinePaste = null;
+    if (req.baseInput.parentId && !this.getTaskById(req.baseInput.parentId)) {
+      M3eSnackbar.open('目标清单已删除，未创建待办。请重新选择保存位置。', { duration: 4000 });
+      return;
+    }
     const { state, createdIds } = createTasksFromOutline(
       this.state,
       req.nodes,
@@ -1564,23 +1634,26 @@ class AppStore {
       this.todayYmd,
       generateId,
     );
-    if (createdIds.length === 0) return;
-    if (req.baseInput.parentId) this.expandedIds.add(req.baseInput.parentId);
-    for (const cid of createdIds) {
-      if (Object.values(state.tasks).some((t) => t.parentId === cid)) {
-        this.expandedIds.add(cid);
-        if (this.builtinRoute === 'inbox') this.expandedIds.add(`inbox:${cid}`);
-      }
+    if (createdIds.length === 0) {
+      M3eSnackbar.open('未创建待办，请检查保存位置后重试。', { duration: 3000 });
+      return;
+    }
+    const parents = new Set(createdIds.map((id) => state.tasks[id]?.parentId));
+    for (const cid of parents) {
+      if (!cid) continue;
+      this.expandedIds.add(cid);
+      if (state.tasks[cid]?.status === 'inbox') this.expandedIds.add(`inbox:${cid}`);
     }
     this.persistUi();
     this.commit(state, `已拆分为 ${createdIds.length} 条待办`, true);
+    req.onSplit?.();
   }
 
   pasteOutlineAsSingle(): void {
     const req = this.pendingOutlinePaste;
     if (!req) return;
     this.pendingOutlinePaste = null;
-    const flattened = req.rawText.replace(/\r?\n+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    const flattened = req.rawText.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
     req.onPasteSingle(flattened);
   }
 
@@ -1620,8 +1693,9 @@ class AppStore {
   }
 
   clearFocusItems(mode: 'carried' | 'all'): void {
-    const label = mode === 'carried' ? '已清理昨日未完焦点' : '已清空今日焦点';
-    const next = clearFocus(this.state, mode, this.todayYmd, this.nowIso());
+    const label = this.taskDisplayMatches ? '已移出符合筛选的焦点' :
+      mode === 'carried' ? '已清理延续焦点' : '已清空今日焦点';
+    const next = clearFocus(this.state, mode, this.todayYmd, this.nowIso(), this.taskDisplayMatches);
     this.commit(next, label, true);
   }
 
@@ -1661,7 +1735,13 @@ class AppStore {
       if (parent) {
         M3eSnackbar.open(`「${parent.title}」的子项已全部完成`, '一并完成上级', {
           duration: 5500,
-          actionCallback: () => this.toggleDone(parentId),
+          actionCallback: () => {
+            const current = this.getTaskById(parentId);
+            if (!current || isTaskClosed(current.status) || current.nonCompletable) return;
+            if (Object.values(this.state.tasks).some((t) => t.parentId === parentId && t.deletedAt === null &&
+              !t.nonCompletable && !isTaskClosed(t.status))) return;
+            this.toggleDone(parentId);
+          },
         });
       }
       return;
@@ -1781,10 +1861,11 @@ class AppStore {
       (r) =>
         r.kind === 'task' &&
         r.task.parentId === task.parentId &&
-        r.task.status !== 'done' &&
+        !isTaskClosed(r.task.status) &&
         r.task.isPinned === task.isPinned,
     );
     const idx = sameParent.findIndex((r) => r.kind === 'task' && r.task.id === id);
+    if (idx < 0) return;
     const target = sameParent[idx + direction];
     if (!target || target.kind !== 'task') return;
     const opts: MoveTaskOptions =
@@ -1796,10 +1877,6 @@ class AppStore {
     const task = this.state.tasks[id];
     if (!task) return;
     const next = softDeleteTask(this.state, id, this.nowIso());
-    if (this.zoomTaskId === id || (this.zoomTaskId && next.tasks[this.zoomTaskId]?.deletedAt !== null)) {
-      this.zoomTaskId = null;
-    }
-    if (this.detailTaskId === id) this.detailTaskId = null;
     this.commit(next, `已移入回收站「${task.title}」`, true);
   }
 
@@ -1810,17 +1887,23 @@ class AppStore {
     this.commit(next, `已恢复「${task.title}」`, true);
   }
 
+  private trashSnapshotChanged(snapshot: AppState): boolean {
+    if (snapshot === this.state) return false;
+    M3eSnackbar.open('数据已变化，请重新确认要清理的内容。', { duration: 3500 });
+    return true;
+  }
+
   requestPurge(id: string): void {
     const task = this.state.tasks[id];
-    if (!task) return;
+    if (!task || task.deletedAt === null) return;
+    const snapshot = this.state;
     this.confirmDialog = {
       title: '彻底删除待办',
       message: `将永久删除「${task.title}」及其一同删除的子项，此操作不可撤销。`,
       confirmLabel: '彻底删除',
       onConfirm: () => {
-        this.state = purgeTask(this.state, id);
-        this.persistState(this.state);
-        this.syncReminders();
+        if (this.trashSnapshotChanged(snapshot)) return;
+        this.commit(purgeTask(snapshot, id));
         M3eSnackbar.open('已彻底删除。', { duration: 2400 });
       },
     };
@@ -1828,14 +1911,14 @@ class AppStore {
 
   requestEmptyTrash(): void {
     if (this.trashItems.length === 0) return;
+    const snapshot = this.state;
     this.confirmDialog = {
       title: '清空回收站',
       message: `将永久删除回收站中的全部 ${this.trashItems.length} 组条目，此操作不可撤销。`,
       confirmLabel: '清空',
       onConfirm: () => {
-        this.state = emptyTrash(this.state);
-        this.persistState(this.state);
-        this.syncReminders();
+        if (this.trashSnapshotChanged(snapshot)) return;
+        this.commit(emptyTrash(snapshot));
         M3eSnackbar.open('回收站已清空。', { duration: 2400 });
       },
     };
@@ -1914,8 +1997,10 @@ class AppStore {
     }
     const fallbackHost = new URL(normalizedUrl).hostname || normalizedUrl;
     const name = input.name.trim() || fallbackHost;
-    const parentId =
-      input.parentId && this.state.tasks[input.parentId]?.deletedAt === null ? input.parentId : null;
+    const parentId = input.parentId || null;
+    if (parentId && !this.getTaskById(parentId)?.isList) {
+      return { ok: false, error: '目标清单已不可用，请重新选择' };
+    }
     const mode: 'import' | 'overlay' = input.mode === 'overlay' ? 'overlay' : 'import';
     const rawColor = typeof input.color === 'string' ? input.color.trim() : '';
     const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#2b5f8a';
@@ -1945,7 +2030,7 @@ class AppStore {
     if (existing.mode === normalizedMode) return;
     this.patchViewConfig({
       icsSubscriptions: this.viewConfig.icsSubscriptions.map((sub) =>
-        sub.id === id ? { ...sub, mode: normalizedMode } : sub,
+        sub.id === id ? { ...sub, mode: normalizedMode, lastCount: 0, lastSyncedAt: null, lastError: null } : sub,
       ),
     });
     if (normalizedMode === 'import') {
@@ -1983,6 +2068,10 @@ class AppStore {
     const sub = this.viewConfig.icsSubscriptions.find((s) => s.id === id);
     if (!sub) return false;
     if (this.syncingIcsIds[id]) return false;
+    const epoch = this.restoreEpoch;
+    const stillCurrent = (latest: IcsSubscription) => this.restoreEpoch === epoch &&
+      latest.url === sub.url && latest.enabled === sub.enabled && latest.mode === sub.mode &&
+      latest.targetStatus === sub.targetStatus && latest.parentId === sub.parentId;
     this.syncingIcsIds = { ...this.syncingIcsIds, [id]: true };
 
     try {
@@ -1992,7 +2081,7 @@ class AppStore {
         headers: { Accept: 'text/calendar, text/plain;q=0.9, */*;q=0.8' },
       });
       const latestSub = this.viewConfig.icsSubscriptions.find((s) => s.id === id);
-      if (!latestSub) return false;
+      if (!latestSub || !stillCurrent(latestSub)) return false;
 
       if (res.status < 200 || res.status >= 300) {
         const errMsg =
@@ -2010,7 +2099,7 @@ class AppStore {
         return false;
       }
 
-      if (!res.body.trim() || !/BEGIN:VCALENDAR/i.test(res.body)) {
+      if (!/BEGIN:VCALENDAR/i.test(res.body) || !/END:VCALENDAR/i.test(res.body)) {
         const errMsg = '这个链接返回的不是日历文件（.ics），请检查是否复制成了网页地址';
         this.patchViewConfig({
           icsSubscriptions: this.viewConfig.icsSubscriptions.map((s) =>
@@ -2060,6 +2149,15 @@ class AppStore {
         return true;
       }
 
+      if (latestSub.parentId && !this.getTaskById(latestSub.parentId)?.isList) {
+        const lastError = '目标清单已删除或不再是清单，未导入。请恢复清单或重新订阅。';
+        this.patchViewConfig({
+          icsSubscriptions: this.icsSubscriptions.map((s) => s.id === id ? { ...s, lastError } : s),
+        });
+        if (!options?.silent) M3eSnackbar.open(lastError, { duration: 4000 });
+        return false;
+      }
+
       const nowIso = this.nowIso();
       const result = applyIcsImport(
         this.state,
@@ -2089,7 +2187,7 @@ class AppStore {
       return true;
     } catch {
       const latestSub = this.viewConfig.icsSubscriptions.find((s) => s.id === id);
-      if (!latestSub) return false;
+      if (!latestSub || !stillCurrent(latestSub)) return false;
       const errMsg = this.android.isNative
         ? '无法连接这个日历地址，请检查网络或链接是否可访问'
         : '浏览器拦截了这个日历链接（跨站限制）。建议在 Android 客户端直接订阅，或下载 .ics 文件后手动导入';
@@ -2110,15 +2208,19 @@ class AppStore {
   async refreshAllIcsSubscriptions(options?: { silent?: boolean; onlyStale?: boolean }): Promise<void> {
     const staleThresholdMs = 30 * 60 * 1000;
     const nowMs = Date.now();
+    const epoch = this.restoreEpoch;
     const targets = this.viewConfig.icsSubscriptions.filter((sub) => {
       if (!sub.enabled) return false;
       if (options?.onlyStale && sub.lastSyncedAt) {
+        if (sub.mode === 'overlay' && !loadIcsOverlayRaw(sub.id)) return true;
         const syncedMs = Date.parse(sub.lastSyncedAt);
         if (Number.isFinite(syncedMs) && nowMs - syncedMs < staleThresholdMs) return false;
       }
       return true;
     });
     for (const sub of targets) {
+      if (epoch !== this.restoreEpoch) break;
+      if (!this.icsSubscriptions.some((current) => current.id === sub.id && current.enabled)) continue;
       await this.refreshIcsSubscription(sub.id, { silent: options?.silent });
     }
   }
@@ -2154,33 +2256,42 @@ class AppStore {
   }
 
   restoreFromJson(rawJson: string): { ok: true } | { ok: false; message: string } {
+    if (this.saveFailure) return { ok: false, message: '本机有未保存的修改，请先导出备份并解决保存问题。' };
     const parsed = parseSnapshotToState(rawJson);
     if (!parsed.ok) return { ok: false, message: parsed.message };
     const wasBound = this.sync.binding !== null;
     this.undoStack = [];
-    this.state = parsed.state;
-    this.zoomTaskId = null;
-    this.detailTaskId = null;
-    this.addingChildTarget = null;
-    this.editingRowKey = null;
+    this.restoreEpoch += 1;
+    this.resetListInteraction();
+    this.taskDisplayFilter = {};
+    this.searchFilter = {};
+    this.boardParentId = null;
+    this.boardTagFilter = [];
+    this.expandedIds.clear();
+    this.expandedDoneGroupKeys.clear();
+    this.collapsedTagKeys.clear();
+    this.localThemeOverride = null;
+    this.persistUi();
     this.quickAddPreset = null;
-    this.activeSwipeRowKey = null;
-    this.selectedTaskIds.clear();
-    this.batchDialogMode = null;
-    this.batchPriorityMenu = null;
     this.saveTemplateTaskId = null;
     this.templatesDialogOpen = false;
     this.templatesDialogTarget = null;
     this.activeReminders = [];
+    for (const previous of this.icsSubscriptions) {
+      if (previous.mode !== 'overlay') continue;
+      const retained = parsed.state.viewConfig.icsSubscriptions.some((s) =>
+        s.id === previous.id && s.url === previous.url && s.mode === 'overlay');
+      if (!retained) removeIcsOverlayRaw(previous.id);
+    }
     this.icsOverlayVersion += 1;
-    this.persistState(parsed.state);
-    this.syncReminders();
-    void this.sync.disconnect(parsed.state);
-    this.android.onTasksMutated();
-    M3eSnackbar.open(
-      wasBound ? '已从备份恢复全部数据，并已自动断开原有 WebDAV 同步绑定。' : '已从备份恢复全部数据。',
-      { duration: 4200 },
-    );
+    this.applyExternalState(parsed.state);
+    void this.sync.disconnect(parsed.state).then(() => {
+      if (this.saveFailure) return;
+      M3eSnackbar.open(
+        wasBound ? '已从备份恢复全部数据，并已自动断开原有 WebDAV 同步绑定。' : '已从备份恢复全部数据。',
+        { duration: 4200 },
+      );
+    }).catch(() => M3eSnackbar.open('恢复未完成，请检查本地存储和同步设置。', { duration: 4000 }));
     return { ok: true };
   }
 
@@ -2239,6 +2350,21 @@ class AppStore {
     return out;
   }
 
+  // Moving/deleting an ancestor already includes all its descendants, even
+  // if the user selected a child first or selected rows in different groups.
+  private selectedRoots(): Task[] {
+    const selected = this.getSelectedLiveTasks();
+    if (selected.length < 2) return selected;
+    return selected.filter((task) => {
+      let parent = task.parentId;
+      while (parent) {
+        if (this.selectedTaskIds.has(parent)) return false;
+        parent = this.state.tasks[parent]?.parentId ?? null;
+      }
+      return true;
+    });
+  }
+
   toggleTaskSelected(id: string, force?: boolean): void {
     const task = this.state.tasks[id];
     if (!task || task.deletedAt !== null) {
@@ -2282,10 +2408,10 @@ class AppStore {
 
   batchComplete(): void {
     const targets = this.getSelectedLiveTasks().filter(
-      (t) => !t.nonCompletable && t.status !== 'done',
+      (t) => !t.nonCompletable && !isTaskClosed(t.status),
     );
     if (targets.length === 0) {
-      M3eSnackbar.open('所选项均为持久清单或已完成', { duration: 2400 });
+      M3eSnackbar.open('所选项均为持久清单或已结束', { duration: 2400 });
       return;
     }
     const now = this.nowIso();
@@ -2388,9 +2514,13 @@ class AppStore {
   }
 
   batchMove(parentId: string | null, options: MoveTaskOptions = {}): void {
-    const targets = this.getSelectedLiveTasks();
+    const targets = this.selectedRoots();
     if (targets.length === 0) {
       this.clearSelection();
+      return;
+    }
+    if (parentId !== null && targets.some((task) => task.id === parentId || isDescendant(this.state.tasks, task.id, parentId))) {
+      M3eSnackbar.open('不能移入所选待办或其子项。', { duration: 3000 });
       return;
     }
     const now = this.nowIso();
@@ -2399,11 +2529,12 @@ class AppStore {
     for (const target of targets) {
       const current = nextState.tasks[target.id];
       if (!current || current.deletedAt !== null) continue;
-      if (parentId !== null && (parentId === current.id || isDescendant(nextState.tasks, current.id, parentId))) {
-        continue;
-      }
       const res = moveTask(nextState, current.id, parentId, options, now);
-      if (res.ok && res.state !== nextState) {
+      if (!res.ok) {
+        M3eSnackbar.open('未移动待办，请重新选择目标。', { duration: 3000 });
+        return;
+      }
+      if (res.state !== nextState) {
         nextState = res.state;
         movedCount += 1;
       }
@@ -2444,7 +2575,7 @@ class AppStore {
 
   batchToggleFocus(): void {
     const targets = this.getSelectedLiveTasks().filter(
-      (t) => !t.nonCompletable && t.status !== 'done',
+      (t) => !t.nonCompletable && !isTaskClosed(t.status),
     );
     if (targets.length === 0) {
       M3eSnackbar.open('所选项不支持设为今日焦点', { duration: 2400 });
@@ -2472,7 +2603,7 @@ class AppStore {
   }
 
   batchSoftDelete(): void {
-    const targets = this.getSelectedLiveTasks();
+    const targets = this.selectedRoots();
     if (targets.length === 0) {
       this.clearSelection();
       return;
@@ -2487,12 +2618,6 @@ class AppStore {
       deletedRoots += 1;
     }
     if (nextState !== this.state) {
-      if (this.zoomTaskId && nextState.tasks[this.zoomTaskId]?.deletedAt !== null) {
-        this.zoomTaskId = null;
-      }
-      if (this.detailTaskId && nextState.tasks[this.detailTaskId]?.deletedAt !== null) {
-        this.detailTaskId = null;
-      }
       this.commit(nextState, `已移入回收站 ${deletedRoots} 项`, true);
     }
     this.clearSelection();

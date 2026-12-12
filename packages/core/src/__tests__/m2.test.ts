@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addDaysYmd,
   addMenuItem,
   addMonthsClamped,
   addNavEntry,
   applyBoardDrop,
+  applyIcsImport,
+  compareDue,
+  convertZonedDateTimeToLocal,
   clearNavEntries,
   computeNextReminder,
   createDefaultViewConfig,
@@ -12,12 +16,18 @@ import {
   createTask,
   deriveContextFromFilter,
   ensurePersistentMenu,
+  exportCsv,
+  exportIcs,
+  exportMarkdown,
   exportSnapshot,
   findDueReminders,
+  formatLocalIso,
   matchesTaskFilter,
+  parseIcsOverlayEvents,
   parseMarkdown,
   parseQuickCapture,
   parseSnapshotToState,
+  previewIcsImport,
   previewSnapshot,
   projectBoardColumns,
   projectCalendar,
@@ -133,7 +143,155 @@ describe('recurrence advancement with month-end clamping and child reset toggle'
   });
 });
 
+describe('backup integrity and local calendar boundaries', () => {
+  it('rejects partial or ambiguous replacements in preview and restore alike', () => {
+    const task = { id: 'first', title: '保留', status: 'active' };
+    const tag = { id: 'tag', name: '工作' };
+    for (const broken of [
+      { tasks: [task, { ...task, title: '覆盖' }] },
+      { tags: [tag, tag] },
+      { tasks: [task, { ...task, id: '__proto__' }] },
+      { tasks: [task, { ...task, id: 'bad', status: 'constructor' }] },
+      { tasks: [task, { ...task, id: 'bad', dueAt: '2026-02-29' }] },
+      { tasks: [task, { ...task, id: 'bad', scheduledAt: '2026-12-01T24:01' }] },
+      { tasks: [task, { ...task, id: 'bad', parentId: 'missing' }] },
+      { tasks: [{ ...task, parentId: 'b' }, { ...task, id: 'b', parentId: task.id }] },
+    ]) {
+      const raw = JSON.stringify({ schemaVersion: 2, tasks: [task], tags: [tag], ...broken });
+      expect(previewSnapshot(raw)).toMatchObject({ ok: false, reason: 'INVALID_SHAPE' });
+      expect(parseSnapshotToState(raw)).toMatchObject({ ok: false, reason: 'INVALID_SHAPE' });
+    }
+  });
+
+  it('restores a BOM-prefixed backup with child first, deduped tags and a cleared deadline', () => {
+    const raw = '\uFEFF' + JSON.stringify({
+      schemaVersion: 1,
+      tasks: [
+        { id: 'c', parentId: 'p', title: '子项', status: 'active', scheduledAt: `${TODAY}T08:30`, clearDue: true,
+          tagIds: ['a', 'missing', 'a', 'deleted'] },
+        { id: 'p', title: '计划', status: 'active' },
+      ],
+      tags: [{ id: 'a', name: '唯一' }, { id: 'deleted', name: '旧', deletedAt: NOW }],
+    });
+    expect(previewSnapshot(raw)).toMatchObject({ ok: true, counts: { active: 2, tags: 1 } });
+    const result = parseSnapshotToState(raw);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.state.tasks.p?.isList).toBe(true);
+    expect(result.state.tasks.c).toMatchObject({ scheduledHasTime: true, tagIds: ['a'] });
+    expect(resolveDue(result.state.tasks.c!)).toBeNull();
+  });
+
+  it('keeps four-digit calendar years and compares equivalent local time precision equally', () => {
+    expect(addDaysYmd('0099-12-31', 1)).toBe('0100-01-01');
+    const due = { value: `${TODAY}T10:00`, hasTime: true, fromSchedule: false };
+    expect(compareDue(due, { ...due, value: `${TODAY}T10:00:00` })).toBe(0);
+  });
+});
+
+describe('calendar interchange boundaries', () => {
+  it('uses one winning revision per occurrence, links forward references once and prevents cycles in preview', () => {
+    const raw = [
+      'BEGIN:VTODO', 'UID:c', 'SUMMARY:更新', 'SEQUENCE:2', 'RELATED-TO:p', 'END:VTODO',
+      'BEGIN:VTODO', 'UID:c', 'SUMMARY:过期', 'SEQUENCE:1', 'CATEGORIES:旧', 'END:VTODO',
+      'BEGIN:VTODO', 'UID:p', 'SUMMARY:父项', 'RELATED-TO:c', 'END:VTODO',
+      'BEGIN:VTODO', 'UID:c', 'RECURRENCE-ID;VALUE=DATE:20261212', 'SUMMARY:单期', 'END:VTODO',
+    ].join('\r\n');
+    const nextId = makeIdGen();
+    const empty = createEmptyState();
+    expect(previewIcsImport(raw, empty)).toMatchObject({ toCreate: 3, toUpdate: 0, linkedChildren: 1 });
+    const imported = applyIcsImport(empty, raw, NOW, nextId);
+    expect(imported).toMatchObject({ created: 3, updated: 0, linkedChildren: 1 });
+    const tasks = Object.values(imported.state.tasks);
+    const parent = tasks.find((t) => t.title === '父项')!;
+    expect(parent).toMatchObject({ isList: true, parentId: null });
+    expect(tasks.find((t) => t.title === '更新')?.parentId).toBe(parent.id);
+    expect(tasks.find((t) => t.title === '单期')?.parentId).toBeNull();
+    expect(Object.values(imported.state.tags)).toEqual([]);
+    expect(applyIcsImport(imported.state, raw, NOW, nextId)).toMatchObject({ created: 0, updated: 3 });
+  });
+
+  it('round-trips escaped text, categories, completed dates and cleared schedule ranges without duplicating local IDs', () => {
+    const id = makeIdGen();
+    const tag = createTag(createEmptyState(), 'a,b', null, NOW, id);
+    const task = addTask(tag.state, id, {
+      title: '核对', status: 'done', note: 'C:\\new\\note\n第二行', tagIds: [tag.tag!.id],
+      scheduledAt: `${TODAY}T08:00`, scheduledEndAt: `${TODAY}T09:30`, scheduledHasTime: true, clearDue: true,
+    });
+    const text = exportIcs(task.state, 'vtodo', NOW);
+    expect(previewIcsImport(text, task.state)).toMatchObject({ toCreate: 0, toUpdate: 1 });
+    const imported = applyIcsImport(createEmptyState(), text, '2026-12-13T00:00:00.000Z', id);
+    const restored = Object.values(imported.state.tasks)[0]!;
+    expect(restored).toMatchObject({ note: task.state.tasks[task.id]!.note, completedAt: NOW,
+      scheduledEndAt: `${TODAY}T09:30`, clearDue: true });
+    expect(resolveDue(restored)).toBeNull();
+    expect(Object.values(imported.state.tags).map((t) => t.name)).toEqual(['a,b']);
+  });
+
+  it('does not erase dates on a malformed update or revive a cleared deadline without a valid DUE', () => {
+    const id = makeIdGen();
+    const raw = 'BEGIN:VTODO\nUID:t\nSUMMARY:计划\nDTSTART:20261210T090000\nEND:VTODO';
+    const first = applyIcsImport(createEmptyState(), raw, NOW, id);
+    const key = Object.keys(first.state.tasks)[0]!;
+    const cleared = updateTask(first.state, key, { clearDue: true }, NOW, TODAY);
+    const broken = raw.replace('20261210T090000', '20260230T090000\nDUE:20261210T256000');
+    const update = applyIcsImport(cleared, broken, NOW, id);
+    expect(update.warnings[0]?.reason).toContain('DTSTART');
+    expect(update.state.tasks[key]?.scheduledAt).toBe(`${TODAY}T09:00`);
+    expect(resolveDue(update.state.tasks[key]!)).toBeNull();
+    const valid = applyIcsImport(update.state, raw.replace('END:', 'DUE;VALUE=DATE:20261212\nEND:'), NOW, id);
+    expect(resolveDue(valid.state.tasks[key]!)).toEqual({ value: '2026-12-12', hasTime: false, fromSchedule: false });
+  });
+
+  it('preserves source wall time through DST, including RFC gap and overlap rules', () => {
+    const local = (iso: string) => formatLocalIso(new Date(iso)).slice(0, 16);
+    const zone = 'America/New_York';
+    const gap = convertZonedDateTimeToLocal(2026, 3, 8, 2, 30, 0, zone)!;
+    expect(`${gap.ymd}T${gap.hm}`).toBe(local('2026-03-08T07:30:00Z'));
+    const overlap = convertZonedDateTimeToLocal(2026, 11, 1, 1, 30, 0, zone)!;
+    expect(`${overlap.ymd}T${overlap.hm}`).toBe(local('2026-11-01T05:30:00Z'));
+    const raw = [
+      'BEGIN:VEVENT', 'UID:dst', 'DTSTART;TZID=America/New_York:20260307T090000',
+      'RRULE:FREQ=DAILY;COUNT=2', 'END:VEVENT',
+    ].join('\n');
+    const events = parseIcsOverlayEvents(raw, { id: 'a', name: '日历' }, '2026-03-06', '2026-03-10');
+    expect(events.map((e) => `${e.startYmd}T${e.startTime}`)).toEqual([
+      local('2026-03-07T14:00:00Z'), local('2026-03-08T13:00:00Z'),
+    ]);
+  });
+
+  it('shows long-running series once per day and treats midnight DTEND as exclusive in the overlay', () => {
+    const series = 'BEGIN:VEVENT\nUID:old\nDTSTART:20000101T230000\nDTEND:20000102T000000\nRRULE:FREQ=DAILY\nEND:VEVENT';
+    const events = parseIcsOverlayEvents(`${series}\n${series}`, { id: 'a', name: '日历' }, TODAY, TODAY);
+    expect(events.map(({ startYmd, endYmd }) => [startYmd, endYmd])).toEqual([[TODAY, '2026-12-11']]);
+  });
+
+  it('preserves due-only VEVENT round trips and keeps group and path context in both archives', () => {
+    const id = makeIdGen();
+    const root = addTask(createEmptyState(), id, { title: '父,项', status: 'active' });
+    const child = addTask(root.state, id, { title: '子项', parentId: root.id, dueAt: TODAY });
+    const state = addTask(child.state, id, { title: '待整理', status: 'inbox' }).state;
+    const text = exportIcs(state, 'vevent', NOW);
+    expect(text).not.toContain('RELATED-TO');
+    const restored = applyIcsImport(createEmptyState(), text, NOW, id);
+    expect(Object.values(restored.state.tasks)[0]).toMatchObject({ dueAt: TODAY, scheduledAt: null });
+    expect(exportCsv(state)).toContain(`\r\n${child.id},${root.id},"父,项",子项,`);
+    const markdown = exportMarkdown(state);
+    expect(markdown).toContain('- [ ] 父,项\n  - [ ] 子项');
+    expect(markdown).toContain('## 收集箱\n\n- [ ] 待整理');
+  });
+});
+
 describe('quick capture rule parser', () => {
+  it('keeps invalid dates literal, resolves leap dates and does not retain superseded end times', () => {
+    expect(parseQuickCapture('复盘 @2-29', TODAY).scheduledAt).toBe('2028-02-29');
+    expect(parseQuickCapture('核对2026年2月29日', TODAY)).toMatchObject({ title: '核对2026年2月29日', scheduledAt: null });
+    expect(parseQuickCapture('复盘 每周日', TODAY)).toMatchObject({ title: '复盘', scheduledAt: '2026-12-13' });
+    expect(parseQuickCapture('开会 09:00-10:30', TODAY)).toMatchObject({ title: '开会', scheduledEndAt: `${TODAY}T10:30` });
+    expect(parseQuickCapture('开会 @09:00-10:30 @14:00', TODAY)).toMatchObject({
+      scheduledAt: `${TODAY}T14:00`, scheduledEndAt: null,
+    });
+  });
+
   it('parses Chinese relative dates, times, priorities, and tags defaulting dates to scheduledAt', () => {
     const a = parseQuickCapture('写发布说明 @明天 @15:00 !高 #发布 #后端', TODAY);
     expect(a.title).toBe('写发布说明');
@@ -161,6 +319,11 @@ describe('quick capture rule parser', () => {
 });
 
 describe('safe Markdown AST parser', () => {
+  it('truncates the summary at a character boundary even for supplementary Chinese characters', () => {
+    expect(stripMarkdownSummary('**𠀀中文**', 2)).toBe('𠀀…');
+    expect(stripMarkdownSummary('标题', 0)).toBe('');
+  });
+
   it('blocks unsafe link schemes, preserves plain text without HTML execution, and strips summaries', () => {
     expect(sanitizeHref('https://example.com')).toBe('https://example.com');
     expect(sanitizeHref('mailto:a@b.com')).toBe('mailto:a@b.com');
@@ -248,7 +411,7 @@ describe('Dynamic Board 4 dimensions & drop semantics', () => {
       NOW,
       TODAY,
     );
-    if (strippedOne.ok) expect(strippedOne.state.tasks[item.id]!.tagIds).toEqual([tKeep.tag!.id]);
+    expect(strippedOne).toMatchObject({ ok: true, state: { tasks: { [item.id]: { tagIds: [tKeep.tag!.id] } } } });
 
     // 3. Due-bucket board: dropping to 'none' clears due via clearDue without touching scheduledAt; 'week' requests explicit date.
     const clearedDue = applyBoardDrop(

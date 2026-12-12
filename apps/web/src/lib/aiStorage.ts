@@ -1,4 +1,4 @@
-import { DEFAULT_AI_BASE_URLS, type AiEndpointConfig, type AiProvider } from '@siutracker/core';
+import { DEFAULT_AI_BASE_URLS, isValidAiBaseUrl, type AiEndpointConfig, type AiProvider } from '@siutracker/core';
 import { androidNative, isAndroidNative } from './androidBridge';
 
 export type AiSecretMode = 'session' | 'local';
@@ -33,12 +33,12 @@ export function getDefaultAiConfig(): StoredAiConfig {
 function normalizeConfig(raw: Partial<StoredAiConfig> | null | undefined): StoredAiConfig {
   const defaults = getDefaultAiConfig();
   const provider: AiProvider =
-    raw?.provider && raw.provider in VALID_PROVIDERS ? raw.provider : defaults.provider;
+    typeof raw?.provider === 'string' && Object.hasOwn(VALID_PROVIDERS, raw.provider) ? raw.provider : defaults.provider;
   const rawBaseUrl = typeof raw?.baseUrl === 'string' ? raw.baseUrl.trim() : '';
   const baseUrl = rawBaseUrl || DEFAULT_AI_BASE_URLS[provider];
   const rawModel = typeof raw?.model === 'string' ? raw.model.trim() : '';
   const model = rawModel || defaults.model;
-  const webLocalRiskAccepted = Boolean(raw?.webLocalRiskAccepted);
+  const webLocalRiskAccepted = raw?.webLocalRiskAccepted === true;
 
   let secretMode: AiSecretMode =
     raw?.secretMode === 'local' || raw?.secretMode === 'session'
@@ -49,7 +49,7 @@ function normalizeConfig(raw: Partial<StoredAiConfig> | null | undefined): Store
   }
 
   return {
-    enabled: Boolean(raw?.enabled),
+    enabled: raw?.enabled === true && raw.provider === provider && Boolean(rawModel) && isValidAiBaseUrl(rawBaseUrl),
     provider,
     baseUrl,
     model,
@@ -59,7 +59,6 @@ function normalizeConfig(raw: Partial<StoredAiConfig> | null | undefined): Store
 }
 
 export function loadAiConfig(): StoredAiConfig {
-  if (typeof localStorage === 'undefined') return getDefaultAiConfig();
   try {
     const raw = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
     if (!raw) return getDefaultAiConfig();
@@ -72,13 +71,7 @@ export function loadAiConfig(): StoredAiConfig {
 
 export function saveAiConfig(config: StoredAiConfig): StoredAiConfig {
   const normalized = normalizeConfig(config);
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
-    } catch {
-      // Ignore storage quota restrictions.
-    }
-  }
+  localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
   return normalized;
 }
 
@@ -90,37 +83,11 @@ export async function loadAiSecret(
   config: Pick<StoredAiConfig, 'secretMode' | 'webLocalRiskAccepted'>,
 ): Promise<string> {
   if (isAndroidNative()) {
-    try {
-      const res = await androidNative.loadSecrets(config.secretMode, 'ai');
-      const loaded = res.found && typeof res.password === 'string' ? res.password.trim() : '';
-      memoryApiKey = loaded;
-      return loaded;
-    } catch {
-      memoryApiKey = '';
-      return '';
-    }
+    const res = await androidNative.loadSecrets(config.secretMode, 'ai');
+    memoryApiKey = res.found && typeof res.password === 'string' ? res.password.trim() : '';
+  } else if (config.secretMode === 'local' && config.webLocalRiskAccepted) {
+    memoryApiKey = (localStorage.getItem(AI_SECRET_STORAGE_KEY) ?? '').trim();
   }
-
-  if (config.secretMode === 'session') {
-    return memoryApiKey;
-  }
-
-  if (!config.webLocalRiskAccepted) {
-    return memoryApiKey;
-  }
-
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const saved = (localStorage.getItem(AI_SECRET_STORAGE_KEY) ?? '').trim();
-      if (saved) {
-        memoryApiKey = saved;
-        return saved;
-      }
-    } catch {
-      // Ignore storage read restrictions.
-    }
-  }
-
   return memoryApiKey;
 }
 
@@ -129,58 +96,20 @@ export async function saveAiSecret(
   config: Pick<StoredAiConfig, 'secretMode' | 'webLocalRiskAccepted'>,
 ): Promise<void> {
   const trimmed = apiKey.trim();
-  memoryApiKey = trimmed;
-
   if (isAndroidNative()) {
-    if (!trimmed) {
-      await androidNative.clearSecrets('ai');
-      return;
-    }
-    await androidNative.saveSecrets(config.secretMode, trimmed, null, 'ai');
-    return;
+    if (trimmed) await androidNative.saveSecrets(config.secretMode, trimmed, null, 'ai');
+    else await androidNative.clearSecrets('ai');
+  } else if (config.secretMode === 'session' || !trimmed) {
+    localStorage.removeItem(AI_SECRET_STORAGE_KEY);
+  } else {
+    if (!config.webLocalRiskAccepted) throw new Error('请先确认浏览器明文存储风险提示，再保存本地密钥。');
+    localStorage.setItem(AI_SECRET_STORAGE_KEY, trimmed);
   }
-
-  if (config.secretMode === 'session') {
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.removeItem(AI_SECRET_STORAGE_KEY);
-      } catch {
-        // Ignore storage removal error.
-      }
-    }
-    return;
-  }
-
-  if (!config.webLocalRiskAccepted) {
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.removeItem(AI_SECRET_STORAGE_KEY);
-      } catch {
-        // Ignore storage removal error.
-      }
-    }
-    throw new Error('请先确认浏览器明文存储风险提示，再保存本地密钥。');
-  }
-
-  if (typeof localStorage !== 'undefined') {
-    if (trimmed) {
-      localStorage.setItem(AI_SECRET_STORAGE_KEY, trimmed);
-    } else {
-      localStorage.removeItem(AI_SECRET_STORAGE_KEY);
-    }
-  }
+  memoryApiKey = trimmed;
 }
 
 export async function clearAiSecret(): Promise<void> {
+  if (isAndroidNative()) await androidNative.clearSecrets('ai');
+  else localStorage.removeItem(AI_SECRET_STORAGE_KEY);
   memoryApiKey = '';
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.removeItem(AI_SECRET_STORAGE_KEY);
-    } catch {
-      // Ignore storage removal error.
-    }
-  }
-  if (isAndroidNative()) {
-    await androidNative.clearSecrets('ai');
-  }
 }

@@ -22,11 +22,13 @@ import {
   previewIcsImport,
   pruneExpiredTombstones,
   purgeTask,
+  rebaseSyncResult,
   receiveHlc,
   recordStateDelta,
   rekeyRemoteVault,
   removeRemotePeer,
   restoreConflictLoser,
+  sealDeviceEnvelope,
   softDeleteTask,
   syncOnce,
   tickHlc,
@@ -217,6 +219,31 @@ const cryptoPort = makeRuntimeCrypto();
 const NOW_ISO = '2026-12-10T12:00:00.000Z';
 const TODAY = '2026-12-10';
 const NOW_MS = Date.parse(NOW_ISO);
+
+async function prepareVault() {
+  const dav = new MemoryWebDav();
+  const deps = {
+    http: dav, crypto: cryptoPort, nextId: makeIdGen('vault'),
+    nowIso: () => NOW_ISO, nowMs: () => NOW_MS, pbkdf2Iterations: 10_000,
+  };
+  const state = createTask(createEmptyState(), { title: '原待办' }, NOW_ISO, TODAY, () => 't').state;
+  const phone = await initializeRemoteVault({
+    endpoint: ENDPOINT, deviceId: 'phone', deviceLabel: 'Phone', passphrase: null,
+    localState: state, localMeta: null, deps,
+  });
+  if (!phone.ok) throw new Error(phone.message);
+  const join = {
+    endpoint: ENDPOINT, manifest: phone.binding.manifest, key: null, localMeta: null,
+    deviceId: 'desk', deviceLabel: 'Desktop', resolution: 'merge' as const, localState: createEmptyState(), deps,
+  };
+  const sync = {
+    binding: phone.binding, password: ENDPOINT.password, key: null, localDirty: false,
+    localState: phone.state, localMeta: phone.meta, lastPublishedHlc: phone.lastPublishedHlc,
+    deviceLabel: 'Phone', peerCache: phone.peerCache, deps,
+  };
+  dav.requests = [];
+  return { dav, join, sync };
+}
 
 describe('HLC monotonicity & WebDAV PROPFIND XML parsing', () => {
   it('stays strictly monotonic even when local clock moves backward', () => {
@@ -568,6 +595,56 @@ describe('Field-group HLC merge, vectorClock conflict filtering, cycle break, an
     expect(mergedTags.conflicts.some((c) => c.reason === 'duplicate-tag-name')).toBe(true);
     expect(peerBase.deviceId).toBe('devA');
   });
+
+  it('rebases edits made during a pull, even with clock skew, without reviving a purged row', () => {
+    const empty = createEmptyState();
+    const one = createTask(empty, { title: 'before' }, NOW_ISO, TODAY, () => 't').state;
+    const before = createTask(one, { title: 'doomed' }, NOW_ISO, TODAY, () => 'gone').state;
+    const base = stepDelta(empty, before, createEmptySyncMeta(), 'phone', NOW_MS);
+    const remote = stepDelta(before, updateTask(before, 't', { title: 'peer', note: 'remote note' }, NOW_ISO, TODAY),
+      base.meta, 'desk', NOW_MS + 60_000);
+    const pending = mergeDevicePayloads({
+      localState: before, localMeta: base.meta, localDeviceId: 'phone', nowIso: NOW_ISO, nowMs: NOW_MS,
+      peers: [buildDevicePayload(remote.state, remote.meta, 'desk', 'Desktop', NOW_ISO, CURRENT_SCHEMA_VERSION)],
+      nextId: makeIdGen(),
+    });
+    const latest = purgeTask(softDeleteTask(updateTask(before, 't', { title: 'local' }, NOW_ISO, TODAY), 'gone', NOW_ISO), 'gone');
+    const delta = recordStateDelta(before, latest, base.meta, 'phone', NOW_MS + 10, true);
+    const result = rebaseSyncResult(before, latest, delta.meta, pending, 'phone', NOW_ISO, makeIdGen());
+    expect(result.state.tasks.t).toMatchObject({ title: 'local', note: 'remote note' });
+    expect(result.state.tasks.gone).toBeUndefined();
+    expect(result.meta.tombstones.tasks.gone).toBeTruthy();
+    expect(result.conflicts[0]).toMatchObject({ fieldGroup: 'title', loserValue: 'peer' });
+    expect(base.meta.taskClocks.gone).toBeTruthy();
+    expect(base.meta.tombstones.tasks.gone).toBeUndefined();
+  });
+
+  it('merges independent view slots but never exports private subscription URLs', () => {
+    const empty = createEmptyState();
+    const a = stepDelta(empty, updateViewConfig(empty, {
+      boardHideEmpty: true,
+      icsSubscriptions: [{ id: 'feed', url: 'https://calendar.example/private', name: 'private', targetStatus: 'active',
+        lastError: null, lastCount: 0, lastSyncedAt: null, enabled: true, parentId: null }],
+    }), createEmptySyncMeta(), 'a', NOW_MS);
+    const b = stepDelta(empty, updateViewConfig(empty, { trashRetentionDays: 90 }), createEmptySyncMeta(), 'b', NOW_MS);
+    const payload = buildDevicePayload(a.state, a.meta, 'a', 'A', NOW_ISO, CURRENT_SCHEMA_VERSION);
+    expect(payload.viewConfig.icsSubscriptions).toEqual([]);
+    delete payload.viewClocks.boardHideEmpty; // Older v1 snapshot: value present without its own clock.
+    const result = mergeDevicePayloads({
+      localState: b.state, localMeta: b.meta, localDeviceId: 'b', peers: [payload],
+      nowIso: NOW_ISO, nowMs: NOW_MS, nextId: makeIdGen(),
+    });
+    expect(result.state.viewConfig).toMatchObject({ boardHideEmpty: true, trashRetentionDays: 90 });
+  });
+
+  it('does not allow an old conflict record to recreate a deleted custom page', () => {
+    const restored = restoreConflictLoser(createEmptyState(), {
+      id: 'c', entityKind: 'custom-page', entityId: 'gone', entityTitle: 'gone', fieldGroup: 'customPage',
+      createdAt: NOW_ISO, winnerClock: '', loserClock: '', loserDeviceId: 'a', reason: 'concurrent-edit',
+      winnerValue: null, loserValue: { id: 'gone', title: 'gone', icon: 'view', sections: [] },
+    }, NOW_ISO);
+    expect(restored.ok).toBe(false);
+  });
 });
 
 describe('WebDAV per-device-v1 orchestrator, E2EE, fail-closed integrity, and rekey', () => {
@@ -784,6 +861,114 @@ describe('WebDAV per-device-v1 orchestrator, E2EE, fail-closed integrity, and re
       deps: { http: dav, crypto: cryptoPort, nowIso: () => NOW_ISO, nowMs: () => NOW_MS, nextId: makeIdGen('ci') },
     });
     expect(res).toMatchObject({ ok: false, code: 'CONCURRENT_INIT' });
+  });
+
+  it('restores from the only remote snapshot even when it belongs to the same local device', async () => {
+    const { join } = await prepareVault();
+    const restored = await joinRemoteVault({ ...join, deviceId: 'phone', resolution: 'remote-overwrite' });
+    if (!restored.ok) throw new Error(restored.message);
+    expect(restored.state.tasks.t?.title).toBe('原待办');
+    expect(restored.peerCache.phone).toBeUndefined();
+  });
+
+  it('stops republishing once two peers have converged', async () => {
+    const { join, sync, dav } = await prepareVault();
+    const desktop = await joinRemoteVault({ ...join, localState: updateViewConfig(join.localState, { theme: 'dark' }) });
+    if (!desktop.ok) throw new Error(desktop.message);
+    const first = await syncOnce(sync);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.state.viewConfig.theme).toBe('dark');
+    dav.requests = [];
+    const second = await syncOnce({
+      ...sync, binding: desktop.binding, localMeta: desktop.meta, localState: desktop.state,
+      lastPublishedHlc: desktop.lastPublishedHlc, peerCache: desktop.peerCache,
+    });
+    expect(second).toMatchObject({ ok: true, pushed: false });
+    expect(dav.requests.some((r) => r.method === 'PUT')).toBe(false);
+  });
+
+  it('holds an expired tombstone while another snapshot still contains the task despite a later syncedAt', async () => {
+    const { join, sync } = await prepareVault();
+    const future = NOW_MS + 120 * 86_400_000;
+    const deps = { ...join.deps, nowMs: () => future, nowIso: () => new Date(future).toISOString() };
+    const desktop = await joinRemoteVault({ ...join, deps });
+    if (!desktop.ok) throw new Error(desktop.message);
+    const deleted = purgeTask(softDeleteTask(sync.localState, 't', NOW_ISO), 't');
+    const tombstone = recordStateDelta(sync.localState, deleted, sync.localMeta, 'phone', NOW_MS + 1);
+    const result = await syncOnce({ ...sync, localState: deleted, localMeta: tombstone.meta, localDirty: true, deps });
+    if (!result.ok) throw new Error(result.message);
+    expect(result.meta.tombstones.tasks.t).toBe(tombstone.meta.tombstones.tasks.t);
+    const pulled = await syncOnce({
+      ...sync, binding: desktop.binding, localMeta: desktop.meta, localState: desktop.state,
+      peerCache: desktop.peerCache, lastPublishedHlc: desktop.lastPublishedHlc, deps,
+    });
+    if (!pulled.ok) throw new Error(pulled.message);
+    expect(pulled.state.tasks.t).toBeUndefined();
+  });
+
+  it('refuses stale automatic writes, key changes and cleanup after a vault replacement', async () => {
+    const { sync, dav } = await prepareVault();
+    dav.files.get('/dav/vault/vault.json')!.body = JSON.stringify({ ...sync.binding.manifest, vaultId: 'other' });
+    const stale = { ok: false, code: 'VAULT_MISMATCH' };
+    expect(await syncOnce({ ...sync, localDirty: true })).toMatchObject(stale);
+    expect(await rekeyRemoteVault({ ...sync, currentKey: null, newPassphrase: null })).toMatchObject(stale);
+    expect(await removeRemotePeer({ ...sync, peerDeviceId: 'dead', forceCorrupt: true })).toMatchObject(stale);
+    expect(dav.requests.some((r) => r.method === 'PUT' || r.method === 'DELETE')).toBe(false);
+  });
+
+  it('rejects incomplete or denied multistatus responses instead of initializing an empty vault', async () => {
+    const { dav, sync } = await prepareVault();
+    for (const body of ['<multistatus><response>',
+      '<multistatus><response><href>/dav/vault/</href><status>HTTP/1.1 403 Forbidden</status></response></multistatus>']) {
+      dav.request = async () => ({ status: 207, body, headers: {} });
+      expect(await inspectRemoteVault(ENDPOINT, sync.deps)).toMatchObject({ ok: false, code: 'HTTP_ERROR' });
+    }
+  });
+
+  it('does not treat a 207 PUT as success or a repaired peer as a corrupt file', async () => {
+    const { join, sync, dav } = await prepareVault();
+    const peer = await joinRemoteVault(join);
+    if (!peer.ok) throw new Error(peer.message);
+    expect((await removeRemotePeer({ ...sync, peerDeviceId: 'desk', forceCorrupt: true })).ok).toBe(false);
+    expect((await removeRemotePeer({ ...sync, peerDeviceId: 'phone' })).ok).toBe(false);
+    const request = dav.request.bind(dav);
+    dav.request = async (req) => req.method === 'PUT'
+      ? { status: 207, headers: {}, body: '<multistatus/>' } : request(req);
+    expect(await removeRemotePeer({ ...sync, peerDeviceId: 'desk' })).toMatchObject({ ok: false, code: 'HTTP_ERROR' });
+    expect(dav.files.has('/dav/vault/devices/device-desk.json')).toBe(true);
+    expect(dav.files.has('/dav/vault/devices/device-phone.json')).toBe(true);
+  });
+
+  it('preserves the newer peer snapshot if the retiring device writes during our PUT', async () => {
+    const { dav, join, sync } = await prepareVault();
+    const peer = await joinRemoteVault(join);
+    if (!peer.ok) throw new Error(peer.message);
+    const edited = updateTask(peer.state, 't', { note: 'late edit' }, NOW_ISO, TODAY);
+    const delta = recordStateDelta(peer.state, edited, peer.meta, 'desk', NOW_MS + 1);
+    const body = await sealDeviceEnvelope({
+      manifest: peer.binding.manifest, key: null, deviceId: 'desk', exportedAt: NOW_ISO, crypto: cryptoPort,
+      payload: buildDevicePayload(edited, delta.meta, 'desk', 'Desktop', NOW_ISO, CURRENT_SCHEMA_VERSION),
+    });
+    const file = '/dav/vault/devices/device-desk.json';
+    const request = dav.request.bind(dav);
+    dav.request = async (req) => {
+      const response = await request(req);
+      if (req.method === 'PUT') dav.files.get(file)!.body = body;
+      return response;
+    };
+    expect((await removeRemotePeer({ ...sync, peerDeviceId: 'desk' })).ok).toBe(false);
+    expect(dav.files.get(file)?.body).toBe(body);
+  });
+
+  it('blocks a checksummed but malformed timestamp rather than substituting the current time for GC', async () => {
+    const { dav, sync } = await prepareVault();
+    const payload = buildDevicePayload(sync.localState, sync.localMeta, 'desk', 'Desk', '', CURRENT_SCHEMA_VERSION);
+    const body = await sealDeviceEnvelope({
+      manifest: sync.binding.manifest, key: null, deviceId: 'desk', payload, exportedAt: NOW_ISO, crypto: cryptoPort,
+    });
+    dav.files.set('/dav/vault/devices/device-desk.json', { body, etag: '"broken"', modified: '' });
+    expect(await syncOnce({ ...sync, localDirty: true })).toMatchObject({ ok: false, code: 'INVALID_ENVELOPE' });
+    expect(dav.requests.some((r) => r.method === 'PUT')).toBe(false);
   });
 });
 

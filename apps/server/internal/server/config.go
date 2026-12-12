@@ -48,8 +48,6 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	cfg := Config{
 		Listen:            envOrDefault(getenv, "SIUTRACKER_LISTEN", DefaultListen),
 		ProxyPrefix:       envOrDefault(getenv, "SIUTRACKER_PROXY_PREFIX", DefaultProxyPrefix),
-		ProxyToken:        strings.TrimSpace(getenv("SIUTRACKER_PROXY_TOKEN")),
-		ProxyCORSOrigin:   strings.TrimSpace(getenv("SIUTRACKER_PROXY_CORS_ORIGIN")),
 		ProxyMaxBodyBytes: DefaultProxyMaxBodyBytes,
 		ProxyTimeout:      DefaultProxyTimeout,
 	}
@@ -76,7 +74,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		cfg.ProxyTimeout = d
 	}
 
-	rawAllow := strings.TrimSpace(getenv("SIUTRACKER_PROXY_ALLOW"))
+	// flag prints non-empty defaults on --help and parse failures. Resolve
+	// sensitive environment defaults only after the command line was parsed.
+	var rawAllow string
 
 	fs := flag.NewFlagSet("siutracker-server", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -94,9 +94,20 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		return Config{}, err
 	}
 	if fs.NArg() > 0 {
-		return Config{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		return Config{}, errors.New("unexpected positional arguments")
 	}
 
+	supplied := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
+	if !supplied["proxy-token"] {
+		cfg.ProxyToken = getenv("SIUTRACKER_PROXY_TOKEN")
+	}
+	if !supplied["proxy-allow"] {
+		rawAllow = strings.TrimSpace(getenv("SIUTRACKER_PROXY_ALLOW"))
+	}
+	if !supplied["proxy-cors-origin"] {
+		cfg.ProxyCORSOrigin = getenv("SIUTRACKER_PROXY_CORS_ORIGIN")
+	}
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
 	cfg.ProxyToken = strings.TrimSpace(cfg.ProxyToken)
 	cfg.ProxyCORSOrigin = strings.TrimSpace(cfg.ProxyCORSOrigin)
@@ -146,7 +157,7 @@ func (c *Config) Validate() error {
 		}
 		originURL, parseErr := url.Parse(c.ProxyCORSOrigin)
 		if parseErr != nil || (originURL.Scheme != "http" && originURL.Scheme != "https") || originURL.Host == "" || originURL.User != nil || originURL.Path != "" && originURL.Path != "/" || originURL.RawQuery != "" || originURL.Fragment != "" {
-			return fmt.Errorf("invalid --proxy-cors-origin %q: must be a bare http(s) origin", c.ProxyCORSOrigin)
+			return errors.New("invalid --proxy-cors-origin: must be a bare http(s) origin")
 		}
 		c.ProxyCORSOrigin = originURL.Scheme + "://" + originURL.Host
 	}
@@ -170,23 +181,23 @@ func ParseAllowlist(raw string) ([]AllowedOriginPrefix, error) {
 		}
 		u, err := url.Parse(item)
 		if err != nil {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: %w", item, err)
+			return nil, errors.New("invalid --proxy-allow URL")
 		}
 		scheme := strings.ToLower(u.Scheme)
 		if scheme != "http" && scheme != "https" {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: only http and https are allowed", item)
+			return nil, errors.New("invalid --proxy-allow entry: only http and https are allowed")
 		}
 		if u.Host == "" {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: host is required", item)
+			return nil, errors.New("invalid --proxy-allow entry: host is required")
 		}
 		if u.User != nil {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: embedded credentials are forbidden", item)
+			return nil, errors.New("invalid --proxy-allow entry: embedded credentials are forbidden")
 		}
 		if u.RawQuery != "" || u.Fragment != "" {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: query and fragment are forbidden", item)
+			return nil, errors.New("invalid --proxy-allow entry: query and fragment are forbidden")
 		}
 		if hasUnsafePathSegment(u.EscapedPath()) {
-			return nil, fmt.Errorf("invalid --proxy-allow entry %q: unsafe path segment", item)
+			return nil, errors.New("invalid --proxy-allow entry: unsafe path segment")
 		}
 		cleanPath := strings.TrimRight(u.Path, "/")
 		out = append(out, AllowedOriginPrefix{
@@ -200,7 +211,7 @@ func ParseAllowlist(raw string) ([]AllowedOriginPrefix, error) {
 
 // Matches reports whether candidate falls strictly inside this normalized URL prefix on a path segment boundary.
 func (p AllowedOriginPrefix) Matches(candidate *url.URL) bool {
-	if candidate == nil {
+	if candidate == nil || candidate.User != nil {
 		return false
 	}
 	if strings.ToLower(candidate.Scheme) != p.Scheme {

@@ -1,4 +1,4 @@
-import { sanitizeDeviceId, type SyncBinding } from '@siutracker/core';
+import { parseVaultManifest, sanitizeDeviceId, type SyncBinding } from '@siutracker/core';
 
 export type CredentialRememberMode = 'local' | 'session';
 
@@ -47,14 +47,17 @@ const browserCredentialStore: SyncCredentialStore = {
     }
   },
   async write(mode, secrets) {
-    window.localStorage.removeItem(KEY_SYNC_SECRETS);
-    window.sessionStorage.removeItem(KEY_SYNC_SECRETS);
     const storage = mode === 'session' ? window.sessionStorage : window.localStorage;
+    const other = mode === 'session' ? window.localStorage : window.sessionStorage;
+    other.removeItem(KEY_SYNC_SECRETS);
     storage.setItem(KEY_SYNC_SECRETS, JSON.stringify(secrets));
   },
   async clear() {
-    window.localStorage.removeItem(KEY_SYNC_SECRETS);
-    window.sessionStorage.removeItem(KEY_SYNC_SECRETS);
+    try {
+      window.localStorage.removeItem(KEY_SYNC_SECRETS);
+    } finally {
+      window.sessionStorage.removeItem(KEY_SYNC_SECRETS);
+    }
   },
 };
 
@@ -115,11 +118,15 @@ export function loadStoredSyncConfig(): StoredSyncConfig | null {
     const raw = window.localStorage.getItem(KEY_SYNC_CONFIG);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredSyncConfig>;
-    if (!parsed.binding?.baseUrl || !parsed.binding.deviceId || !parsed.binding.manifest?.vaultId) {
+    if (typeof parsed.binding?.baseUrl !== 'string' || !parsed.binding.baseUrl ||
+        typeof parsed.binding.username !== 'string' || typeof parsed.binding.deviceId !== 'string' ||
+        sanitizeDeviceId(parsed.binding.deviceId) !== parsed.binding.deviceId) {
       return null;
     }
+    const parsedManifest = parseVaultManifest(JSON.stringify(parsed.binding.manifest));
+    if (!parsedManifest.ok) return null;
     return {
-      binding: parsed.binding,
+      binding: { ...parsed.binding, manifest: parsedManifest.manifest },
       rememberMode: parsed.rememberMode === 'session' ? 'session' : 'local',
       wifiOnly: Boolean(parsed.wifiOnly),
       lastPublishedHlc: typeof parsed.lastPublishedHlc === 'string' ? parsed.lastPublishedHlc : '',
@@ -133,11 +140,12 @@ export function loadStoredSyncConfig(): StoredSyncConfig | null {
   }
 }
 
-export function saveStoredSyncConfig(config: StoredSyncConfig | null): void {
+export function saveStoredSyncConfig(config: StoredSyncConfig | null): boolean {
   try {
     if (config === null) window.localStorage.removeItem(KEY_SYNC_CONFIG);
     else window.localStorage.setItem(KEY_SYNC_CONFIG, JSON.stringify(config));
+    return true;
   } catch {
-    // Ignore restricted storage mode.
+    return false;
   }
 }

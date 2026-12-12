@@ -192,11 +192,8 @@ export function parseMarkdown(source: string): MdBlock[] {
 }
 
 export function stripMarkdownSummary(source: string, maxLen = 64): string {
-  const firstLine = source
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0 && !l.startsWith('```'));
+  if (maxLen <= 0) return '';
+  const firstLine = /^[^\S\r\n]*(?!```)(\S[^\r\n]*)/m.exec(source)?.[1]?.trim();
   if (!firstLine) return '';
   const stripped = firstLine
     .replace(/^#{1,6}\s+/, '')
@@ -206,5 +203,12 @@ export function stripMarkdownSummary(source: string, maxLen = 64): string {
     .map((node) => (node.type === 'link' ? node.label : node.text))
     .join('')
     .trim();
-  return plain.length > maxLen ? `${plain.slice(0, maxLen - 1)}…` : plain;
+  if (plain.length <= maxLen) return plain;
+  let count = 0;
+  let end = 0;
+  for (const ch of plain) {
+    if (++count > maxLen) return `${plain.slice(0, end)}…`;
+    if (count < maxLen) end += ch.length;
+  }
+  return plain;
 }

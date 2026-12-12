@@ -4,9 +4,11 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.CalendarContract
+import android.provider.CalendarContract.Events
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,6 +19,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 
 internal data class CalendarPushSpec(
     val taskId: String,
@@ -30,7 +33,6 @@ internal data class CalendarPushSpec(
     val endTimeHm: String?,
     val durationIso: String,
     val rrule: String?,
-    val fingerprint: String,
 )
 
 internal data class CalendarPushStats(
@@ -49,6 +51,11 @@ internal object DeviceCalendarManager {
     private const val PREFS_NAME = "siutracker_calendar_map"
     private const val KEY_TARGET_ID = "target_calendar_id"
     private const val KEY_MAP = "entries"
+    private const val KEY_LINKS = "links_v2"
+    private data class Key(val calendarId: Long, val taskId: String)
+    // A zero eventId is a journaled insert. The unique marker recovers the provider row
+    // if the process dies between insert() and saving its allocated id.
+    private data class Link(val marker: String, val eventId: Long)
     private const val MANAGED_ACCOUNT_NAME = "SiuTracker"
     private const val MANAGED_CALENDAR_NAME = "siutracker_local"
     private const val MANAGED_DISPLAY_NAME = "SiuTracker"
@@ -64,7 +71,7 @@ internal object DeviceCalendarManager {
 
     fun listCalendars(context: Context): JSONArray {
         val result = JSONArray()
-        if (!hasReadPermission(context)) return result
+        check(hasReadPermission(context))
         val projection = arrayOf(
             CalendarContract.Calendars._ID,
             CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
@@ -80,7 +87,7 @@ internal object DeviceCalendarManager {
             "${CalendarContract.Calendars.DELETED} = 0",
             null,
             "${CalendarContract.Calendars.CALENDAR_DISPLAY_NAME} ASC",
-        )?.use { cursor ->
+        ).let { checkNotNull(it) }.use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(0).toString()
                 val displayName = cursor.getString(1).orEmpty().ifBlank { "未命名日历" }
@@ -108,13 +115,14 @@ internal object DeviceCalendarManager {
         return result
     }
 
+    @Synchronized
     fun ensureManagedCalendar(context: Context): String? {
         if (!hasReadPermission(context) || !hasWritePermission(context)) return null
         val projection = arrayOf(CalendarContract.Calendars._ID)
         val selection =
             "${CalendarContract.Calendars.ACCOUNT_TYPE} = ? AND ${CalendarContract.Calendars.ACCOUNT_NAME} = ? AND ${CalendarContract.Calendars.NAME} = ? AND ${CalendarContract.Calendars.DELETED} = 0"
         val args = arrayOf(CalendarContract.ACCOUNT_TYPE_LOCAL, MANAGED_ACCOUNT_NAME, MANAGED_CALENDAR_NAME)
-        context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, projection, selection, args, null)?.use { c ->
+        checkNotNull(context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, projection, selection, args, null)).use { c ->
             if (c.moveToFirst()) return c.getLong(0).toString()
         }
 
@@ -140,11 +148,10 @@ internal object DeviceCalendarManager {
         calendarIds: Set<String>,
         startYmd: String,
         endYmd: String,
-        excludeCalendarId: String?,
     ): JSONArray {
         val out = JSONArray()
-        if (!hasReadPermission(context) || calendarIds.isEmpty()) return out
-        val allowed = calendarIds.filter { it.isNotBlank() && it != excludeCalendarId }.mapNotNull { it.toLongOrNull() }
+        check(hasReadPermission(context))
+        val allowed = calendarIds.map { it.toLong() }
         if (allowed.isEmpty()) return out
 
         val zone = ZoneId.systemDefault()
@@ -169,6 +176,8 @@ internal object DeviceCalendarManager {
             CalendarContract.Instances.END,
             CalendarContract.Instances.ALL_DAY,
             CalendarContract.Instances.STATUS,
+            CalendarContract.Instances.CUSTOM_APP_PACKAGE,
+            CalendarContract.Instances.CUSTOM_APP_URI,
         )
         val placeholders = allowed.joinToString(",") { "?" }
         val selection = "${CalendarContract.Instances.CALENDAR_ID} IN ($placeholders)"
@@ -180,10 +189,12 @@ internal object DeviceCalendarManager {
             selection,
             selectionArgs,
             "${CalendarContract.Instances.BEGIN} ASC",
-        )?.use { cursor ->
+        ).let { checkNotNull(it) }.use { cursor ->
             while (cursor.moveToNext()) {
                 val status = cursor.getInt(10)
                 if (status == CalendarContract.Events.STATUS_CANCELED) continue
+                // Never hide unrelated events in a shared push target.
+                if (cursor.getString(11) == context.packageName && cursor.getString(12)?.startsWith("siutracker://task/") == true) continue
                 val instanceId = cursor.getLong(0).toString()
                 val eventId = cursor.getLong(1).toString()
                 val calId = cursor.getLong(2).toString()
@@ -246,94 +257,123 @@ internal object DeviceCalendarManager {
         targetCalendarId: String,
         items: List<CalendarPushSpec>,
     ): CalendarPushStats {
-        if (!hasWritePermission(context)) {
-            throw SecurityException("Missing WRITE_CALENDAR permission")
+        check(hasReadPermission(context) && hasWritePermission(context))
+        val calendarId = targetCalendarId.toLong()
+        val target = ContentUris.withAppendedId(CalendarContract.Calendars.CONTENT_URI, calendarId)
+        val columns = arrayOf(CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL, CalendarContract.Calendars.DELETED)
+        checkNotNull(context.contentResolver.query(target, columns, null, null, null)).use { cursor ->
+            check(cursor.moveToFirst() && cursor.getInt(1) == 0 &&
+                cursor.getInt(0) >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR)
         }
-        val calIdLong = targetCalendarId.toLongOrNull()
-            ?: throw IllegalArgumentException("Invalid targetCalendarId")
-
-        val appCtx = context.applicationContext
-        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val prevTarget = prefs.getString(KEY_TARGET_ID, null)
-        val map = readMapLocked(prefs.getString(KEY_MAP, "{}"))
-
-        var created = 0
-        var updated = 0
-        var deleted = 0
-        var skipped = 0
-
-        if (prevTarget != null && prevTarget != targetCalendarId) {
-            for (entry in map.values) {
-                deleteEventRow(appCtx, entry.first)
-                deleted += 1
-            }
-            map.clear()
-        }
-
-        val desiredIds = HashSet<String>(items.size)
+        val desired = LinkedHashMap<Key, ContentValues>(items.size)
         for (item in items) {
-            desiredIds.add(item.taskId)
-            val existing = map[item.taskId]
-            if (existing != null && existing.second == item.fingerprint) {
-                skipped += 1
-                continue
-            }
-            val values = buildEventValues(appCtx, calIdLong, item)
-            if (existing != null) {
-                val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, existing.first)
-                val rows = try {
-                    appCtx.contentResolver.update(uri, values, null, null)
-                } catch (_: Exception) {
-                    0
-                }
-                if (rows > 0) {
-                    map[item.taskId] = existing.first to item.fingerprint
-                    updated += 1
-                    continue
-                }
-            }
-            val inserted = appCtx.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
-            val newId = inserted?.lastPathSegment?.toLongOrNull()
-            if (newId != null) {
-                map[item.taskId] = newId to item.fingerprint
-                created += 1
-            }
+            require(item.taskId.isNotBlank() && item.title.isNotBlank())
+            val key = Key(calendarId, item.taskId)
+            require(desired.put(key, buildEventValues(context, calendarId, item)) == null)
         }
-
-        val staleTaskIds = map.keys.filterNot { it in desiredIds }
-        for (taskId in staleTaskIds) {
-            val existing = map.remove(taskId) ?: continue
-            deleteEventRow(appCtx, existing.first)
-            deleted += 1
-        }
-
-        saveMapLocked(prefs, targetCalendarId, map)
-        return CalendarPushStats(created = created, updated = updated, deleted = deleted, skipped = skipped)
+        return reconcile(context, desired)
     }
 
     @Synchronized
     fun clearPushedEvents(context: Context): Int {
-        val appCtx = context.applicationContext
-        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val map = readMapLocked(prefs.getString(KEY_MAP, "{}"))
-        var deleted = 0
-        if (hasWritePermission(appCtx)) {
-            for (entry in map.values) {
-                deleteEventRow(appCtx, entry.first)
-                deleted += 1
+        check(hasReadPermission(context) && hasWritePermission(context))
+        return reconcile(context, emptyMap()).deleted
+    }
+
+    private val eventColumns = arrayOf(
+        Events._ID, Events.CALENDAR_ID, Events.CUSTOM_APP_PACKAGE, Events.CUSTOM_APP_URI,
+        Events.TITLE, Events.DESCRIPTION, Events.ALL_DAY, Events.EVENT_TIMEZONE,
+        Events.DTSTART, Events.DTEND, Events.DURATION, Events.RRULE, Events.STATUS,
+    )
+
+    private fun reconcile(context: Context, desired: Map<Key, ContentValues>): CalendarPushStats {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val links = readLinks(prefs)
+        val resolver = context.contentResolver
+        val existing = HashMap<Key, Link>()
+        val unchanged = HashSet<Key>()
+        // Compare actual provider fields, not a cached fingerprint: users can edit or delete
+        // a row externally. Ignore untracked copies, even if they carry our package name.
+        if (links.isNotEmpty()) {
+            val byMarker = links.keys.associateBy { it.calendarId to links.getValue(it).marker }
+            val selection = "${Events.CUSTOM_APP_PACKAGE} = ? AND ${Events.DELETED} = 0"
+            val cursor = resolver.query(Events.CONTENT_URI, eventColumns, selection, arrayOf(context.packageName), null)
+            checkNotNull(cursor).use { rows ->
+                while (rows.moveToNext()) {
+                    val marker = rows.getString(3) ?: continue
+                    val key = byMarker[rows.getLong(1) to marker] ?: continue
+                    val saved = links.getValue(key)
+                    val id = rows.getLong(0)
+                    if (saved.eventId != 0L && saved.eventId != id) continue
+                    check(existing.put(key, Link(marker, id)) == null)
+                    val values = desired[key] ?: continue
+                    if (rows.getInt(12) == Events.STATUS_CANCELED) {
+                        existing.remove(key)
+                        continue
+                    }
+                    if ((4..11).all { column ->
+                        rows.getString(column).orEmpty() == values.getAsString(eventColumns[column]).orEmpty()
+                    }) unchanged.add(key)
+                }
+            }
+            // A provider may strip app metadata, move an event or reuse its numeric ID.
+            // Do not blindly insert a duplicate or discard the only link on cleanup.
+            val missing = links.filterKeys { it !in existing }.values.filter { it.eventId > 0 }
+            for (batch in missing.chunked(400)) {
+                val ids = batch.map { it.eventId.toString() }.toTypedArray()
+                val where = "${Events._ID} IN (${ids.joinToString(",") { "?" }}) AND ${Events.DELETED}=0"
+                val checkRows = resolver.query(Events.CONTENT_URI, arrayOf(Events.STATUS), where, ids, null)
+                checkNotNull(checkRows).use { rows ->
+                    while (rows.moveToNext()) check(rows.getInt(0) == Events.STATUS_CANCELED)
+                }
             }
         }
-        prefs.edit().clear().apply()
-        return deleted
+
+        val pending = LinkedHashMap(existing)
+        for (key in desired.keys) {
+            if (key !in existing) pending[key] = Link("siutracker://task/${Uri.encode(key.taskId)}?link=${UUID.randomUUID()}", 0L)
+        }
+        if (pending != links) saveLinks(prefs, pending)
+
+        val guard = "${Events._ID}=? AND ${Events.CALENDAR_ID}=? AND ${Events.CUSTOM_APP_PACKAGE}=? AND ${Events.CUSTOM_APP_URI}=? AND ${Events.DELETED}=0"
+        fun arguments(key: Key, link: Link) = arrayOf(link.eventId.toString(), key.calendarId.toString(), context.packageName, link.marker)
+        var created = 0
+        var updated = 0
+        var deleted = 0
+        for ((key, values) in desired) {
+            if (key in unchanged) continue
+            val link = pending.getValue(key)
+            values.put(Events.CUSTOM_APP_URI, link.marker)
+            if (link.eventId == 0L) {
+                val uri = checkNotNull(resolver.insert(Events.CONTENT_URI, values))
+                val id = ContentUris.parseId(uri)
+                check(id > 0)
+                pending[key] = link.copy(eventId = id)
+                created++
+            } else {
+                values.remove(Events.CALENDAR_ID)
+                check(resolver.update(Events.CONTENT_URI, values, guard, arguments(key, link)) == 1)
+                updated++
+            }
+        }
+        // Only retire old rows after the new target is populated. On failure the persisted
+        // journal still covers both targets, including inserts from a partial prior push.
+        for ((key, link) in existing) {
+            if (key in desired) continue
+            check(resolver.delete(Events.CONTENT_URI, guard, arguments(key, link)) == 1)
+            pending.remove(key)
+            deleted++
+        }
+        if (created > 0 || deleted > 0) saveLinks(prefs, pending)
+        return CalendarPushStats(created, updated, deleted, unchanged.size)
     }
 
     private fun buildEventValues(context: Context, calendarId: Long, item: CalendarPushSpec): ContentValues {
         val values = ContentValues().apply {
-            put(CalendarContract.Events.CALENDAR_ID, calendarId)
-            put(CalendarContract.Events.TITLE, item.title)
-            put(CalendarContract.Events.DESCRIPTION, item.note)
-            put(CalendarContract.Events.CUSTOM_APP_PACKAGE, context.packageName)
-            put(CalendarContract.Events.CUSTOM_APP_URI, "siutracker://task/${item.taskId}")
+            put(Events.CALENDAR_ID, calendarId)
+            put(Events.TITLE, item.title)
+            put(Events.DESCRIPTION, item.note)
+            put(Events.CUSTOM_APP_PACKAGE, context.packageName)
         }
         val startMs: Long
         val endMs: Long
@@ -346,8 +386,8 @@ internal object DeviceCalendarManager {
             values.put(CalendarContract.Events.EVENT_TIMEZONE, "UTC")
         } else {
             val zone = ZoneId.systemDefault()
-            val sTime = LocalTime.parse(item.startTimeHm ?: "09:00")
-            val eTime = LocalTime.parse(item.endTimeHm ?: "10:00")
+            val sTime = LocalTime.parse(requireNotNull(item.startTimeHm))
+            val eTime = LocalTime.parse(requireNotNull(item.endTimeHm))
             startMs = LocalDate.parse(item.startYmd).atTime(sTime).atZone(zone).toInstant().toEpochMilli()
             val rawEnd = LocalDate.parse(item.endYmd).atTime(eTime).atZone(zone).toInstant().toEpochMilli()
             endMs = maxOf(startMs + 300_000L, rawEnd)
@@ -356,8 +396,13 @@ internal object DeviceCalendarManager {
         }
         values.put(CalendarContract.Events.DTSTART, startMs)
         if (!item.rrule.isNullOrBlank()) {
-            values.put(CalendarContract.Events.RRULE, item.rrule)
-            values.put(CalendarContract.Events.DURATION, item.durationIso)
+            val rule = if (item.allDay) item.rrule else item.rrule.replace(Regex("UNTIL=(\\d{8})(?=;|$)")) { match ->
+                val lastDay = LocalDate.parse(match.groupValues[1], DateTimeFormatter.BASIC_ISO_DATE)
+                val until = lastDay.plusDays(1).atStartOfDay(ZoneId.systemDefault()).minusSeconds(1).toInstant()
+                "UNTIL=" + DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US).withZone(ZoneOffset.UTC).format(until)
+            }
+            values.put(Events.RRULE, rule)
+            values.put(Events.DURATION, if (item.allDay) item.durationIso else "PT${(endMs - startMs) / 1000}S")
             values.putNull(CalendarContract.Events.DTEND)
         } else {
             values.putNull(CalendarContract.Events.RRULE)
@@ -367,59 +412,48 @@ internal object DeviceCalendarManager {
         return values
     }
 
-    private fun deleteEventRow(context: Context, eventId: Long) {
-        try {
-            val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
-            context.contentResolver.delete(uri, null, null)
-        } catch (_: Exception) {
-            // Best-effort cleanup when user already deleted the row or calendar.
-        }
-    }
-
     private fun asLocalSyncAdapterUri(uri: Uri): Uri = uri.buildUpon()
         .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
         .appendQueryParameter(CalendarContract.Calendars.ACCOUNT_NAME, MANAGED_ACCOUNT_NAME)
         .appendQueryParameter(CalendarContract.Calendars.ACCOUNT_TYPE, CalendarContract.ACCOUNT_TYPE_LOCAL)
         .build()
 
-    private fun readMapLocked(raw: String?): MutableMap<String, Pair<Long, String>> {
-        val out = LinkedHashMap<String, Pair<Long, String>>()
-        if (raw.isNullOrBlank()) return out
-        try {
-            val obj = JSONObject(raw)
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val rec = obj.optJSONObject(k) ?: continue
-                val eventId = rec.optLong("eventId", -1L)
-                if (eventId > 0L) {
-                    out[k] = eventId to rec.optString("fingerprint", "")
-                }
+    private fun readLinks(prefs: SharedPreferences): Map<Key, Link> {
+        val result = LinkedHashMap<Key, Link>()
+        val raw = prefs.getString(KEY_LINKS, null)
+        if (raw == null) {
+            // Original device-only mapping. Never treat an unreadable map as permission to
+            // overwrite it or to create duplicate events.
+            val legacy = JSONObject(prefs.getString(KEY_MAP, null) ?: return result)
+            val target = requireNotNull(prefs.getString(KEY_TARGET_ID, null)).toLong()
+            for (taskId in legacy.keys()) {
+                val id = legacy.getJSONObject(taskId).getLong("eventId")
+                require(id > 0L && taskId.isNotBlank())
+                result[Key(target, taskId)] = Link("siutracker://task/$taskId", id)
             }
-        } catch (_: Exception) {
-            return LinkedHashMap()
+            return result
         }
-        return out
+        val array = JSONArray(raw)
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            val key = Key(item.getLong("calendarId"), item.getString("taskId"))
+            val link = Link(item.getString("marker"), item.getLong("eventId"))
+            require(key.taskId.isNotBlank() && link.eventId >= 0 && link.marker.startsWith("siutracker://task/"))
+            require(result.put(key, link) == null)
+        }
+        return result
     }
 
-    private fun saveMapLocked(
-        prefs: android.content.SharedPreferences,
-        targetCalendarId: String,
-        map: Map<String, Pair<Long, String>>,
-    ) {
-        val obj = JSONObject()
-        for ((taskId, pair) in map) {
-            obj.put(
-                taskId,
-                JSONObject().apply {
-                    put("eventId", pair.first)
-                    put("fingerprint", pair.second)
-                },
-            )
+    private fun saveLinks(prefs: SharedPreferences, links: Map<Key, Link>) {
+        val array = JSONArray()
+        for ((key, link) in links) {
+            array.put(JSONObject().apply {
+                put("taskId", key.taskId)
+                put("calendarId", key.calendarId)
+                put("eventId", link.eventId)
+                put("marker", link.marker)
+            })
         }
-        prefs.edit()
-            .putString(KEY_TARGET_ID, targetCalendarId)
-            .putString(KEY_MAP, obj.toString())
-            .apply()
+        check(prefs.edit().remove(KEY_MAP).remove(KEY_TARGET_ID).putString(KEY_LINKS, array.toString()).commit())
     }
 }

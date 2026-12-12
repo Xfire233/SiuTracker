@@ -9,6 +9,7 @@
   import type { M3eMenuElement } from '@m3e/web/menu';
   import { M3eSnackbar } from '@m3e/web/snackbar';
   import { onMount } from 'svelte';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import BatchActionBar from './components/BatchActionBar.svelte';
   import DeletedTargetView from './components/DeletedTargetView.svelte';
   import FilterControls from './components/FilterControls.svelte';
@@ -16,7 +17,6 @@
   import InboxView from './components/InboxView.svelte';
   import Overlays from './components/Overlays.svelte';
   import QuickAdd from './components/QuickAdd.svelte';
-  import SettingsView from './components/SettingsView.svelte';
   import TagsView from './components/TagsView.svelte';
   import TrashView from './components/TrashView.svelte';
   import TreeList from './components/TreeList.svelte';
@@ -29,11 +29,13 @@
   let calendarModulePromise: Promise<typeof import('./components/CalendarView.svelte')> | null = null;
   let searchModulePromise: Promise<typeof import('./components/SearchView.svelte')> | null = null;
   let customPageModulePromise: Promise<typeof import('./components/CustomPageView.svelte')> | null = null;
+  let settingsModulePromise: Promise<typeof import('./components/SettingsView.svelte')> | null = null;
 
   const loadBoard = () => (boardModulePromise ??= import('./components/BoardView.svelte'));
   const loadCalendar = () => (calendarModulePromise ??= import('./components/CalendarView.svelte'));
   const loadSearch = () => (searchModulePromise ??= import('./components/SearchView.svelte'));
   const loadCustomPage = () => (customPageModulePromise ??= import('./components/CustomPageView.svelte'));
+  const loadSettings = () => (settingsModulePromise ??= import('./components/SettingsView.svelte'));
 
   let sortMenuEl = $state<M3eMenuElement | null>(null);
   let scrollBody = $state<HTMLDivElement | null>(null);
@@ -48,14 +50,46 @@
   });
 
   let isLazyView = $derived(
-    store.activeDest.kind === 'custom-page' ||
+    store.activeDest.kind === 'custom-page' || store.builtinRoute === 'settings' ||
     store.builtinRoute === 'board' || store.builtinRoute === 'calendar' || store.builtinRoute === 'search',
   );
 
+  // Keep each list's reading position across a quick tab change or drill-down.
+  const positions = new SvelteMap<string, number>();
+  $effect.pre(() => {
+    const key = destinationKey;
+    const el = scrollBody;
+    if (!el) return;
+    return () => {
+      if (el.scrollTop === 0) positions.delete(key);
+      else positions.set(key, el.scrollTop);
+      if (positions.size > 32) positions.delete(positions.keys().next().value!);
+    };
+  });
 
   $effect(() => {
-    if (destinationKey && scrollBody) scrollBody.scrollTop = 0;
+    const el = scrollBody;
+    const key = destinationKey;
+    if (!el) return;
+    el.scrollTop = isLazyView ? 0 : positions.get(key) ?? 0;
   });
+
+  $effect(() => {
+    const key = store.activeRowKey;
+    if (!key || !store.outlineMode) return;
+    const active = scrollBody?.querySelector<HTMLElement>('[data-row-key="' + CSS.escape(key) + '"]');
+    active?.scrollIntoView({ block: 'nearest' });
+  });
+
+  $effect(() => {
+    if (!store.saveFailure) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  });
+
+  let triageCount = $derived(store.builtinRoute !== 'inbox' ? 0
+    : store.taskDisplayMatches ? store.inboxQueue.length : store.counts.inboxRoots);
 
   let supportsTreeToolbar = $derived(
     store.pinnedTargetStatus.status === 'ok' &&
@@ -65,6 +99,7 @@
   );
   let supportsTaskFilter = $derived(
     supportsTreeToolbar || store.activePinnedTag !== null || store.activeCustomPage !== null ||
+    store.builtinRoute === 'tags' ||
     store.builtinRoute === 'board' || store.builtinRoute === 'calendar',
   );
 
@@ -80,7 +115,7 @@
       store.pinnedTargetStatus.status !== 'deleted' &&
       store.builtinRoute === 'inbox' &&
       store.zoomTask === null &&
-      store.counts.inboxRoots > 0 &&
+      triageCount > 0 &&
       store.inboxMode === 'list',
   );
 
@@ -105,14 +140,12 @@
           todayYmd: store.todayYmd,
           nowLocalIso: store.nowLocalIso,
           keyPrefix: `pinned-tag:${store.activePinnedTag.id}:`,
+          index: store.treeIndex,
           matchesTask: store.taskDisplayMatches,
         })
       : null,
   );
 
-  let mobileItemWidth = $derived(
-    Math.max(48, Math.min(88, Math.floor(360 / Math.max(1, store.viewConfig.nav.mobile.length)))),
-  );
 
   let headerTitle = $derived.by(() => {
     if (store.pinnedTargetStatus.status === 'deleted') return store.pinnedTargetStatus.label;
@@ -125,12 +158,12 @@
 
   let currentSelectableTaskIds = $derived.by<string[]>(() => {
     if (!store.ready || store.pinnedTargetStatus.status === 'deleted') return [];
-    const seen: Record<string, true> = {};
+    const seen = new SvelteSet<string>();
     const ids: string[] = [];
     const addFromRows = (rows: typeof store.mainRows) => {
       for (const r of rows) {
-        if (r.kind === 'task' && !seen[r.task.id]) {
-          seen[r.task.id] = true;
+        if (r.kind === 'task' && !seen.has(r.task.id)) {
+          seen.add(r.task.id);
           ids.push(r.task.id);
         }
       }
@@ -144,6 +177,10 @@
       addFromRows(store.mainRows);
     } else if (store.builtinRoute === 'inbox' && store.inboxMode === 'list') {
       addFromRows(store.inboxRows);
+    } else if (store.builtinRoute === 'tags') {
+      for (const group of store.tagGroups) {
+        if (!store.collapsedTagKeys.has(group.tag?.id ?? 'untagged')) addFromRows(group.rows);
+      }
     }
     return ids;
   });
@@ -180,7 +217,8 @@
     fromIndex: number,
     entryId: string,
   ): void {
-    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    if (!e.isPrimary || e.button !== 0) return;
+    suppressNavClickUntil = 0;
     clearNavPress();
     const el = e.currentTarget as HTMLElement;
     const origin = {
@@ -196,6 +234,10 @@
     navPressTimer = window.setTimeout(() => {
       if (navPressOrigin !== origin) return;
       navPressTimer = null;
+      if (!origin.el.isConnected) {
+        clearNavPress();
+        return;
+      }
       navDrag = {
         surface: origin.surface,
         fromIndex: origin.fromIndex,
@@ -224,7 +266,7 @@
       }
       return;
     }
-    if (navDrag.surface !== surface) return;
+    if (navDrag.surface !== surface || e.pointerId !== navPressOrigin?.pointerId) return;
     e.preventDefault();
     const container = (e.currentTarget as HTMLElement).parentElement;
     if (!container) return;
@@ -249,6 +291,7 @@
   }
 
   function handleNavPointerUp(e: PointerEvent, surface: NavSurface): void {
+    if (e.pointerId !== navPressOrigin?.pointerId) return;
     const active = navDrag;
     clearNavPress();
     if (!active || active.surface !== surface) return;
@@ -261,7 +304,7 @@
       // Ignore pointer capture release errors.
     }
     suppressNavClickUntil = Date.now() + 350;
-    if (active.fromIndex !== active.overIndex) {
+    if (active.fromIndex !== active.overIndex && store.viewConfig.nav[surface][active.fromIndex]?.id === active.entryId) {
       store.reorderNav(surface, active.fromIndex, active.overIndex);
     }
     navDrag = null;
@@ -285,6 +328,9 @@
       store.navEditorOpen ||
       store.globalQuickAddOpen ||
       store.onboardingOpen ||
+      store.templatesDialogOpen || store.saveTemplateTaskId !== null ||
+      store.taskMenu !== null || store.priorityMenu !== null || store.batchPriorityMenu !== null ||
+      Boolean(sortMenuEl?.isOpen) ||
       store.editingCustomPageId !== null ||
       store.detailTaskId !== null ||
       store.dueDialogTaskId !== null ||
@@ -321,13 +367,17 @@
       id: generateId(),
       kind: 'task',
       taskId: task.id,
-      label: task.title,
     });
   }
 
   function handleGlobalKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (!store.ready || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+    if (e.key === 'Escape' && !hasOpenDialog() && !store.selectionMode && !store.activeSwipeRowKey && store.closeOpenFilter) {
+      e.preventDefault();
+      store.closeOpenFilter();
+      return;
+    }
     if (hasOpenDialog()) return;
 
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
@@ -339,6 +389,12 @@
     if (store.selectionMode && e.key === 'Escape') {
       e.preventDefault();
       store.clearSelection();
+      return;
+    }
+
+    if (store.activeSwipeRowKey && e.key === 'Escape') {
+      e.preventDefault();
+      store.activeSwipeRowKey = null;
       return;
     }
 
@@ -416,6 +472,7 @@
   onMount(() => {
     void store.init();
     const onVis = () => {
+      if (!store.ready) return;
       if (document.visibilityState === 'visible') {
         store.refreshClock();
         store.sync.handleForegroundResume();
@@ -423,8 +480,8 @@
         store.sync.handleBackgroundHide();
       }
     };
-    const onPageHide = () => store.sync.handleBackgroundHide();
-    const onOnline = () => store.sync.handleOnline();
+    const onPageHide = () => { if (store.ready) store.sync.handleBackgroundHide(); };
+    const onOnline = () => { if (store.ready) store.sync.handleOnline(); };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('online', onOnline);
@@ -448,10 +505,11 @@
   variant="tonal-spot"
   motion="expressive"
 >
-  <div class="app-shell">
+  <div class="app-shell" inert={store.globalQuickAddOpen}>
     <!-- Desktop navigation rail (drop any task to pin) -->
     <aside
       class="rail-wrap"
+      inert={!store.ready}
       class:nav-drop-active={store.navDropSurface === 'desktop'}
       aria-label="主导航"
       ondragover={(e) => handleNavDragOver(e, 'desktop')}
@@ -534,9 +592,9 @@
             {/if}
             <h1 class="page-title">
               {headerTitle}
-              {#if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0}
+              {#if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0 && !store.taskDisplayMatches}
                 <span class="title-count">{store.counts.active}</span>
-              {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0}
+              {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && !store.taskDisplayMatches && store.inboxMode === 'list'}
                 <span class="title-count">{store.counts.inboxRoots}</span>
               {/if}
             </h1>
@@ -557,7 +615,7 @@
             </m3e-button>
           {/if}
 
-          {#if supportsTreeToolbar || store.zoomTask !== null}
+          {#if store.ready && supportsTreeToolbar}
             <m3e-icon-button
               variant={store.currentLevelSort !== 'manual' || store.outlineMode ? 'tonal' : 'standard'}
               aria-label="视图与排序"
@@ -577,10 +635,27 @@
         </div>
       </header>
 
-      <div bind:this={scrollBody} class="scroll-body" class:has-fab={showInboxTriageFab || showAddFab || store.selectionMode}>
+      {#if store.saveFailure}
+        <div class="save-warning" role="alert">
+          {#if store.saveFailure === 'stale'}
+            <span>另一窗口已更新待办。这里的修改尚未保存，请先导出备份，再重新打开应用。</span>
+          {:else}
+            <span>修改尚未保存。请释放存储空间后重试，或先导出备份。</span>
+            <m3e-button variant="tonal" size="small" disabled={store.retryingSave} onclick={() => void store.retrySave()}>重试</m3e-button>
+          {/if}
+          <m3e-button variant="text" size="small" onclick={() => store.openSettingsSection('backup')}>备份设置</m3e-button>
+        </div>
+      {/if}
+      <div bind:this={scrollBody} class="scroll-body" class:has-fab={showInboxTriageFab || showAddFab || store.selectionMode} class:has-triage={showInboxTriageFab && !store.selectionMode}>
         {#key destinationKey}
         <div class="content-column" class:wide={isWideView} class:destination-enter={store.ready && !isLazyView}>
-          {#if !store.ready}
+          {#if store.loadFailed}
+            <div class="empty-state" role="alert">
+              <p class="empty-title">无法读取本机数据</p>
+              <p class="empty-hint">请允许本地存储或释放空间后重试。不要清除应用数据。</p>
+              <m3e-button variant="tonal" onclick={() => location.reload()}>重新读取</m3e-button>
+            </div>
+          {:else if !store.ready}
             <div class="empty-state" aria-busy="true">
               <p class="empty-hint">正在读取本地待办…</p>
             </div>
@@ -633,7 +708,7 @@
               {:else}
                 <div class="empty-state">
                   <p class="empty-title">暂无子项</p>
-                  <p class="empty-hint">随时在下面添加一条子项，逐步拆分。</p>
+                  <p class="empty-hint">添加一条子项，把这件事拆成几步。</p>
                   <m3e-button
                     variant="tonal"
                     size="small"
@@ -650,6 +725,8 @@
                 <div class="empty-state"><p class="empty-hint">加载中…</p></div>
               {:then mod}
                 <div class="destination-enter destination-stack"><mod.default page={currentPage} /></div>
+              {:catch}
+                {@render loadError()}
               {/await}
             {:else if store.activePinnedTag && pinnedTagProjection}
               <div class="inline-quick-add-desktop">
@@ -715,12 +792,13 @@
                         size="extra-small"
                         aria-label={store.focusCollapsed ? '展开今日焦点' : '折叠今日焦点'}
                         onclick={() => (store.focusCollapsed = !store.focusCollapsed)}
+                        aria-expanded={!store.focusCollapsed}
                       >
-                        <Icon name={store.focusCollapsed ? 'chevronRight' : 'expandMore'} size={18} />
+                        <Icon name="chevronRight" class="disclosure-icon" size={18} />
                       </m3e-icon-button>
                       <span class="focus-star-icon"><Icon name="star" size={17} /></span>
                       <span>今日焦点</span>
-                      <span class="title-count">{store.taskDisplayMatches ? store.focusRows.length : store.counts.focused}</span>
+                      <span class="title-count">{store.focusRoots.length}</span>
                     </div>
                     <div class="section-heading-actions">
                       {#if store.carriedFocusCount > 0}
@@ -729,7 +807,7 @@
                           size="extra-small"
                           onclick={() => store.clearFocusItems('carried')}
                         >
-                          清理昨日未完 ({store.carriedFocusCount})
+                          清理延续焦点 ({store.carriedFocusCount})
                         </m3e-button>
                       {/if}
                       <m3e-button
@@ -737,7 +815,7 @@
                         size="extra-small"
                         onclick={() => store.clearFocusItems('all')}
                       >
-                        清空
+                        {store.taskDisplayMatches ? '移出筛选结果' : '清空焦点'}
                       </m3e-button>
                     </div>
                   </div>
@@ -760,7 +838,7 @@
                 <div class="empty-state">
                   <Icon name="checklist" size={32} />
                   <p class="empty-title">待办列表为空</p>
-                  <p class="empty-hint">随时记事（支持 @明天 !高 #标签），粘贴多行会自动分成多条。</p>
+                  <p class="empty-hint">记下要做的事，或粘贴多行文字，选择拆成多条待办。</p>
                   <m3e-button
                     variant="tonal"
                     size="small"
@@ -784,23 +862,35 @@
                 <div class="empty-state"><p class="empty-hint">加载看板…</p></div>
               {:then mod}
                 <div class="destination-enter destination-stack"><mod.default /></div>
+              {:catch}
+                {@render loadError()}
               {/await}
             {:else if store.builtinRoute === 'calendar'}
               {#await loadCalendar()}
                 <div class="empty-state"><p class="empty-hint">加载日历…</p></div>
               {:then mod}
                 <div class="destination-enter destination-stack"><mod.default /></div>
+              {:catch}
+                {@render loadError()}
               {/await}
             {:else if store.builtinRoute === 'search'}
               {#await loadSearch()}
                 <div class="empty-state"><p class="empty-hint">加载搜索…</p></div>
               {:then mod}
                 <div class="destination-enter destination-stack"><mod.default /></div>
+              {:catch}
+                {@render loadError()}
               {/await}
             {:else if store.builtinRoute === 'trash'}
               <TrashView />
             {:else if store.builtinRoute === 'settings'}
-              <SettingsView />
+              {#await loadSettings()}
+                <div class="empty-state" role="status"><p class="empty-hint">加载设置…</p></div>
+              {:then mod}
+                <div class="destination-enter destination-stack"><mod.default /></div>
+              {:catch}
+                {@render loadError()}
+              {/await}
             {/if}
           {/if}
         </div>
@@ -811,7 +901,7 @@
     {#if (showInboxTriageFab || showAddFab) && !store.selectionMode}
       <div class="fab-stack">
         {#if showInboxTriageFab}
-          {#if aiController.enabled}
+          {#if aiController.enabled && !store.taskDisplayMatches}
             <m3e-fab
               size="small"
               variant="secondary-container"
@@ -833,7 +923,7 @@
           </m3e-fab>
           <m3e-fab size="small" extended variant="primary" onclick={() => store.setInboxMode('process')}>
             <Icon name="playArrow" size={20} />
-            <span slot="label">开始整理 ({store.counts.inboxRoots})</span>
+            <span slot="label">{store.taskDisplayMatches ? '整理筛选结果' : '开始整理'} ({triageCount})</span>
           </m3e-fab>
         {:else if showAddFab}
           <m3e-fab
@@ -888,6 +978,7 @@
     <nav
       class="bottom-nav-wrap"
       class:nav-drop-active={store.navDropSurface === 'mobile'}
+      inert={!store.ready}
       aria-label="底部导航"
       ondragover={(e) => handleNavDragOver(e, 'mobile')}
       ondragleave={(e) => {
@@ -899,7 +990,7 @@
     >
       <m3e-nav-bar
         class="bottom-nav"
-        style={`--m3e-nav-bar-vertical-item-width: ${mobileItemWidth}px;`}
+        style:--mobile-count={store.viewConfig.nav.mobile.length}
         mode="compact"
       >
         {#each store.viewConfig.nav.mobile as entry, idx (entry.id)}
@@ -1000,11 +1091,21 @@
   <Overlays />
 </m3e-theme>
 
+{#snippet loadError()}
+  <div class="empty-state" role="alert">
+    <p class="empty-title">此页面暂时无法打开</p>
+    <p class="empty-hint">请检查网络后重新加载应用，或先返回待办。</p>
+    <m3e-button variant="tonal" onclick={() => store.navigate('tasks')}>返回待办</m3e-button>
+    <m3e-button variant="text" disabled={Boolean(store.saveFailure)} onclick={() => location.reload()}>重新加载</m3e-button>
+  </div>
+{/snippet}
+
 {#snippet noFilterMatches()}
   <div class="empty-state" role="status">
     <Icon name="filterList" size={32} />
     <p class="empty-title">没有符合筛选条件的待办</p>
     <p class="empty-hint">可调整条件或清除筛选，查看此处的所有待办。</p>
+    <m3e-button variant="tonal" onclick={() => store.setTaskDisplayFilter({})}>显示全部</m3e-button>
   </div>
 {/snippet}
 
@@ -1018,12 +1119,12 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .destination-enter {
-      animation: destination-in 180ms cubic-bezier(0.2, 0, 0, 1);
+      animation: destination-in var(--motion-enter) var(--motion-ease);
     }
   }
 
   @keyframes destination-in {
-    from { opacity: 0.55; translate: 0 5px; }
+    from { opacity: 0.72; translate: 0 4px; }
     to { opacity: 1; translate: 0 0; }
   }
 </style>

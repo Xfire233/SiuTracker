@@ -2,7 +2,9 @@ import { HEX_COLOR_PATTERN, normalizeIconColor } from './colors';
 import type { IdGenerator } from './ports';
 import { resolveEffectivePriority } from './priority';
 import { formatRecurrenceLabel, normalizeRecurrenceExclusions } from './recurrence';
-import { matchesTaskFilter } from './search';
+import { buildTreeIndex, type TreeIndex } from './project';
+import { createTaskMatcher } from './search';
+import { deepEqual } from './syncMerge';
 import { createTag, findTagByName, listActiveTags, normalizeTagName } from './tags';
 import { addDaysYmd, isDueOverdue, parseYmd, resolveDue } from './time';
 import {
@@ -212,6 +214,8 @@ export type ProposalOp =
 export interface ProposalBaseSnapshot {
   taskRevs: Record<string, number | null>;
   tagRevs: Record<string, number | null>;
+  /** External snapshots may be reconstructed from scratch, resetting device-local rev. */
+  targetVersion?: string;
 }
 
 export interface ProposalFieldDelta {
@@ -238,6 +242,9 @@ export interface Proposal {
   base: ProposalBaseSnapshot;
   /** Preview state computed at proposal creation; verified fresh before commit. */
   previewState: AppState;
+  /** Reuse the exact preview IDs and local day when applying to the current state. */
+  allocatedIds: string[];
+  todayYmd: string;
   warnings: string[];
   createdPageIds?: string[];
 }
@@ -266,6 +273,7 @@ export interface AiToolContext {
   nowLocalIso: string;
   nextId: IdGenerator;
   allowWrite: boolean;
+  versionForBase?: (base: ProposalBaseSnapshot) => string;
 }
 
 export interface AiToolDefinition {
@@ -303,8 +311,9 @@ const PROPOSAL_OPERATIONS_SCHEMA = {
   maxItems: MAX_PROPOSAL_OPS,
   items: {
     type: 'object',
+    required: ['op'],
     properties: {
-      op: { type: 'string' },
+      op: { type: 'string', enum: ['create_task', 'update_task', 'move_task', 'triage_inbox', 'toggle_done', 'soft_delete_task', 'create_tag', 'create_custom_page'] },
       iconColor: { ...TASK_ICON_COLOR_SCHEMA, description: `For create_task. ${TASK_ICON_COLOR_SCHEMA.description}` },
       patch: {
         type: 'object',
@@ -431,8 +440,10 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
           properties: {
             taskRevs: { type: 'object', additionalProperties: { type: ['integer', 'null'] } },
             tagRevs: { type: 'object', additionalProperties: { type: ['integer', 'null'] } },
+            targetVersion: { type: 'string' },
           },
           required: ['taskRevs', 'tagRevs'],
+          additionalProperties: false,
         },
       },
       required: ['operations'],
@@ -440,6 +451,40 @@ export const AI_TOOL_DEFINITIONS: readonly AiToolDefinition[] = [
     },
   },
 ];
+
+type ToolError = Extract<AiToolExecutionResult, { ok: false }>;
+
+/** Validate the public input schema before reading a datasource. Nested writes are checked separately. */
+export function validateAiToolCall(toolName: string, args: unknown, allowWrite: boolean): ToolError | null {
+  const tool = AI_TOOL_DEFINITIONS.find((definition) => definition.name === toolName);
+  if (!tool) return { ok: false, code: 'UNKNOWN_TOOL', message: `Unknown tool: ${toolName}` };
+  if (!isRecord(args)) return { ok: false, code: 'INVALID_ARGS', message: 'Tool arguments must be a JSON object.' };
+  const fields = tool.inputSchema.properties as Record<string, {
+    type: string | string[]; enum?: string[]; minimum?: number; maximum?: number; items?: { type: string; enum?: string[] };
+  }>;
+  for (const [key, value] of Object.entries(args)) {
+    const field = Object.hasOwn(fields, key) ? fields[key] : undefined;
+    if (!field) return { ok: false, code: 'INVALID_ARGS', message: `Unknown argument for ${toolName}: ${key}` };
+    if (key === 'operations') continue; // validateRawProposalOperations returns indexed diagnostics.
+    const valid = field.type === 'integer'
+      ? typeof value === 'number' && Number.isInteger(value) && value >= field.minimum! && value <= field.maximum!
+      : field.type === 'array'
+        ? Array.isArray(value) && value.every((v) => typeof v === 'string' && v.trim() && (!field.items?.enum || field.items.enum.includes(v)))
+        : field.type === 'object'
+          ? isRecord(value)
+          : Array.isArray(field.type)
+            ? field.type.includes(value === null ? 'null' : typeof value)
+            : typeof value === field.type && (!field.enum || field.enum.includes(value as string));
+    if (!valid) return { ok: false, code: 'INVALID_ARGS', message: `Invalid argument for ${toolName}: ${key}` };
+  }
+  if (tool.mode === 'write' && allowWrite !== true && args.dryRun !== true) {
+    return {
+      ok: false, code: 'WRITE_DISABLED',
+      message: '当前处于默认只读模式，写入已被拒绝；请显式传入 --allow-write（或使用 dryRun: true / propose_changes 预览）。',
+    };
+  }
+  return null;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -473,13 +518,17 @@ function validateRecurrence(raw: unknown, path: string, errors: string[]): Recur
     errors.push(`${path}.recurrence.freq 无效。`);
     return undefined;
   }
-  const interval = typeof raw.interval === 'number' && Number.isInteger(raw.interval) && raw.interval >= 1 && raw.interval <= 365
-    ? raw.interval
-    : 1;
-  const basis: RecurrenceBasis =
-    typeof raw.basis === 'string' && VALID_REC_BASES.has(raw.basis as RecurrenceBasis)
-      ? (raw.basis as RecurrenceBasis)
-      : 'scheduled';
+  if (raw.interval !== undefined && (typeof raw.interval !== 'number' || !Number.isInteger(raw.interval) || raw.interval < 1 || raw.interval > 365)) {
+    errors.push(`${path}.recurrence.interval 须为 1–365 的整数。`);
+  }
+  if (raw.basis !== undefined && (typeof raw.basis !== 'string' || !VALID_REC_BASES.has(raw.basis as RecurrenceBasis))) {
+    errors.push(`${path}.recurrence.basis 无效。`);
+  }
+  if (raw.resetChildrenOnRepeat !== undefined && typeof raw.resetChildrenOnRepeat !== 'boolean') {
+    errors.push(`${path}.recurrence.resetChildrenOnRepeat 须为布尔值。`);
+  }
+  const interval = typeof raw.interval === 'number' ? raw.interval : 1;
+  const basis = (raw.basis ?? 'scheduled') as RecurrenceBasis;
   let weekdays: number[] | undefined;
   if (raw.weekdays !== undefined) {
     if (!Array.isArray(raw.weekdays) || raw.weekdays.some((d) => typeof d !== 'number' || !Number.isInteger(d) || d < 0 || d > 6)) {
@@ -519,6 +568,7 @@ function validateRecurrence(raw: unknown, path: string, errors: string[]): Recur
     typeof raw.anchorDay === 'number' && Number.isInteger(raw.anchorDay) && raw.anchorDay >= 1 && raw.anchorDay <= 31
       ? raw.anchorDay
       : undefined;
+  if (raw.anchorDay !== undefined && anchorDay === undefined) errors.push(`${path}.recurrence.anchorDay 须为 1–31 的整数。`);
   let monthDayNth: MonthDayNth | undefined;
   if (raw.monthDayNth !== undefined) {
     if (
@@ -653,11 +703,11 @@ function readStringArray(
 ): string[] | undefined {
   const val = obj[key];
   if (val === undefined) return undefined;
-  if (!Array.isArray(val) || val.some((x) => typeof x !== 'string')) {
-    errors.push(`${path}.${key} 必须为字符串数组。`);
+  if (!Array.isArray(val) || val.some((x) => typeof x !== 'string' || !x.trim())) {
+    errors.push(`${path}.${key} 必须为非空字符串组成的数组。`);
     return undefined;
   }
-  return val.map((x) => x.trim()).filter(Boolean);
+  return [...new Set(val.map((x) => x.trim()))];
 }
 
 function validateSectionFilter(
@@ -696,14 +746,14 @@ function validateSectionFilter(
     }
   }
   if (rawFilter.dueState !== undefined) {
-    if (typeof rawFilter.dueState !== 'string' || !VALID_DUE_STATE[rawFilter.dueState as DueFilterState]) {
+    if (typeof rawFilter.dueState !== 'string' || !Object.hasOwn(VALID_DUE_STATE, rawFilter.dueState)) {
       errors.push(`${path}.dueState 无效。`);
     } else {
       out.dueState = rawFilter.dueState as DueFilterState;
     }
   }
   if (rawFilter.dateState !== undefined) {
-    if (typeof rawFilter.dateState !== 'string' || !VALID_DATE_STATE[rawFilter.dateState as DateFilterState]) {
+    if (typeof rawFilter.dateState !== 'string' || !Object.hasOwn(VALID_DATE_STATE, rawFilter.dateState)) {
       errors.push(`${path}.dateState 无效。`);
     } else {
       out.dateState = rawFilter.dateState as DateFilterState;
@@ -733,6 +783,26 @@ function validateSectionFilter(
   const tagNames = readStringArray(rawFilter, 'tagNames', path, errors);
   if (tagNames !== undefined) out.tagNames = tagNames;
   return out;
+}
+
+function validateTaskTimes(raw: Record<string, unknown>, path: string, errors: string[]): void {
+  for (const key of ['scheduled', 'due']) {
+    const hasTime = raw[`${key}HasTime`];
+    if (hasTime === undefined) continue;
+    const date = raw[`${key}At`];
+    if (hasTime !== (typeof date === 'string' && hasTimePart(date))) {
+      errors.push(`${path}.${key}HasTime 须为布尔值并与 ${key}At 一致。`);
+    }
+  }
+}
+
+function validateParentReference(raw: Record<string, unknown>, field: string, path: string, errors: string[]): void {
+  const temp = raw[`${field}TempId`];
+  const id = raw[`${field}Id`];
+  if (temp !== undefined && (typeof temp !== 'string' || !temp.trim() || id != null)) {
+    errors.push(`${path}.${field}TempId 须为非空字符串，且不能与 ${field}Id 同时指定。`);
+  }
+  if (typeof id === 'string' && !id.trim()) errors.push(`${path}.${field}Id 不能为空字符串。`);
 }
 
 /** Validates and normalizes untrusted operation records (from LLM JSON, MCP, CLI, or local HTTP API). */
@@ -775,10 +845,12 @@ export function validateRawProposalOperations(
           errors.push(`${path}.parentId 须为字符串或 null。`);
           continue;
         }
-        if (raw.parentTempId !== undefined && typeof raw.parentTempId !== 'string') {
-          errors.push(`${path}.parentTempId 须为字符串。`);
-          continue;
-        }
+        validateParentReference(raw, 'parent', path, errors);
+        validateTaskTimes(raw, path, errors);
+        if (raw.tempId !== undefined && (typeof raw.tempId !== 'string' || !raw.tempId.trim())) errors.push(`${path}.tempId 无效。`);
+        if (raw.note !== undefined && typeof raw.note !== 'string') errors.push(`${path}.note 须为字符串。`);
+        if (raw.isPinned !== undefined && typeof raw.isPinned !== 'boolean') errors.push(`${path}.isPinned 须为布尔值。`);
+        if (raw.isFocused !== undefined && typeof raw.isFocused !== 'boolean') errors.push(`${path}.isFocused 须为布尔值。`);
         if (raw.isList !== undefined && typeof raw.isList !== 'boolean') {
           errors.push(`${path}.isList 须为布尔值。`);
         }
@@ -801,7 +873,7 @@ export function validateRawProposalOperations(
         operations.push({
           op: 'create_task',
           ...(typeof raw.tempId === 'string' && raw.tempId.trim() ? { tempId: raw.tempId.trim() } : {}),
-          ...(raw.parentId !== undefined ? { parentId: raw.parentId } : {}),
+          ...(raw.parentId !== undefined ? { parentId: raw.parentId?.trim() ?? null } : {}),
           ...(typeof raw.parentTempId === 'string' && raw.parentTempId.trim() ? { parentTempId: raw.parentTempId.trim() } : {}),
           title,
           ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
@@ -843,6 +915,8 @@ export function validateRawProposalOperations(
           continue;
         }
         const p = raw.patch;
+        const previousErrors = errors.length;
+        validateTaskTimes(p, `${path}.patch`, errors);
         const patch: TaskPatch = {};
         if (p.title !== undefined) {
           if (typeof p.title !== 'string' || !p.title.trim()) errors.push(`${path}.patch.title 不能为空。`);
@@ -908,6 +982,12 @@ export function validateRawProposalOperations(
           if (typeof p.syncToDeviceCalendar !== 'boolean') errors.push(`${path}.patch.syncToDeviceCalendar 须为布尔值。`);
           else patch.syncToDeviceCalendar = p.syncToDeviceCalendar;
         }
+        if (errors.length === previousErrors) {
+          for (const key of Object.keys(p)) {
+            if (!Object.hasOwn(patch, key)) errors.push(`${path}.patch.${key} 无效或不支持。`);
+          }
+          if (!Object.keys(p).length && !tagNames?.length) errors.push(`${path}.patch 未指定可修改字段。`);
+        }
         operations.push({
           op: 'update_task',
           taskId: raw.taskId.trim(),
@@ -922,6 +1002,8 @@ export function validateRawProposalOperations(
           errors.push(`${path}.taskId 不能为空。`);
           continue;
         }
+        validateParentReference(raw, 'newParent', path, errors);
+        if (raw.newParentId === undefined && raw.newParentTempId === undefined) errors.push(`${path} 缺少移动目标，移至根层请指定 newParentId: null。`);
         const newParentTempId =
           typeof raw.newParentTempId === 'string' && raw.newParentTempId.trim()
             ? raw.newParentTempId.trim()
@@ -954,6 +1036,9 @@ export function validateRawProposalOperations(
           errors.push(`${path}.taskId 不能为空。`);
           continue;
         }
+        validateParentReference(raw, 'targetParent', path, errors);
+        validateTaskTimes(raw, path, errors);
+        if (raw.isFocused !== undefined && typeof raw.isFocused !== 'boolean') errors.push(`${path}.isFocused 须为布尔值。`);
         const targetParentTempId =
           typeof raw.targetParentTempId === 'string' && raw.targetParentTempId.trim()
             ? raw.targetParentTempId.trim()
@@ -1007,6 +1092,7 @@ export function validateRawProposalOperations(
           errors.push(`${path}.taskId 不能为空。`);
           continue;
         }
+        if (raw.stopRecurrence !== undefined && typeof raw.stopRecurrence !== 'boolean') errors.push(`${path}.stopRecurrence 须为布尔值。`);
         operations.push({
           op: 'toggle_done',
           taskId: raw.taskId.trim(),
@@ -1030,6 +1116,7 @@ export function validateRawProposalOperations(
           errors.push(`${path}.name 不能为空。`);
           continue;
         }
+        if (raw.color != null && typeof raw.color !== 'string') errors.push(`${path}.color 须为字符串或 null。`);
         const color =
           raw.color === undefined || raw.color === null
             ? null
@@ -1151,13 +1238,13 @@ export function validateRawProposalOperations(
           }
           if (!source) continue;
 
-          if (typeof sec.presentation !== 'string' || !VALID_PRESENTATION[sec.presentation as SectionPresentation]) {
+          if (typeof sec.presentation !== 'string' || !Object.hasOwn(VALID_PRESENTATION, sec.presentation)) {
             errors.push(`${secPath}.presentation 仅允许 list、board 或 agenda。`);
             continue;
           }
           if (
             sec.boardDimension !== undefined &&
-            (typeof sec.boardDimension !== 'string' || !VALID_BOARD_DIM[sec.boardDimension as BoardDimension])
+            (typeof sec.boardDimension !== 'string' || !Object.hasOwn(VALID_BOARD_DIM, sec.boardDimension))
           ) {
             errors.push(`${secPath}.boardDimension 无效。`);
             continue;
@@ -1173,7 +1260,7 @@ export function validateRawProposalOperations(
           const sort: SortField =
             sec.sort === undefined
               ? 'manual'
-              : typeof sec.sort === 'string' && VALID_SORT[sec.sort as SortField]
+              : typeof sec.sort === 'string' && Object.hasOwn(VALID_SORT, sec.sort)
                 ? (sec.sort as SortField)
                 : ((): SortField => {
                     errors.push(`${secPath}.sort 无效。`);
@@ -1225,7 +1312,7 @@ export function validateRawProposalOperations(
 }
 
 function recordTaskBaseRev(original: AppState, base: ProposalBaseSnapshot, taskId: string): void {
-  if (taskId in base.taskRevs) return;
+  if (Object.hasOwn(base.taskRevs, taskId)) return;
   const existing = original.tasks[taskId];
   base.taskRevs[taskId] = existing && existing.deletedAt === null ? existing.rev : null;
 }
@@ -1241,7 +1328,7 @@ function recordAncestorChain(original: AppState, base: ProposalBaseSnapshot, sta
 }
 
 function recordTagBaseRev(original: AppState, base: ProposalBaseSnapshot, tagId: string): void {
-  if (tagId in base.tagRevs) return;
+  if (Object.hasOwn(base.tagRevs, tagId)) return;
   const existing = original.tags[tagId];
   base.tagRevs[tagId] = existing && existing.deletedAt === null ? existing.rev : null;
 }
@@ -1283,6 +1370,13 @@ function resolveOrCreateTagNames(
     }
   }
   return { state, ids };
+}
+
+function validScheduleRange(input: Pick<TaskPatch, 'scheduledAt' | 'scheduledEndAt'>, existing?: Task): boolean {
+  const start = input.scheduledAt === undefined ? existing?.scheduledAt : input.scheduledAt;
+  // Removing the start also clears an inherited end in the canonical reducer.
+  const end = input.scheduledEndAt === undefined && start ? existing?.scheduledEndAt : input.scheduledEndAt;
+  return !end || (!!start && hasTimePart(start) === hasTimePart(end) && start <= end);
 }
 
 function diffTaskFields(beforeState: AppState, afterState: AppState, before: Task, after: Task): ProposalFieldDelta[] {
@@ -1330,17 +1424,33 @@ function diffTaskFields(beforeState: AppState, afterState: AppState, before: Tas
   const bDue = before.dueAt ?? (before.clearDue ? '无（已清除）' : '沿用计划/无');
   const aDue = after.dueAt ?? (after.clearDue ? '无（已清除）' : '沿用计划/无');
   if (bDue !== aDue) changes.push({ field: '截止时间', before: bDue, after: aDue });
-  if (before.tagIds.join(',') !== after.tagIds.join(',')) {
+  if (!deepEqual(before.tagIds, after.tagIds)) {
     changes.push({ field: '标签', before: formatTagList(beforeState, before.tagIds), after: formatTagList(afterState, after.tagIds) });
+  }
+  if (before.parentId === after.parentId && (before.order !== after.order ||
+      (before.isPinned && after.isPinned && before.pinnedOrder !== after.pinnedOrder))) {
+    changes.push({ field: '同层顺序', before: '原位置', after: '移至末尾' });
+  }
+  if (before.snoozedUntil && !after.snoozedUntil) {
+    changes.push({ field: '稍后提醒', before: before.snoozedUntil, after: '取消' });
+  }
+  if (before.reminderOffsets?.length && !after.reminderOffsets?.length) {
+    changes.push({ field: '提前提醒', before: before.reminderOffsets.join('、') + ' 分钟', after: '取消' });
   }
   if (before.note !== after.note) {
     changes.push({
       field: '备注',
-      before: before.note ? `${before.note.slice(0, 40)}${before.note.length > 40 ? '…' : ''}` : '空',
-      after: after.note ? `${after.note.slice(0, 40)}${after.note.length > 40 ? '…' : ''}` : '空',
+      before: before.note || '空',
+      after: after.note || '空',
     });
   }
-  if ((before.recurrence ? JSON.stringify(before.recurrence) : '') !== (after.recurrence ? JSON.stringify(after.recurrence) : '')) {
+  if (before.reminderTime !== after.reminderTime) {
+    changes.push({ field: '提醒时间', before: before.reminderTime ?? '默认', after: after.reminderTime ?? '默认' });
+  }
+  if (Boolean(before.syncToDeviceCalendar) !== Boolean(after.syncToDeviceCalendar)) {
+    changes.push({ field: '推送到系统日历', before: before.syncToDeviceCalendar ? '是' : '否', after: after.syncToDeviceCalendar ? '是' : '否' });
+  }
+  if (!deepEqual(before.recurrence, after.recurrence)) {
     changes.push({
       field: '重复规则',
       before: before.recurrence ? formatRecurrenceLabel(before.recurrence) : '无',
@@ -1357,7 +1467,7 @@ function diffTaskFields(beforeState: AppState, afterState: AppState, before: Tas
 export function buildProposal(
   state: AppState,
   input: { summary?: string; operations: ProposalOp[] },
-  ctx: ProposalBuildContext,
+  context: ProposalBuildContext,
 ): ProposalBuildResult {
   if (input.operations.length === 0) {
     return { ok: false, errors: ['Proposal 至少需要一条操作。'] };
@@ -1366,8 +1476,17 @@ export function buildProposal(
     return { ok: false, errors: [`单次 Proposal 最多包含 ${MAX_PROPOSAL_OPS} 条操作。`] };
   }
 
+  const allocatedIds: string[] = [];
+  const ctx: ProposalBuildContext = {
+    ...context,
+    nextId: () => {
+      const id = context.nextId();
+      allocatedIds.push(id);
+      return id;
+    },
+  };
   let working = state;
-  const base: ProposalBaseSnapshot = { taskRevs: {}, tagRevs: {} };
+  const base: ProposalBaseSnapshot = { taskRevs: Object.create(null), tagRevs: Object.create(null) };
   const tempIds = new Map<string, string>();
   const diffs: ProposalDiffItem[] = [];
   const warnings: string[] = [];
@@ -1406,7 +1525,10 @@ export function buildProposal(
           targetId: created.tag.id,
           targetTitle: `#${created.tag.name}`,
           label: '新建标签',
-          changes: [{ field: '名称', before: '—', after: `#${created.tag.name}` }],
+          changes: [
+            { field: '名称', before: '—', after: `#${created.tag.name}` },
+            ...(created.tag.color ? [{ field: '颜色', before: '—', after: created.tag.color }] : []),
+          ],
         });
         break;
       }
@@ -1454,6 +1576,10 @@ export function buildProposal(
           resolvedTagIds.push(...tagRes.ids);
         }
 
+        if (!validScheduleRange(op)) {
+          errors.push(labelPrefix + '：计划结束时间需与开始时间格式一致且不能早于开始时间。');
+          break;
+        }
         const created = createTask(
           working,
           {
@@ -1496,11 +1622,16 @@ export function buildProposal(
           changes.push({ field: '图标颜色', before: '—', after: created.task.iconColor });
         }
         if (created.task.scheduledAt) {
-          changes.push({ field: '计划时间', before: '—', after: created.task.scheduledAt });
+          const end = created.task.scheduledEndAt ? ` ~ ${created.task.scheduledEndAt}` : '';
+          changes.push({ field: '计划时间', before: '—', after: created.task.scheduledAt + end });
         }
         if (created.task.dueAt) {
           changes.push({ field: '截止时间', before: '—', after: created.task.dueAt });
         }
+        if (created.task.note) changes.push({ field: '备注', before: '—', after: created.task.note });
+        if (created.task.isPinned) changes.push({ field: '置顶', before: '—', after: '是' });
+        if (created.task.reminderTime) changes.push({ field: '提醒时间', before: '—', after: created.task.reminderTime });
+        if (created.task.recurrence) changes.push({ field: '重复规则', before: '—', after: formatRecurrenceLabel(created.task.recurrence) });
         if (created.task.isFocused) {
           changes.push({ field: '今日焦点', before: '—', after: '是' });
         }
@@ -1534,6 +1665,9 @@ export function buildProposal(
         const beforeState = working;
         const patch: TaskPatch = { ...op.patch };
         if (patch.tagIds) {
+          for (const tid of before.tagIds) {
+            if (state.tags[tid]) recordTagBaseRev(state, base, tid);
+          }
           let badTag = false;
           for (const tid of patch.tagIds) {
             const t = working.tags[tid];
@@ -1551,12 +1685,21 @@ export function buildProposal(
           working = tagRes.state;
           patch.tagIds = [...new Set([...(patch.tagIds ?? before.tagIds), ...tagRes.ids])];
         }
+        if (!validScheduleRange(patch, before)) {
+          errors.push(labelPrefix + '：请同时调整或清除计划结束时间，确保计划时段有效。');
+          break;
+        }
         const next = updateTask(working, op.taskId, patch, ctx.nowIso, ctx.todayYmd);
         if (next === working) {
           errors.push(`${labelPrefix}：修改待办「${before.title}」失败。`);
           break;
         }
         const after = next.tasks[op.taskId]!;
+        const changes = diffTaskFields(beforeState, next, before, after);
+        if (!changes.length) {
+          warnings.push('「' + before.title + '」没有可应用的字段变化，已跳过。');
+          break;
+        }
         working = next;
         diffs.push({
           index: i,
@@ -1564,7 +1707,7 @@ export function buildProposal(
           targetId: after.id,
           targetTitle: after.title,
           label: '修改待办',
-          changes: diffTaskFields(beforeState, working, before, after),
+          changes,
         });
         break;
       }
@@ -1638,6 +1781,10 @@ export function buildProposal(
           if (state.tasks[targetParentId]) recordAncestorChain(state, base, targetParentId);
         }
 
+        if (!validScheduleRange(op, before)) {
+          errors.push(labelPrefix + '：请同时调整或清除计划结束时间，确保计划时段有效。');
+          break;
+        }
         const beforeState = working;
         const extraTagIds: string[] = [];
         if (op.addTagIds) {
@@ -1728,6 +1875,10 @@ export function buildProposal(
           break;
         }
         if (state.tasks[op.taskId]) recordTaskBaseRev(state, base, op.taskId);
+        if (before.status === 'done' && op.stopRecurrence && !before.recurrence) {
+          errors.push(`${labelPrefix}：「${before.title}」已完成且没有重复规则。`);
+          break;
+        }
         const beforeState = working;
         const toggled = toggleTaskDone(working, op.taskId, ctx.nowIso, ctx.todayYmd, {
           stopRecurrence: op.stopRecurrence,
@@ -1743,7 +1894,7 @@ export function buildProposal(
           op: op.op,
           targetId: after.id,
           targetTitle: after.title,
-          label: before.status === 'done' ? '恢复未完成' : '标记完成',
+          label: before.status === 'done' && !op.stopRecurrence ? '恢复未完成' : '标记完成',
           changes,
         });
         break;
@@ -1923,6 +2074,10 @@ export function buildProposal(
           ...(op.layout ? { layout: op.layout } : {}),
           sections: resolvedSections,
         };
+        if (working.viewConfig.customPages.some((existing) => existing.id === pageId)) {
+          errors.push(`${labelPrefix}：页面 ID 已存在，请重新生成。`);
+          break;
+        }
         let nextViewConfig: ViewConfig = {
           ...working.viewConfig,
           customPages: [...working.viewConfig.customPages, page],
@@ -1959,8 +2114,11 @@ export function buildProposal(
             after: `${s.title}（${PRESENTATION_LABELS[s.presentation]}）`,
           })),
         ];
+        if (nextViewConfig.menu.some((group) => group.items.some((item) => item.kind === 'custom-page' && item.pageId === pageId))) {
+          changes.push({ field: '常驻菜单', before: '—', after: '添加页面入口' });
+        }
         if (op.pinToNav === true) {
-          changes.push({ field: '导航栏', before: '—', after: '固定到底栏' });
+          changes.push({ field: '导航栏', before: '—', after: '固定到桌面和移动端' });
         }
         diffs.push({
           index: i,
@@ -1976,12 +2134,38 @@ export function buildProposal(
   }
 
   if (errors.length > 0) return { ok: false, errors };
+  if (working === state) return { ok: false, errors: [...warnings, '没有可应用的修改。'] };
+
+  // Reducers can also change parents, siblings and descendants (e.g. repeat resets).
+  // Collect the actual write set once, rather than guessing it per operation.
+  if (working.tasks !== state.tasks) {
+    const explicit = new Set(diffs.map((item) => item.targetId));
+    const explicitDeletes = new Set(diffs.filter((item) => item.op === 'soft_delete_task').map((item) => item.targetId));
+    const indirect: string[] = [];
+    let count = 0;
+    for (const id in state.tasks) {
+      const before = state.tasks[id]!;
+      const after = working.tasks[id]!;
+      if (before === after) continue;
+      recordTaskBaseRev(state, base, id);
+      if (after.deletedAt !== null ? explicitDeletes.has(id) : explicit.has(id)) continue;
+      count++;
+      if (indirect.length >= 5) continue;
+      const effect = after.deletedAt !== null ? '移入回收站'
+        : before.status !== after.status ? STATUS_LABELS[after.status]
+          : before.isList !== after.isList ? '转为清单' : '顺序调整';
+      indirect.push(`「${before.title}」${effect}`);
+    }
+    if (count) warnings.push(`还将联动修改 ${count} 条待办：${indirect.join('、')}${count > indirect.length ? '等' : ''}。`);
+  }
 
   const summary = input.summary?.trim() || `AI 修改建议（${diffs.length} 项）`;
   return {
     ok: true,
     proposal: {
-      id: ctx.nextId(),
+      id: context.nextId(),
+      allocatedIds,
+      todayYmd: ctx.todayYmd,
       summary,
       createdAt: ctx.nowIso,
       operations: input.operations,
@@ -2038,9 +2222,26 @@ export function commitProposal(currentState: AppState, proposal: Proposal): Prop
       message: '预览期间目标待办或标签已变更，已阻止盲写；请先重新计算差异后再确认。',
     };
   }
+  // Replay against live state, not the whole old preview. This retains unrelated edits,
+  // recomputes ordering and merges pages/menu entries into the latest view config.
+  let cursor = 0;
+  const replay = recomputeProposal(currentState, proposal, {
+    nowIso: proposal.createdAt,
+    todayYmd: proposal.todayYmd,
+    nextId: () => proposal.allocatedIds[cursor++] ?? proposal.id,
+  });
+  if (!replay.ok || !deepEqual(replay.proposal.base, proposal.base) ||
+      !deepEqual(replay.proposal.diffs, proposal.diffs) || !deepEqual(replay.proposal.warnings, proposal.warnings) ||
+      !deepEqual(replay.proposal.allocatedIds, proposal.allocatedIds)) {
+    return {
+      ok: false, reason: 'STALE',
+      reasons: replay.ok ? ['关联待办、标签或页面的变更范围已改变。'] : replay.errors,
+      message: '预览期间变更范围已改变，请重新计算差异后再确认。',
+    };
+  }
   return {
     ok: true,
-    state: proposal.previewState,
+    state: replay.proposal.previewState,
     undoLabel: `AI：${proposal.summary}`,
   };
 }
@@ -2063,9 +2264,9 @@ function summarizeTask(
   task: Task,
   todayYmd: string,
   nowLocalIso: string,
-  childCounts: Map<string, number>,
+  index: TreeIndex,
 ) {
-  const eff = resolveEffectivePriority(task.id, state.tasks);
+  const eff = resolveEffectivePriority(task.id, state.tasks, index.priorityMemo);
   const due = resolveDue(task);
   return {
     id: task.id,
@@ -2091,7 +2292,7 @@ function summarizeTask(
     effectiveDue: due?.value ?? null,
     overdue: task.status !== 'done' && task.status !== 'abandoned' && isDueOverdue(due, todayYmd, nowLocalIso),
     tagIds: task.tagIds,
-    childCount: childCounts.get(task.id) ?? 0,
+    childCount: index.childrenByParent.get(task.id)?.length ?? 0,
     noteSnippet: task.note ? `${task.note.slice(0, 120)}${task.note.length > 120 ? '…' : ''}` : '',
     ...(task.isList ? { isList: true } : {}),
     ...(task.nonCompletable ? { nonCompletable: true } : {}),
@@ -2100,34 +2301,17 @@ function summarizeTask(
   };
 }
 
-function buildChildCountMap(tasks: Readonly<Record<string, Task>>): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const t of Object.values(tasks)) {
-    if (t.deletedAt !== null || t.parentId === null) continue;
-    map.set(t.parentId, (map.get(t.parentId) ?? 0) + 1);
-  }
-  return map;
-}
-
-function clampLimit(raw: unknown, fallback = 50): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
-  return Math.max(1, Math.min(200, Math.floor(raw)));
-}
-
 function parseExpectedBase(raw: unknown): ProposalBaseSnapshot | null | 'invalid' {
   if (raw === undefined) return null;
   if (!isRecord(raw) || !isRecord(raw.taskRevs) || !isRecord(raw.tagRevs)) return 'invalid';
-  const taskRevs: Record<string, number | null> = {};
-  for (const [k, v] of Object.entries(raw.taskRevs)) {
-    if (v !== null && (typeof v !== 'number' || !Number.isInteger(v))) return 'invalid';
-    taskRevs[k] = v;
+  if (Object.keys(raw).some((key) => !['taskRevs', 'tagRevs', 'targetVersion'].includes(key))) return 'invalid';
+  if (raw.targetVersion !== undefined && (typeof raw.targetVersion !== 'string' || !raw.targetVersion)) return 'invalid';
+  for (const map of [raw.taskRevs, raw.tagRevs]) {
+    for (const [k, v] of Object.entries(map)) {
+      if (!k.trim() || (v !== null && (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1))) return 'invalid';
+    }
   }
-  const tagRevs: Record<string, number | null> = {};
-  for (const [k, v] of Object.entries(raw.tagRevs)) {
-    if (v !== null && (typeof v !== 'number' || !Number.isInteger(v))) return 'invalid';
-    tagRevs[k] = v;
-  }
-  return { taskRevs, tagRevs };
+  return { taskRevs: raw.taskRevs as ProposalBaseSnapshot['taskRevs'], tagRevs: raw.tagRevs as ProposalBaseSnapshot['tagRevs'], targetVersion: raw.targetVersion };
 }
 
 function serializeProposalSummary(proposal: Proposal, extra?: Record<string, unknown>) {
@@ -2151,28 +2335,24 @@ export function executeAiTool(
   rawArgs: unknown,
   ctx: AiToolContext,
 ): AiToolExecutionResult {
-  const args = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
-  if (!isRecord(args)) {
-    return { ok: false, code: 'INVALID_ARGS', message: 'Tool arguments must be a JSON object.' };
-  }
+  const input = rawArgs === undefined ? {} : rawArgs;
+  const invalid = validateAiToolCall(toolName, input, ctx.allowWrite);
+  if (invalid) return invalid;
+  const args = input as Record<string, unknown>;
 
   switch (toolName) {
     case 'list_tasks': {
       const includeDeleted = args.includeDeleted === true;
-      const limit = clampLimit(args.limit, 50);
-      const childCounts = buildChildCountMap(state.tasks);
+      const limit = (args.limit as number | undefined) ?? 50;
+      const index = buildTreeIndex(state.tasks);
       const out = [];
       for (const task of Object.values(state.tasks)) {
         if (!includeDeleted && task.deletedAt !== null) continue;
-        if (typeof args.status === 'string' && VALID_STATUSES.has(args.status as TaskStatus) && task.status !== args.status) {
-          continue;
-        }
+        if (args.status !== undefined && task.status !== args.status) continue;
         if (args.parentId !== undefined && task.parentId !== args.parentId) continue;
         if (typeof args.tagId === 'string' && !task.tagIds.includes(args.tagId)) continue;
         if (args.focusedOnly === true && !task.isFocused) continue;
-        if (typeof args.priority === 'string' && VALID_EFFECTIVE_PRIOS.has(args.priority as EffectivePriority)) {
-          if (resolveEffectivePriority(task.id, state.tasks).value !== args.priority) continue;
-        }
+        if (args.priority !== undefined && resolveEffectivePriority(task.id, state.tasks, index.priorityMemo).value !== args.priority) continue;
         const due = resolveDue(task);
         if (args.hasDue === true && due === null) continue;
         if (args.hasDue === false && due !== null) continue;
@@ -2187,7 +2367,7 @@ export function executeAiTool(
         mutated: false,
         data: {
           total: out.length,
-          tasks: out.slice(0, limit).map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts)),
+          tasks: out.slice(0, limit).map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, index)),
         },
       };
     }
@@ -2196,21 +2376,21 @@ export function executeAiTool(
       if (typeof args.taskId !== 'string' || !args.taskId.trim()) {
         return { ok: false, code: 'INVALID_ARGS', message: 'taskId is required.' };
       }
-      const task = state.tasks[args.taskId.trim()];
+      const id = args.taskId.trim();
+      const task = Object.hasOwn(state.tasks, id) ? state.tasks[id] : undefined;
       if (!task) {
         return { ok: false, code: 'NOT_FOUND', message: `Task not found: ${args.taskId}` };
       }
-      const childCounts = buildChildCountMap(state.tasks);
-      const children = Object.values(state.tasks)
-        .filter((t) => t.deletedAt === null && t.parentId === task.id)
+      const index = buildTreeIndex(state.tasks);
+      const children = (index.childrenByParent.get(task.id) ?? [])
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-        .map((c) => summarizeTask(state, c, ctx.todayYmd, ctx.nowLocalIso, childCounts));
+        .map((c) => summarizeTask(state, c, ctx.todayYmd, ctx.nowLocalIso, index));
       return {
         ok: true,
         mutated: false,
         data: {
           task,
-          effectivePriority: resolveEffectivePriority(task.id, state.tasks),
+          effectivePriority: resolveEffectivePriority(task.id, state.tasks, index.priorityMemo),
           effectiveDue: resolveDue(task),
           breadcrumb: getBreadcrumb(state.tasks, task.id),
           children,
@@ -2230,50 +2410,35 @@ export function executeAiTool(
     }
 
     case 'search_tasks': {
-      const limit = clampLimit(args.limit, 50);
-      const filter: TaskFilterSpec = {
-        ...(typeof args.query === 'string' ? { query: args.query } : {}),
-        ...(Array.isArray(args.statuses)
-          ? { statuses: args.statuses.filter((s): s is TaskStatus => typeof s === 'string' && VALID_STATUSES.has(s as TaskStatus)) }
-          : {}),
-        ...(Array.isArray(args.priorities)
-          ? { priorities: args.priorities.filter((p): p is EffectivePriority => typeof p === 'string' && VALID_EFFECTIVE_PRIOS.has(p as EffectivePriority)) }
-          : {}),
-        ...(Array.isArray(args.tagIds) ? { tagIds: args.tagIds.filter((s): s is string => typeof s === 'string') } : {}),
-        ...(args.tagMatch === 'all' || args.tagMatch === 'any' ? { tagMatch: args.tagMatch } : {}),
-        ...(typeof args.dueState === 'string' ? { dueState: args.dueState as TaskFilterSpec['dueState'] } : {}),
-        ...(typeof args.dateState === 'string' ? { dateState: args.dateState as TaskFilterSpec['dateState'] } : {}),
-        ...(args.focusedOnly === true ? { focusedOnly: true } : {}),
-        ...(args.pinnedOnly === true ? { pinnedOnly: true } : {}),
-      };
-      const childCounts = buildChildCountMap(state.tasks);
-      const matched = Object.values(state.tasks)
-        .filter((t) => matchesTaskFilter(t, filter, state, ctx.todayYmd, ctx.nowLocalIso))
+      const { limit = 50, ...filter } = args as TaskFilterSpec & { limit?: number };
+      const index = buildTreeIndex(state.tasks);
+      const matched = index.liveTasks
+        .filter(createTaskMatcher(filter, state, ctx.todayYmd, ctx.nowLocalIso, index))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
       return {
         ok: true,
         mutated: false,
         data: {
           total: matched.length,
-          tasks: matched.slice(0, limit).map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts)),
+          tasks: matched.slice(0, limit).map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, index)),
         },
       };
     }
 
     case 'get_focus_and_inbox': {
-      const childCounts = buildChildCountMap(state.tasks);
-      const live = Object.values(state.tasks).filter((t) => t.deletedAt === null);
+      const index = buildTreeIndex(state.tasks);
+      const live = index.liveTasks;
       const focus = live
         .filter((t) => t.status !== 'done' && t.status !== 'abandoned' && t.isFocused)
         .sort((a, b) => (a.focusOrder ?? Infinity) - (b.focusOrder ?? Infinity) || a.order - b.order)
         .map((t) => ({
-          ...summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts),
+          ...summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, index),
           breadcrumb: getBreadcrumb(state.tasks, t.id),
         }));
       const inbox = live
         .filter((t) => t.status === 'inbox')
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-        .map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, childCounts));
+        .map((t) => summarizeTask(state, t, ctx.todayYmd, ctx.nowLocalIso, index));
       const activeLists = live.filter((t) => t.status === 'active' && t.isList === true);
       const candidateParents = (activeLists.length > 0 ? activeLists : live.filter((t) => t.status === 'active' && t.parentId === null))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
@@ -2282,7 +2447,7 @@ export function executeAiTool(
           id: t.id,
           title: t.title,
           ...(t.iconColor ? { iconColor: t.iconColor } : {}),
-          childCount: childCounts.get(t.id) ?? 0,
+          childCount: index.childrenByParent.get(t.id)?.length ?? 0,
         }));
       return {
         ok: true,
@@ -2298,11 +2463,9 @@ export function executeAiTool(
     }
 
     case 'get_overdue_and_upcoming': {
-      const days = typeof args.days === 'number' && Number.isFinite(args.days)
-        ? Math.max(0, Math.min(90, Math.floor(args.days)))
-        : 7;
+      const days = (args.days as number | undefined) ?? 7;
       const horizonYmd = addDaysYmd(ctx.todayYmd, days);
-      const childCounts = buildChildCountMap(state.tasks);
+      const index = buildTreeIndex(state.tasks);
       const overdue = [];
       const upcoming = [];
       const highPriorityDateless = [];
@@ -2311,16 +2474,16 @@ export function executeAiTool(
         const due = resolveDue(task);
         if (due) {
           if (isDueOverdue(due, ctx.todayYmd, ctx.nowLocalIso)) {
-            overdue.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, childCounts));
+            overdue.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, index));
           } else if (due.value.slice(0, 10) <= horizonYmd) {
-            upcoming.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, childCounts));
+            upcoming.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, index));
           }
           continue;
         }
         if (task.scheduledAt === null) {
-          const eff = resolveEffectivePriority(task.id, state.tasks).value;
+          const eff = resolveEffectivePriority(task.id, state.tasks, index.priorityMemo).value;
           if (eff === 'urgent' || eff === 'high') {
-            highPriorityDateless.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, childCounts));
+            highPriorityDateless.push(summarizeTask(state, task, ctx.todayYmd, ctx.nowLocalIso, index));
           }
         }
       }
@@ -2331,35 +2494,9 @@ export function executeAiTool(
       };
     }
 
-    case 'propose_changes': {
-      const validated = validateRawProposalOperations(args.operations);
-      if (!validated.ok) {
-        return { ok: false, code: 'VALIDATION_FAILED', message: validated.errors.join(' '), details: validated.errors };
-      }
-      const built = buildProposal(
-        state,
-        { summary: typeof args.summary === 'string' ? args.summary : undefined, operations: validated.operations },
-        ctx,
-      );
-      if (!built.ok) {
-        return { ok: false, code: 'VALIDATION_FAILED', message: built.errors.join(' '), details: built.errors };
-      }
-      return {
-        ok: true,
-        mutated: false,
-        data: serializeProposalSummary(built.proposal, { dryRun: true, applied: false }),
-      };
-    }
-
+    case 'propose_changes':
     case 'apply_changes': {
-      const dryRun = args.dryRun === true;
-      if (!dryRun && !ctx.allowWrite) {
-        return {
-          ok: false,
-          code: 'WRITE_DISABLED',
-          message: '当前处于默认只读模式，写入已被拒绝；请显式传入 --allow-write（或使用 dryRun: true / propose_changes 预览）。',
-        };
-      }
+      const dryRun = toolName === 'propose_changes' || args.dryRun === true;
       const expectedBase = parseExpectedBase(args.expectedBase);
       if (expectedBase === 'invalid') {
         return { ok: false, code: 'INVALID_ARGS', message: 'expectedBase 须包含 taskRevs 与 tagRevs 映射。' };
@@ -2374,6 +2511,9 @@ export function executeAiTool(
             details: staleness.reasons,
           };
         }
+        if (expectedBase.targetVersion !== ctx.versionForBase?.(expectedBase)) {
+          return { ok: false, code: 'STALE', message: '数据源或目标内容已改变，请重新预览后重试。' };
+        }
       }
       const validated = validateRawProposalOperations(args.operations);
       if (!validated.ok) {
@@ -2387,6 +2527,13 @@ export function executeAiTool(
       if (!built.ok) {
         return { ok: false, code: 'VALIDATION_FAILED', message: built.errors.join(' '), details: built.errors };
       }
+      if (expectedBase && (
+        Object.keys(built.proposal.base.taskRevs).some((id) => !Object.hasOwn(expectedBase.taskRevs, id)) ||
+        Object.keys(built.proposal.base.tagRevs).some((id) => !Object.hasOwn(expectedBase.tagRevs, id))
+      )) {
+        return { ok: false, code: 'STALE', message: '本次操作涉及未预览的待办或标签，请重新预览后重试。' };
+      }
+      if (ctx.versionForBase) built.proposal.base.targetVersion = ctx.versionForBase(built.proposal.base);
       if (dryRun) {
         return {
           ok: true,

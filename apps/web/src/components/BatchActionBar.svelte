@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isTaskClosed } from '@siutracker/core';
+  import { isTaskClosed, type Task } from '@siutracker/core';
   import type { M3eMenuElement } from '@m3e/web/menu';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
@@ -11,7 +11,7 @@
   let { visibleTaskIds }: Props = $props();
 
   let selectedLiveTasks = $derived.by(() => {
-    const list: NonNullable<ReturnType<typeof store.getTaskById>>[] = [];
+    const list: Task[] = [];
     for (const id of store.selectedTaskIds) {
       const task = store.getTaskById(id);
       if (task) list.push(task);
@@ -42,7 +42,7 @@
         <Icon name="close" size={18} />
       </m3e-icon-button>
 
-      <span class="batch-bar-count">已选 {count} 项</span>
+      <span class="batch-bar-count" role="status">已选 {count} 项</span>
 
       {#if canSelectAll && visibleTaskIds.length > 0}
         <m3e-button

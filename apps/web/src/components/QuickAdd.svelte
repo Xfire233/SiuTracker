@@ -8,6 +8,7 @@
     parseQuickCapture,
     weekdayOfYmd,
     type ExplicitPriority,
+    type RecurrenceRule,
     type TaskStatus,
   } from '@siutracker/core';
   import { formatDueLabel, formatScheduleLabel, getQuickDatePresets } from '../lib/dateFormat';
@@ -24,6 +25,7 @@
     defaultScheduledAt?: string | null;
     defaultDueAt?: string | null;
     defaultFocused?: boolean;
+    defaultPinned?: boolean;
     expandParentKey?: string;
     compact?: boolean;
     autofocus?: boolean;
@@ -31,6 +33,9 @@
     onSubmitted?: () => void;
     onDone?: () => void;
     onCancel?: () => void;
+    onDraftChange?: (hasTitle: boolean) => void;
+    onEmptySplit?: () => void;
+    destinationMissing?: boolean;
   }
 
   let {
@@ -42,6 +47,7 @@
     defaultScheduledAt = null,
     defaultDueAt = null,
     defaultFocused = false,
+    defaultPinned = false,
     expandParentKey,
     compact = false,
     autofocus = false,
@@ -49,6 +55,9 @@
     onSubmitted,
     onDone,
     onCancel,
+    onDraftChange,
+    onEmptySplit,
+    destinationMissing = false,
   }: Props = $props();
 
   const id = $props.id();
@@ -66,10 +75,19 @@
   );
 
   let title = $state('');
+  let hasTitle = $derived(Boolean(title.trim()));
+  let saveError = $state('');
+  let rememberedTagIds = $state<string[]>([]);
+  let rememberedRecurrence = $state.raw<RecurrenceRule | null>(null);
+  let rememberedEnd = $state<string | null>(null);
+  let overriddenSchedule = $state<string | null>(null);
+  let overriddenPriority = $state<ExplicitPriority | null>(null);
   let focused = $state(false);
   let isFocused = $state(false);
   let isHovered = $state(false);
   let isComposing = $state(false);
+  let compositionText = $state('');
+  let captureText = $derived(isComposing ? compositionText : title);
   let placeholderOverflow = $state(0);
   let lockAttrs = $state(false);
   let ignoreAutoDate = $state(false);
@@ -88,6 +106,7 @@
   let placeholderTextEl = $state<HTMLSpanElement | null>(null);
 
   let datePickerOpen = $state(false);
+  let datePickerBody = $state<HTMLDivElement>();
   let datePickerTab = $state<'scheduled' | 'due'>('scheduled');
   let schedDateDraft = $state('');
   let schedTimeDraft = $state('');
@@ -111,18 +130,14 @@
   ];
 
   $effect(() => {
-    if (!autofocus || !inputEl) return;
-    const el = inputEl;
-    queueMicrotask(() => el.focus());
-    const raf = requestAnimationFrame(() => el.focus());
-    return () => cancelAnimationFrame(raf);
+    if (autofocus) inputEl?.focus();
   });
+
+  $effect(() => onDraftChange?.(hasTitle));
 
   $effect(() => {
     const wrap = inputWrapEl;
     const textEl = placeholderTextEl;
-    const currentPlaceholder = placeholder;
-    void currentPlaceholder;
     if (!wrap || !textEl) {
       placeholderOverflow = 0;
       return;
@@ -130,8 +145,10 @@
     const measure = () => {
       placeholderOverflow = Math.max(0, Math.ceil(textEl.scrollWidth - wrap.clientWidth));
     };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
+    if (typeof ResizeObserver === 'undefined') {
+      measure();
+      return;
+    }
     const ro = new ResizeObserver(measure);
     ro.observe(wrap);
     ro.observe(textEl);
@@ -148,8 +165,10 @@
   });
 
   $effect(() => {
-    const current = title;
+    const current = captureText;
     if (current.trim() === '') {
+      overriddenSchedule = null;
+      overriddenPriority = null;
       if (ignoreAutoDate) ignoreAutoDate = false;
       if (ignoreAutoRecurrence) ignoreAutoRecurrence = false;
       lastRawForDateIgnore = '';
@@ -182,20 +201,41 @@
   let activePickerDate = $derived(datePickerTab === 'scheduled' ? schedDateDraft : dueDateDraft);
   let activePickerTime = $derived(datePickerTab === 'scheduled' ? schedTimeDraft : dueTimeDraft);
   let parsed = $derived(
-    parseQuickCapture(title, store.todayYmd, {
+    captureText.trim() ? parseQuickCapture(captureText, store.todayYmd, {
       ignoreAutoDate,
       ignoreAutoRecurrence,
       fuzzyTimes: store.fuzzyTimes,
-    }),
+    }) : null,
   );
-  let hasAutoDateToken = $derived(parsed.tokens.some((t) => (t.kind === 'date' || t.kind === 'time') && t.auto));
-  let hasAutoRecurToken = $derived(parsed.tokens.some((t) => t.kind === 'recurrence' && t.auto));
+  let selectedPriority = $derived(parsed?.priority && parsed.priority !== overriddenPriority
+    ? parsed.priority : priority);
+  let selectedSchedule = $derived.by(() => {
+    if (parsed?.scheduledAt && parsed.scheduledAt !== overriddenSchedule) {
+      // A clock without a day belongs to the selected calendar cell, not necessarily today.
+      const timeOnly = scheduledYmd && !parsed.recurrence && !parsed.tokens.some((t) => t.kind === 'date');
+      const day = timeOnly ? scheduledYmd : null;
+      const end = parsed.scheduledEndAt;
+      return {
+        start: day ? day + parsed.scheduledAt.slice(10) : parsed.scheduledAt,
+        end: day && end ? day + end.slice(10) : end ?? null,
+      };
+    }
+    return {
+      start: scheduledYmd ? combineDateAndTime(scheduledYmd, scheduledTime || null) : null,
+      end: rememberedEnd,
+    };
+  });
+  let scheduledLabel = $derived(selectedSchedule.start
+    ? formatScheduleLabel(selectedSchedule.start, selectedSchedule.end, selectedSchedule.start.length >= 16, store.todayYmd)
+    : '日期');
+  let hasAutoDateToken = $derived(parsed?.tokens.some((t) => (t.kind === 'date' || t.kind === 'time') && t.auto));
+  let hasAutoRecurToken = $derived(parsed?.tokens.some((t) => t.kind === 'recurrence' && t.auto));
   let showBar = $derived(
     alwaysShowBar ||
       focused ||
       datePickerOpen ||
       prioPickerOpen ||
-      title.trim().length > 0 ||
+      hasTitle ||
       priority !== defaultPriority ||
       scheduledYmd !== defaultScheduledDate ||
       scheduledTime !== defaultScheduledHm ||
@@ -207,6 +247,7 @@
   );
 
   function dismissAutoDate(): void {
+    if (!parsed) return;
     const rawParts = parsed.tokens
       .filter((t) => (t.kind === 'date' || t.kind === 'time') && t.auto)
       .map((t) => t.raw);
@@ -216,6 +257,7 @@
   }
 
   function dismissAutoRecurrence(): void {
+    if (!parsed) return;
     const rawPart = parsed.tokens.find((t) => t.kind === 'recurrence' && t.auto)?.raw ?? '';
     lastRawForRecurIgnore = rawPart;
     ignoreAutoRecurrence = true;
@@ -224,8 +266,8 @@
 
   function openDatePicker(initialTab: 'scheduled' | 'due'): void {
     datePickerTab = initialTab;
-    schedDateDraft = scheduledYmd ?? '';
-    schedTimeDraft = scheduledTime;
+    schedDateDraft = selectedSchedule.start?.slice(0, 10) ?? '';
+    schedTimeDraft = selectedSchedule.start?.slice(11, 16) ?? '';
     dueDateDraft = dueYmd ?? '';
     dueTimeDraft = dueTime;
     clearDueDraft = clearDueFlag;
@@ -238,8 +280,20 @@
   }
 
   function applyDatePicker(): void {
-    scheduledYmd = schedDateDraft || null;
-    scheduledTime = schedDateDraft ? schedTimeDraft : '';
+    const invalid = datePickerBody?.querySelector<HTMLInputElement>('input:invalid');
+    if (invalid) {
+      invalid.reportValidity();
+      return;
+    }
+    const next = schedDateDraft ? combineDateAndTime(schedDateDraft, schedTimeDraft || null) : null;
+    if (next !== selectedSchedule.start) {
+      const { start, end } = selectedSchedule;
+      rememberedEnd = end && next && start?.slice(11) === schedTimeDraft && schedTimeDraft
+        ? schedDateDraft + end.slice(10) : null;
+      overriddenSchedule = parsed?.scheduledAt ?? null;
+      scheduledYmd = schedDateDraft || null;
+      scheduledTime = schedDateDraft ? schedTimeDraft : '';
+    }
     dueYmd = dueDateDraft || null;
     dueTime = dueDateDraft ? dueTimeDraft : '';
     clearDueFlag = clearDueDraft;
@@ -267,73 +321,79 @@
   }
 
   function selectPriority(next: ExplicitPriority): void {
+    overriddenPriority = parsed?.priority ?? null;
     priority = next;
     closePrioPicker();
   }
 
   function priorityLabel(): string {
-    if (priority === 'inherit') return '优先级';
-    if (priority === 'none') return '无';
-    return EFFECTIVE_PRIORITY_META[priority].label;
+    if (selectedPriority === 'inherit') return '优先级';
+    if (selectedPriority === 'none') return '无';
+    return EFFECTIVE_PRIORITY_META[selectedPriority].label;
   }
 
-  function uniqueStrings(items: readonly string[]): string[] {
-    const out: string[] = [];
-    for (const item of items) {
-      if (!out.includes(item)) out.push(item);
+  function baseAttributes() {
+    return {
+      parentId,
+      status,
+      tagIds: rememberedTagIds.length ? [...tagIds, ...rememberedTagIds] : tagIds,
+      priority,
+      scheduledAt: scheduledYmd ? combineDateAndTime(scheduledYmd, scheduledTime || null) : null,
+      scheduledEndAt: rememberedEnd,
+      scheduledHasTime: Boolean(scheduledYmd && scheduledTime),
+      dueAt: dueYmd ? combineDateAndTime(dueYmd, dueTime || null) : null,
+      dueHasTime: Boolean(dueYmd && dueTime),
+      clearDue: clearDueFlag,
+      recurrence: rememberedRecurrence,
+      isFocused: isFocusedFlag,
+      isPinned: defaultPinned,
+    };
+  }
+
+  function submit(continueAdding: boolean): void {
+    if (isComposing || !parsed || store.pendingOutlinePaste || destinationMissing) return;
+    if (parentId && !store.getTaskById(parentId)) {
+      saveError = '原清单已删除，请重新选择保存位置。';
+      return;
     }
-    return out;
-  }
-
-  function submit(): void {
-    const raw = title.trim();
-    if (!raw) return;
-    const tokenResult = parseQuickCapture(raw, store.todayYmd, {
-      ignoreAutoDate,
-      ignoreAutoRecurrence,
-      fuzzyTimes: store.fuzzyTimes,
-    });
-    const parsedTagIds =
-      tokenResult.tagNames.length > 0 ? store.ensureTagsByNames(tokenResult.tagNames) : [];
-    const mergedTagIds = uniqueStrings([...tagIds, ...parsedTagIds]);
-
-    const draftScheduledAt = scheduledYmd
-      ? combineDateAndTime(scheduledYmd, scheduledTime || null)
-      : null;
-    const draftScheduledHasTime = Boolean(scheduledYmd && scheduledTime);
-    const finalScheduledAt = tokenResult.scheduledAt ?? draftScheduledAt;
-    const finalScheduledEndAt = tokenResult.scheduledAt ? (tokenResult.scheduledEndAt ?? null) : null;
-    const finalScheduledHasTime = tokenResult.scheduledAt
-      ? tokenResult.scheduledHasTime
-      : draftScheduledHasTime;
-    const finalDueAt = dueYmd ? combineDateAndTime(dueYmd, dueTime || null) : null;
-    const finalDueHasTime = Boolean(dueYmd && dueTime);
-    const finalPriority = tokenResult.priority ?? priority;
-
-    store.addTask(
-      {
-        title: tokenResult.title,
-        parentId,
-        status,
-        tagIds: mergedTagIds,
-        priority: finalPriority,
-        scheduledAt: finalScheduledAt,
-        scheduledEndAt: finalScheduledEndAt,
-        scheduledHasTime: finalScheduledHasTime,
-        dueAt: finalDueAt,
-        dueHasTime: finalDueHasTime,
-        clearDue: clearDueFlag,
-        recurrence: tokenResult.recurrence ?? null,
-        isFocused: isFocusedFlag,
-      },
-      expandParentKey,
-    );
+    const base = baseAttributes();
+    const tokens = parsed;
+    const tokenIds = tokens.tagNames.length ? store.ensureTagsByNames(tokens.tagNames) : [];
+    const input = {
+      ...base,
+      title: tokens.title,
+      priority: selectedPriority,
+      tagIds: tokenIds.length ? [...base.tagIds, ...tokenIds] : base.tagIds,
+      scheduledAt: selectedSchedule.start,
+      scheduledEndAt: selectedSchedule.end,
+      scheduledHasTime: Boolean(selectedSchedule.start && selectedSchedule.start.length >= 16),
+      recurrence: tokens.recurrence ?? rememberedRecurrence,
+    };
+    if (!store.addTask(input, expandParentKey)) {
+      saveError = '未能添加待办，请检查标题和保存位置。';
+      return;
+    }
+    saveError = '';
     title = '';
     ignoreAutoDate = false;
     ignoreAutoRecurrence = false;
     lastRawForDateIgnore = '';
     lastRawForRecurIgnore = '';
-    if (!lockAttrs) {
+    overriddenSchedule = null;
+    overriddenPriority = null;
+    if (lockAttrs) {
+      priority = input.priority;
+      scheduledYmd = input.scheduledAt?.slice(0, 10) ?? null;
+      scheduledTime = input.scheduledAt?.slice(11, 16) ?? '';
+      rememberedEnd = input.scheduledEndAt;
+      rememberedRecurrence = input.recurrence;
+      if (tokenIds.length) {
+        rememberedTagIds = [...new Set([...rememberedTagIds, ...tokenIds])].filter((id) => !tagIds.includes(id));
+      }
+    } else {
+      rememberedEnd = null;
+      rememberedTagIds = [];
+      rememberedRecurrence = null;
       priority = defaultPriority;
       scheduledYmd = defaultScheduledDate;
       scheduledTime = defaultScheduledHm;
@@ -342,23 +402,26 @@
       clearDueFlag = false;
       isFocusedFlag = defaultFocused;
     }
-    onDone?.();
+    if (!continueAdding) onDone?.();
     onSubmitted?.();
     inputEl?.focus();
   }
 
   function handleKeydown(e: KeyboardEvent): void {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented || isComposing || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
-      submit();
+      if (!e.repeat) submit(true);
     } else if (e.key === 'Escape') {
-      if (title) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (onCancel) {
+        onCancel();
+      } else if (title) {
         title = '';
       } else {
         inputEl?.blur();
-        focused = false;
-        onCancel?.();
       }
     }
   }
@@ -369,24 +432,28 @@
     const nodes = parseOutlineText(raw);
     if (!nodes) return;
     e.preventDefault();
+    const original = title;
+    const start = inputEl?.selectionStart ?? original.length;
+    const end = inputEl?.selectionEnd ?? start;
+    if (destinationMissing) {
+      inputEl?.setRangeText(raw.replace(/[\r\n]+/g, ' '), start, end, 'end');
+      title = inputEl?.value ?? original;
+      return;
+    }
     store.pendingOutlinePaste = {
       rawText: raw,
       nodes,
-      baseInput: {
-        parentId,
-        status,
-        tagIds,
-        priority,
-        scheduledAt: scheduledYmd ? combineDateAndTime(scheduledYmd, scheduledTime || null) : null,
-        scheduledHasTime: Boolean(scheduledYmd && scheduledTime),
-        dueAt: dueYmd ? combineDateAndTime(dueYmd, dueTime || null) : null,
-        dueHasTime: Boolean(dueYmd && dueTime),
-        clearDue: clearDueFlag,
-        isFocused: isFocusedFlag,
+      baseInput: baseAttributes(),
+      onPasteSingle: (singleLine) => {
+        const el = inputEl;
+        if (!el) return;
+        el.setRangeText(singleLine, start, end, 'end');
+        title = el.value;
+        queueMicrotask(() => el.focus());
       },
-      onPasteSingle: (singleLine: string) => {
-        title = title ? `${title} ${singleLine}` : singleLine;
-        inputEl?.focus();
+      onSplit: () => {
+        if (!original.trim() && !hasTitle && onEmptySplit) onEmptySplit();
+        else queueMicrotask(() => inputEl?.focus());
       },
     };
   }
@@ -397,11 +464,11 @@
   class:compact
   onfocusin={() => (focused = true)}
   onfocusout={(e) => {
-    if (datePickerOpen || prioPickerOpen) return;
+    if (datePickerOpen || prioPickerOpen || store.pendingOutlinePaste || store.confirmDialog) return;
     const next = e.relatedTarget as Node | null;
     if (!next || !e.currentTarget.contains(next)) {
       focused = false;
-      if (compact && !title.trim()) onCancel?.();
+      if (compact && !hasTitle && !isComposing) onCancel?.();
     }
   }}
 >
@@ -431,12 +498,17 @@
         bind:this={inputEl}
         bind:value={title}
         type="text"
+        autocomplete="off"
+        enterkeyhint="send"
         class="bare-input"
         placeholder=""
         aria-label={placeholder}
         onfocus={() => (isFocused = true)}
-        onblur={() => (isFocused = false)}
-        oncompositionstart={() => (isComposing = true)}
+        onblur={() => { isFocused = false; isComposing = false; }}
+        oncompositionstart={() => {
+          compositionText = title;
+          isComposing = true;
+        }}
         oncompositionend={() => (isComposing = false)}
         onkeydown={handleKeydown}
         onpaste={handlePaste}
@@ -454,15 +526,44 @@
     {/if}
   </div>
 
-  {#if parsed.tokens.length > 0}
+  {#if destinationMissing}
+    <span role="alert" class="setting-desc">原保存位置已删除，请重新选择。</span>
+  {:else if saveError}
+    <span role="alert" class="setting-desc">{saveError}</span>
+  {/if}
+
+  {#if rememberedTagIds.length || (rememberedRecurrence && !parsed?.recurrence)}
+    <div class="token-preview-strip">
+      {#each rememberedTagIds as tagId (tagId)}
+        {@const tag = store.state.tags[tagId]}
+        {#if tag && tag.deletedAt === null}
+          <button class="meta-pill tag-pill parse-pill is-dismissible" type="button"
+            aria-label={`移除已记住的标签 ${tag.name}`}
+            onclick={() => { rememberedTagIds = rememberedTagIds.filter((id) => id !== tagId); inputEl?.focus(); }}>
+            #{tag.name} ×
+          </button>
+        {/if}
+      {/each}
+      {#if rememberedRecurrence && !parsed?.recurrence}
+        <button type="button" class="meta-pill token-chip parse-pill is-dismissible"
+          aria-label={`移除已记住的重复规则 ${formatRecurrenceLabel(rememberedRecurrence)}`}
+          onclick={() => { rememberedRecurrence = null; inputEl?.focus(); }}>
+          {formatRecurrenceLabel(rememberedRecurrence)} ×
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if parsed && parsed.tokens.length > 0}
     <div class="token-preview-strip" aria-live="polite">
-      {#if parsed.scheduledAt}
-        {@const schedLabel = `计划 ${formatScheduleLabel(parsed.scheduledAt, parsed.scheduledEndAt ?? null, parsed.scheduledHasTime, store.todayYmd)}`}
+      {#if parsed.scheduledAt && parsed.scheduledAt !== overriddenSchedule}
+        {@const schedLabel = `计划 ${scheduledLabel}`}
         {#if hasAutoDateToken}
           <button
             type="button"
             class="meta-pill token-chip parse-pill is-dismissible"
             title="点击取消自动识别，保留原文"
+            aria-label={`取消自动识别${schedLabel}，保留原文`}
             onpointerdown={(e) => e.preventDefault()}
             onclick={dismissAutoDate}
           >
@@ -484,6 +585,7 @@
             type="button"
             class="meta-pill token-chip parse-pill is-dismissible"
             title="点击取消自动识别，保留原文"
+            aria-label={`取消自动识别${recLabel}，保留原文`}
             onpointerdown={(e) => e.preventDefault()}
             onclick={dismissAutoRecurrence}
           >
@@ -498,7 +600,7 @@
           </span>
         {/if}
       {/if}
-      {#if parsed.priority}
+      {#if parsed.priority && parsed.priority === selectedPriority}
         <span class="meta-pill prio-pill" data-prio={parsed.priority === 'inherit' ? 'none' : parsed.priority}>
           <Icon name={EFFECTIVE_PRIORITY_META[parsed.priority === 'inherit' ? 'none' : parsed.priority].icon} size={12} />
           {parsed.priority === 'none' ? '无' : EFFECTIVE_PRIORITY_META[parsed.priority === 'inherit' ? 'none' : parsed.priority].label}
@@ -515,23 +617,14 @@
       <div class="quick-add-meta">
         <m3e-button
           class="quick-add-chip-btn"
-          variant={scheduledYmd ? 'tonal' : 'text'}
+          variant={selectedSchedule.start ? 'tonal' : 'text'}
           size="extra-small"
-          aria-label="设置计划时间"
+          aria-label={selectedSchedule.start ? `设置计划时间，当前${scheduledLabel}` : '设置计划时间'}
           aria-haspopup="dialog"
           onclick={() => openDatePicker('scheduled')}
         >
           <Icon slot="icon" name="schedule" size={16} />
-          {scheduledYmd
-            ? formatDueLabel(
-                {
-                  value: combineDateAndTime(scheduledYmd, scheduledTime || null),
-                  hasTime: Boolean(scheduledTime),
-                  fromSchedule: true,
-                },
-                store.todayYmd,
-              )
-            : '日期'}
+          {scheduledLabel}
         </m3e-button>
 
         <m3e-button
@@ -559,16 +652,16 @@
 
         <m3e-button
           class="quick-add-chip-btn"
-          variant={priority !== 'inherit' ? 'tonal' : 'text'}
+          variant={selectedPriority !== 'inherit' ? 'tonal' : 'text'}
           size="extra-small"
-          aria-label="设置优先级"
+          aria-label={selectedPriority === 'inherit' ? '设置优先级' : `设置优先级，当前${priorityLabel()}`}
           aria-haspopup="dialog"
           aria-expanded={prioPickerOpen}
           onclick={() => (prioPickerOpen = true)}
         >
           <Icon
             slot="icon"
-            name={priority === 'inherit' ? 'flag' : EFFECTIVE_PRIORITY_META[priority].icon}
+            name={selectedPriority === 'inherit' ? 'flag' : EFFECTIVE_PRIORITY_META[selectedPriority].icon}
             size={16}
           />
           {priorityLabel()}
@@ -576,6 +669,7 @@
 
         <m3e-button
           variant={isFocusedFlag ? 'tonal' : 'text'}
+          aria-pressed={isFocusedFlag}
           size="extra-small"
           onpointerdown={(e: PointerEvent) => e.preventDefault()}
           onclick={() => {
@@ -590,6 +684,7 @@
         <m3e-icon-button
           size="extra-small"
           variant={lockAttrs ? 'tonal' : 'standard'}
+          aria-pressed={lockAttrs}
           aria-label={lockAttrs ? '已锁定属性（连续录入保留）' : '记住上一条属性'}
           title={lockAttrs ? '已锁定：连续录入保留属性' : '记住上一条属性'}
           onpointerdown={(e: PointerEvent) => e.preventDefault()}
@@ -606,9 +701,9 @@
         <m3e-button
           variant="filled"
           size="extra-small"
-          disabled={!title.trim()}
-          onpointerdown={(e: PointerEvent) => e.preventDefault()}
-          onclick={submit}
+          disabled={!hasTitle || isComposing || destinationMissing}
+          onpointerdown={(e: PointerEvent) => { if (!isComposing) e.preventDefault(); }}
+          onclick={() => submit(false)}
         >
           添加
         </m3e-button>
@@ -617,17 +712,17 @@
   {/if}
 </div>
 
+{#if datePickerOpen}
 <m3e-dialog
   class="compact-dialog"
-  open={datePickerOpen}
+  open
   onclosed={closeDatePicker}
   onkeydown={(e: KeyboardEvent) => {
     if (e.key === 'Escape') e.stopPropagation();
   }}
 >
   <span slot="header">设置日期与时间</span>
-  {#if datePickerOpen}
-    <div class="dialog-stack">
+    <div class="dialog-stack" bind:this={datePickerBody}>
       <m3e-segmented-button class="date-picker-tabs" hide-selection-indicator aria-label="日期类型">
         <m3e-button-segment
           value="scheduled"
@@ -658,6 +753,7 @@
         <input
           class="native-input"
           type="date"
+          max="9999-12-31"
           value={activePickerDate}
           oninput={(e) => setActivePickerDate(e.currentTarget.value)}
         />
@@ -704,14 +800,15 @@
         />
       </div>
     </div>
-  {/if}
   <div slot="actions">
     <m3e-button variant="text" onclick={clearActivePickerDate}>清空日期</m3e-button>
     <m3e-button variant="text" onclick={closeDatePicker}>取消</m3e-button>
     <m3e-button variant="filled" onclick={applyDatePicker}>确定</m3e-button>
   </div>
 </m3e-dialog>
+{/if}
 
+{#if showBar}
 <m3e-bottom-sheet
   class="quick-priority-sheet"
   modal
@@ -730,6 +827,7 @@
   }}
 >
   <span slot="header" id={priorityHeadingId}>选择优先级</span>
+  {#if prioPickerOpen}
   <div class="quick-prio-list" role="group" aria-label="优先级选项">
     {#each QUICK_PRIORITY_OPTIONS as opt (opt.value)}
       {#if opt.value === 'none'}
@@ -738,9 +836,9 @@
       <button
         type="button"
         class="quick-prio-option"
-        class:selected={priority === opt.value}
+        class:selected={selectedPriority === opt.value}
         data-prio={opt.value}
-        aria-pressed={priority === opt.value}
+        aria-pressed={selectedPriority === opt.value}
         onclick={() => selectPriority(opt.value)}
       >
         <span class="quick-prio-badge">
@@ -750,7 +848,7 @@
           <span class="quick-prio-title">{opt.label}</span>
           <span class="quick-prio-hint">{opt.hint}</span>
         </span>
-        {#if priority === opt.value}
+        {#if selectedPriority === opt.value}
           <span class="quick-prio-check">
             <Icon name="check" size={18} />
           </span>
@@ -761,7 +859,9 @@
   <div class="quick-priority-footer">
     <m3e-button variant="text" onclick={closePrioPicker}>取消</m3e-button>
   </div>
+  {/if}
 </m3e-bottom-sheet>
+{/if}
 
 <style>
   .date-picker-tabs {

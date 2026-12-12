@@ -14,7 +14,11 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
-            -> ReminderScheduler.rescheduleAll(context)
+            -> try {
+                ReminderScheduler.rescheduleAll(context)
+            } catch (_: Exception) {
+                android.widget.Toast.makeText(context, "提醒恢复失败，请重新打开应用。", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 }

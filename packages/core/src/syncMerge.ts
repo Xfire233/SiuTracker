@@ -6,13 +6,13 @@ import {
   hlcAuthor,
   hlcWallMs,
   maxHlc,
-  receiveHlc,
   sanitizeDeviceId,
   tickHlc,
 } from './hlc';
 import type { IdGenerator } from './ports';
 import { normalizeRecurrenceExclusions } from './recurrence';
 import { normalizeTagName } from './tags';
+import { CURRENT_SCHEMA_VERSION } from './types';
 import type {
   AppState,
   ConflictRecord,
@@ -61,6 +61,10 @@ export const VIEW_CONFIG_SLOTS: readonly ViewConfigSlot[] = [
   'navMobile',
   'menu',
   'recentTargets',
+  'boardHideEmpty',
+  'trashRetentionDays',
+  'taskTemplates',
+  'fuzzyTimes',
 ];
 
 const MS_PER_DAY = 86_400_000;
@@ -358,6 +362,11 @@ function readViewSlot(vc: ViewConfig, slot: ViewConfigSlot): unknown {
       return cloneValue(vc.menu);
     case 'recentTargets':
       return cloneValue(vc.recentTargets);
+    case 'boardHideEmpty':
+    case 'trashRetentionDays':
+    case 'taskTemplates':
+    case 'fuzzyTimes':
+      return cloneValue(vc[slot]);
   }
 }
 
@@ -399,8 +408,11 @@ function writeViewSlot(vc: ViewConfig, slot: ViewConfigSlot, value: unknown): Vi
       next.menu = cloneValue(value as ViewConfig['menu']);
       break;
     case 'recentTargets':
-      next.recentTargets = cloneValue(value as ViewConfig['recentTargets']);
-      break;
+    case 'boardHideEmpty':
+    case 'trashRetentionDays':
+    case 'taskTemplates':
+    case 'fuzzyTimes':
+      return { ...next, [slot]: cloneValue(value) };
   }
   return next;
 }
@@ -511,9 +523,13 @@ export function recordStateDelta(
   currentMeta: SyncMetadata,
   deviceId: string,
   nowMs: number,
+  initialized = false,
 ): { meta: SyncMetadata; dirty: boolean } {
   const self = sanitizeDeviceId(deviceId);
-  const meta = ensureSyncMetadata(prev, currentMeta, self, nowMs);
+  // The host initializes once on load. Keep earlier queued snapshots immutable
+  // without cloning every field clock of every task on every keystroke.
+  const base = initialized ? currentMeta : ensureSyncMetadata(prev, currentMeta, self, nowMs);
+  const meta: SyncMetadata = { ...base, vectorClock: { ...base.vectorClock }, tombstones: { ...base.tombstones } };
   let dirty = false;
   let tick: HlcString | null = null;
 
@@ -526,57 +542,45 @@ export function recordStateDelta(
     return tick;
   };
 
-  for (const id of Object.keys(prev.tasks)) {
-    if (!next.tasks[id]) {
-      meta.tombstones.tasks[id] = maxHlc(meta.tombstones.tasks[id] ?? '', getTick());
-      delete meta.taskClocks[id];
+  function stampEntities<T, G extends string>(
+    from: Record<string, T>, to: Record<string, T>,
+    clocks: Record<string, Partial<Record<G, HlcString>>>,
+    kind: 'tasks' | 'tags', groups: readonly G[], read: (entity: T, group: G) => unknown,
+  ): typeof clocks {
+    if (from === to) return clocks;
+    let result = clocks;
+    for (const id in from) {
+      if (to[id]) continue;
+      if (meta.tombstones[kind] === base.tombstones[kind]) meta.tombstones[kind] = { ...base.tombstones[kind] };
+      meta.tombstones[kind][id] = maxHlc(meta.tombstones[kind][id] ?? '', getTick());
+      if (result === clocks) result = { ...clocks };
+      delete result[id];
     }
-  }
-  for (const [id, nextTask] of Object.entries(next.tasks)) {
-    const prevTask = prev.tasks[id];
-    if (!prevTask) {
-      const c = getTick();
-      const map: Partial<Record<TaskFieldGroup, HlcString>> = {};
-      for (const g of TASK_FIELD_GROUPS) map[g] = c;
-      meta.taskClocks[id] = map;
-      continue;
-    }
-    if (prevTask === nextTask) continue;
-    const map = (meta.taskClocks[id] ??= {});
-    for (const g of TASK_FIELD_GROUPS) {
-      if (!deepEqual(readTaskGroup(prevTask, g), readTaskGroup(nextTask, g))) {
-        map[g] = getTick();
+    for (const id in to) {
+      const entity = to[id]!;
+      const prior = from[id];
+      if (prior === entity) continue;
+      let row: Partial<Record<G, HlcString>> | undefined;
+      for (const group of groups) {
+        if (prior && deepEqual(read(prior, group), read(entity, group))) continue;
+        row ??= { ...clocks[id] };
+        row[group] = getTick();
+      }
+      if (row) {
+        if (result === clocks) result = { ...clocks };
+        result[id] = row;
       }
     }
+    return result;
   }
 
-  for (const id of Object.keys(prev.tags)) {
-    if (!next.tags[id]) {
-      meta.tombstones.tags[id] = maxHlc(meta.tombstones.tags[id] ?? '', getTick());
-      delete meta.tagClocks[id];
-    }
-  }
-  for (const [id, nextTag] of Object.entries(next.tags)) {
-    const prevTag = prev.tags[id];
-    if (!prevTag) {
-      const c = getTick();
-      const map: Partial<Record<TagFieldGroup, HlcString>> = {};
-      for (const g of TAG_FIELD_GROUPS) map[g] = c;
-      meta.tagClocks[id] = map;
-      continue;
-    }
-    if (prevTag === nextTag) continue;
-    const map = (meta.tagClocks[id] ??= {});
-    for (const g of TAG_FIELD_GROUPS) {
-      if (!deepEqual(readTagGroup(prevTag, g), readTagGroup(nextTag, g))) {
-        map[g] = getTick();
-      }
-    }
-  }
+  meta.taskClocks = stampEntities(prev.tasks, next.tasks, base.taskClocks, 'tasks', TASK_FIELD_GROUPS, readTaskGroup);
+  meta.tagClocks = stampEntities(prev.tags, next.tags, base.tagClocks, 'tags', TAG_FIELD_GROUPS, readTagGroup);
 
   if (prev.viewConfig !== next.viewConfig) {
     for (const slot of VIEW_CONFIG_SLOTS) {
       if (!deepEqual(readViewSlot(prev.viewConfig, slot), readViewSlot(next.viewConfig, slot))) {
+        if (meta.viewClocks === base.viewClocks) meta.viewClocks = { ...base.viewClocks };
         meta.viewClocks[slot] = getTick();
       }
     }
@@ -584,6 +588,10 @@ export function recordStateDelta(
     const nextPages = new Map(next.viewConfig.customPages.map((p) => [p.id, p]));
     for (const id of prevPages.keys()) {
       if (!nextPages.has(id)) {
+        if (meta.tombstones.customPages === base.tombstones.customPages) {
+          meta.tombstones.customPages = { ...base.tombstones.customPages };
+        }
+        if (meta.customPageClocks === base.customPageClocks) meta.customPageClocks = { ...base.customPageClocks };
         meta.tombstones.customPages[id] = maxHlc(meta.tombstones.customPages[id] ?? '', getTick());
         delete meta.customPageClocks[id];
       }
@@ -591,12 +599,13 @@ export function recordStateDelta(
     for (const [id, page] of nextPages.entries()) {
       const prevPage = prevPages.get(id);
       if (!prevPage || !deepEqual(prevPage, page)) {
+        if (meta.customPageClocks === base.customPageClocks) meta.customPageClocks = { ...base.customPageClocks };
         meta.customPageClocks[id] = getTick();
       }
     }
   }
 
-  return { meta, dirty };
+  return { meta: dirty ? meta : base, dirty };
 }
 
 export function buildDevicePayload(
@@ -617,7 +626,8 @@ export function buildDevicePayload(
     syncedAt,
     tasks: Object.values(state.tasks).map((t) => cloneValue(t)),
     tags: Object.values(state.tags).map((t) => cloneValue(t)),
-    viewConfig: cloneValue(state.viewConfig),
+    // Subscription URLs can contain private tokens and are device-local.
+    viewConfig: cloneValue({ ...state.viewConfig, icsSubscriptions: [] }),
     taskClocks: Object.fromEntries(Object.entries(meta.taskClocks).map(([k, v]) => [k, { ...v }])),
     tagClocks: Object.fromEntries(Object.entries(meta.tagClocks).map(([k, v]) => [k, { ...v }])),
     viewClocks: { ...meta.viewClocks },
@@ -680,7 +690,7 @@ function resolveDuplicateTagNames(
   const byNorm = new Map<string, Tag[]>();
   for (const tag of Object.values(tags)) {
     if (tag.deletedAt !== null) continue;
-    const key = normalizeTagName(tag.name).toLocaleLowerCase();
+    const key = normalizeTagName(tag.name).toLowerCase();
     const list = byNorm.get(key) ?? [];
     list.push(tag);
     byNorm.set(key, list);
@@ -697,20 +707,20 @@ function resolveDuplicateTagNames(
       if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
       return a.id < b.id ? -1 : 1;
     });
-    const keeper = group[0]!;
-    const keeperClock = tagClocks[keeper.id]?.name ?? '';
     for (let i = 1; i < group.length; i += 1) {
       const dup = group[i]!;
       let candidate = `${dup.name} (冲突)`;
       let n = 2;
-      while (used.has(candidate.toLocaleLowerCase())) {
+      while (used.has(candidate.toLowerCase())) {
         candidate = `${dup.name} (冲突 ${n})`;
         n += 1;
       }
-      used.add(candidate.toLocaleLowerCase());
+      used.add(candidate.toLowerCase());
       const dupClock = tagClocks[dup.id]?.name ?? '';
       const originalName = dup.name;
       tags[dup.id] = { ...dup, name: candidate };
+      const resolvedClock = deriveCycleBreakHlc(dupClock);
+      tagClocks[dup.id]!.name = resolvedClock;
       conflicts.push({
         id: nextId(),
         createdAt: nowIso,
@@ -719,7 +729,7 @@ function resolveDuplicateTagNames(
         entityTitle: candidate,
         fieldGroup: 'name',
         reason: 'duplicate-tag-name',
-        winnerClock: keeperClock,
+        winnerClock: resolvedClock,
         loserClock: dupClock,
         loserDeviceId: hlcAuthor(dupClock),
         winnerValue: candidate,
@@ -844,26 +854,28 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
 
   const sortedPeers = [...input.peers].sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0));
 
+  // Union *all* tombstones first, even without a remote peer. No losing
+  // register or conflict action may reintroduce a permanently purged ID.
   for (const peer of sortedPeers) {
-    const prevVc: VectorClock = { ...accMeta.vectorClock };
-
-    // 1. Tombstones permanently suppress live or soft-deleted entries.
     mergeTombstoneMap(accMeta.tombstones.tasks, peer.tombstones.tasks);
     mergeTombstoneMap(accMeta.tombstones.tags, peer.tombstones.tags);
     mergeTombstoneMap(accMeta.tombstones.customPages, peer.tombstones.customPages);
+  }
+  for (const id of Object.keys(accMeta.tombstones.tasks)) {
+    delete accTasks[id];
+    delete accMeta.taskClocks[id];
+  }
+  for (const id of Object.keys(accMeta.tombstones.tags)) {
+    delete accTags[id];
+    delete accMeta.tagClocks[id];
+  }
+  for (const id of Object.keys(accMeta.tombstones.customPages)) {
+    accPages.delete(id);
+    delete accMeta.customPageClocks[id];
+  }
 
-    for (const deadId of Object.keys(accMeta.tombstones.tasks)) {
-      delete accTasks[deadId];
-      delete accMeta.taskClocks[deadId];
-    }
-    for (const deadId of Object.keys(accMeta.tombstones.tags)) {
-      delete accTags[deadId];
-      delete accMeta.tagClocks[deadId];
-    }
-    for (const deadId of Object.keys(accMeta.tombstones.customPages)) {
-      accPages.delete(deadId);
-      delete accMeta.customPageClocks[deadId];
-    }
+  for (const peer of sortedPeers) {
+    const prevVc = accMeta.vectorClock;
 
     // 2. Tasks (15 field groups).
     for (const remoteTask of peer.tasks) {
@@ -873,25 +885,6 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       const localTask = accTasks[remoteTask.id];
       if (!localTask) {
         const cloned = cloneValue(remoteTask);
-        if (cloned.nonCompletable === true) {
-          cloned.isList = true;
-          if (cloned.status === 'done' || cloned.status === 'abandoned') {
-            cloned.status = 'active';
-            cloned.completedAt = null;
-            cloned.abandonedAt = null;
-          }
-          cloned.recurrence = null;
-          cloned.isFocused = false;
-          cloned.focusedDate = null;
-          cloned.focusOrder = null;
-          delete cloned.reminderOffsets;
-          cloned.snoozedUntil = null;
-        } else if (!cloned.isList) {
-          delete cloned.isList;
-        }
-        if (cloned.recurrence) {
-          cloned.recurrence = normalizeRecurrenceExclusions(cloned.recurrence);
-        }
         accTasks[remoteTask.id] = cloned;
         const clocks: Partial<Record<TaskFieldGroup, HlcString>> = {};
         for (const g of TASK_FIELD_GROUPS) {
@@ -935,27 +928,6 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
         } else {
           localClocks[g] = cA;
         }
-      }
-      if (merged.nonCompletable === true) {
-        merged.isList = true;
-        if (merged.status === 'done' || merged.status === 'abandoned') {
-          merged.status = 'active';
-          merged.completedAt = null;
-          merged.abandonedAt = null;
-        }
-        merged.recurrence = null;
-        merged.isFocused = false;
-        merged.focusedDate = null;
-        merged.focusOrder = null;
-        delete merged.reminderOffsets;
-        merged.snoozedUntil = null;
-      } else {
-        delete merged.nonCompletable;
-        if (merged.isList === true) merged.isList = true;
-        else delete merged.isList;
-      }
-      if (merged.recurrence) {
-        merged.recurrence = normalizeRecurrenceExclusions(merged.recurrence);
       }
       merged.createdAt = localTask.createdAt <= remoteTask.createdAt ? localTask.createdAt : remoteTask.createdAt;
       merged.updatedAt = localTask.updatedAt >= remoteTask.updatedAt ? localTask.updatedAt : remoteTask.updatedAt;
@@ -1018,11 +990,22 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
 
     // 4. ViewConfig top-level slots.
     const normalizedRemoteVc = normalizeViewConfig(peer.viewConfig);
+    // Older v1 snapshots shipped some settings before they acquired their
+    // own clocks. Preserve a customized value on a fresh device, never
+    // promote an absent/default slot over an explicit setting.
+    const legacyClock = createBaselineHlc(isoToMs(peer.syncedAt, 0), peer.deviceId);
+    let defaults: ViewConfig | undefined;
     for (const slot of VIEW_CONFIG_SLOTS) {
       const cA = accMeta.viewClocks[slot] ?? '';
-      const cB = peer.viewClocks[slot] ?? '';
       const vA = readViewSlot(accViewConfig, slot);
       const vB = readViewSlot(normalizedRemoteVc, slot);
+      let cB = peer.viewClocks[slot];
+      if (!cB) {
+        defaults ??= createDefaultViewConfig();
+        if (deepEqual(vB, readViewSlot(defaults, slot)) || hlcWallMs(cA) > 0) continue;
+        cB = legacyClock;
+        accMeta.hlc = maxHlc(accMeta.hlc, cB);
+      }
       if (cA === cB) continue;
       const bWins = cB > cA;
       if (
@@ -1054,7 +1037,8 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
     // 5. Custom pages keyed by id.
     for (const remotePage of normalizedRemoteVc.customPages) {
       if (accMeta.tombstones.customPages[remotePage.id]) continue;
-      const cB = peer.customPageClocks[remotePage.id] ?? '';
+      const cB = peer.customPageClocks[remotePage.id] ?? legacyClock;
+      accMeta.hlc = maxHlc(accMeta.hlc, cB);
       const localPage = accPages.get(remotePage.id);
       if (!localPage) {
         accPages.set(remotePage.id, cloneValue(remotePage));
@@ -1086,20 +1070,33 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       }
     }
 
-    // 6. Merge logical clock and vector clock.
-    if (peer.hlc) {
-      accMeta.hlc = receiveHlc(accMeta.hlc, peer.hlc, input.nowMs, self);
-    }
-    for (const [dev, clk] of Object.entries(peer.vectorClock)) {
-      accMeta.vectorClock[dev] = maxHlc(accMeta.vectorClock[dev] ?? '', clk);
-    }
-    if (peer.hlc) {
-      accMeta.vectorClock[peer.deviceId] = maxHlc(accMeta.vectorClock[peer.deviceId] ?? '', peer.hlc);
-    }
+    // Observing a replicated snapshot is not itself a new write. Take the
+    // maximum as our next tick's floor, never invent an event for a relay.
+    accMeta.hlc = maxHlc(accMeta.hlc, peer.hlc);
+    for (const [dev, clk] of Object.entries(peer.vectorClock)) bumpMaxClock(accMeta, dev, clk);
   }
 
   // Strip references only to permanently tombstoned tags (keep soft-deleted tags for auto-reconnect).
   for (const task of Object.values(accTasks)) {
+    // Enforce cross-group constraints only on the final winners. Clearing
+    // fields on an intermediate list would discard a third peer's edit.
+    if (task.nonCompletable) {
+      task.isList = true;
+      if (task.status === 'done' || task.status === 'abandoned') {
+        task.status = 'active';
+        task.completedAt = null;
+        task.abandonedAt = null;
+      }
+      task.recurrence = null;
+      task.isFocused = false;
+      task.focusedDate = null;
+      task.focusOrder = null;
+      delete task.reminderOffsets;
+      task.snoozedUntil = null;
+    } else if (task.recurrence) {
+      task.recurrence = normalizeRecurrenceExclusions(task.recurrence);
+    }
+    if (task.status === 'done' || task.status === 'abandoned') task.snoozedUntil = null;
     if (task.tagIds.some((tid) => Boolean(accMeta.tombstones.tags[tid]))) {
       task.tagIds = task.tagIds.filter((tid) => !accMeta.tombstones.tags[tid]);
     }
@@ -1107,6 +1104,13 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
 
   resolveDuplicateTagNames(accTags, accMeta.tagClocks, conflicts, input.nowIso, input.nextId);
   breakParentOrphansAndCycles(accTasks, accMeta.taskClocks, conflicts, input.nowIso, input.nextId);
+  // Derived clocks (cycle breaks / duplicate names) can exceed every input.
+  for (const clocks of Object.values(accMeta.taskClocks)) {
+    accMeta.hlc = maxHlc(accMeta.hlc, clocks.parent ?? '');
+  }
+  for (const clocks of Object.values(accMeta.tagClocks)) {
+    accMeta.hlc = maxHlc(accMeta.hlc, clocks.name ?? '');
+  }
 
   const orderedPages = [...accPages.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
   accViewConfig = normalizeViewConfig({ ...accViewConfig, customPages: orderedPages });
@@ -1125,6 +1129,7 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       changed = true;
     } else {
       mergedTask.rev = orig.rev;
+      if (orig.createdAt !== mergedTask.createdAt || orig.updatedAt !== mergedTask.updatedAt) changed = true;
     }
   }
 
@@ -1140,6 +1145,7 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
       changed = true;
     } else {
       mergedTag.rev = orig.rev;
+      if (orig.createdAt !== mergedTag.createdAt || orig.updatedAt !== mergedTag.updatedAt) changed = true;
     }
   }
 
@@ -1155,6 +1161,40 @@ export function mergeDevicePayloads(input: MergeDevicePayloadsInput): MergeDevic
   };
 }
 
+/** Reapply only the edits committed while an older snapshot was in flight.
+ * Keep the new local revisions, merge remote disjoint groups and tombstones,
+ * and retain true conflicts even when a peer's wall clock is ahead. */
+export function rebaseSyncResult(
+  before: AppState,
+  latest: AppState,
+  latestMeta: SyncMetadata,
+  result: Pick<MergeDevicePayloadsResult, 'state' | 'meta' | 'conflicts'>,
+  deviceId: string,
+  nowIso: string,
+  nextId: IdGenerator,
+): MergeDevicePayloadsResult {
+  const nowMs = Date.parse(nowIso);
+  const floor = { ...latestMeta, hlc: maxHlc(latestMeta.hlc, result.meta.hlc) };
+  const local = recordStateDelta(before, latest, floor, deviceId, nowMs, true);
+  const rebased = mergeDevicePayloads({
+    localState: latest,
+    localMeta: local.meta,
+    localDeviceId: deviceId,
+    peers: [buildDevicePayload(result.state, result.meta, deviceId, deviceId, nowIso, CURRENT_SCHEMA_VERSION)],
+    nowIso,
+    nowMs,
+    nextId,
+  });
+  for (const prior of result.conflicts) {
+    const repeated = rebased.conflicts.some((c) =>
+      c.entityKind === prior.entityKind && c.entityId === prior.entityId &&
+      c.fieldGroup === prior.fieldGroup && c.loserClock === prior.loserClock,
+    );
+    if (!repeated) rebased.conflicts.push(prior);
+  }
+  return rebased;
+}
+
 /**
  * Drops tombstones older than `retentionDays` only once every active peer's `syncedAt`
  * has passed the tombstone's wall-clock timestamp, and trims unreferenced retired device keys from `vectorClock`.
@@ -1165,6 +1205,7 @@ export function pruneExpiredTombstones(
   activePeers: ReadonlyArray<{ deviceId: string; syncedAt: string }>,
   nowMs: number,
   retentionDays = 90,
+  verifiedSnapshots?: readonly DevicePayload[],
 ): { meta: SyncMetadata; prunedCount: number } {
   const cutoffMs = nowMs - retentionDays * MS_PER_DAY;
   let barrierMs = cutoffMs;
@@ -1175,22 +1216,36 @@ export function pruneExpiredTombstones(
     }
     barrierMs = Math.min(barrierMs, parsed - 1);
   }
+  // Clock skew can put syncedAt after a deletion that the peer has never
+  // received. A full DAV pass supplies the snapshots as additional evidence.
+  const liveTasks = new Set<string>();
+  const liveTags = new Set<string>();
+  const livePages = new Set<string>();
+  if (verifiedSnapshots) {
+    const verified = new Set(verifiedSnapshots.map((p) => p.deviceId));
+    if (!activePeers.every((p) => verified.has(p.deviceId))) return { meta: currentMeta, prunedCount: 0 };
+    for (const peer of verifiedSnapshots) {
+      for (const task of peer.tasks) if (currentMeta.tombstones.tasks[task.id]) liveTasks.add(task.id);
+      for (const tag of peer.tags) if (currentMeta.tombstones.tags[tag.id]) liveTags.add(tag.id);
+      for (const page of peer.viewConfig.customPages) if (currentMeta.tombstones.customPages[page.id]) livePages.add(page.id);
+    }
+  }
 
   const meta = cloneSyncMeta(currentMeta);
   let prunedCount = 0;
 
-  const pruneRecord = (record: Record<string, HlcString>): void => {
+  const pruneRecord = (record: Record<string, HlcString>, stillLive: Set<string>): void => {
     for (const [id, clock] of Object.entries(record)) {
-      if (hlcWallMs(clock) <= barrierMs) {
+      if (!stillLive.has(id) && hlcWallMs(clock) <= barrierMs) {
         delete record[id];
         prunedCount += 1;
       }
     }
   };
 
-  pruneRecord(meta.tombstones.tasks);
-  pruneRecord(meta.tombstones.tags);
-  pruneRecord(meta.tombstones.customPages);
+  pruneRecord(meta.tombstones.tasks, liveTasks);
+  pruneRecord(meta.tombstones.tags, liveTags);
+  pruneRecord(meta.tombstones.customPages, livePages);
 
   // Collect every author still referenced so vectorClock causal accuracy is preserved.
   const referenced = new Set<string>([sanitizeDeviceId(selfDeviceId)]);
@@ -1283,6 +1338,9 @@ export function restoreConflictLoser(
   }
 
   const page = record.loserValue as CustomPageConfig;
+  if (!state.viewConfig.customPages.some((p) => p.id === record.entityId)) {
+    return { ok: false, message: '原自定义页面已删除，无法恢复旧冲突版本。' };
+  }
   const others = state.viewConfig.customPages.filter((p) => p.id !== record.entityId);
   const updatedVc = normalizeViewConfig({ ...state.viewConfig, customPages: [...others, cloneValue(page)] });
   return { ok: true, state: { ...state, viewConfig: updatedVc } };
