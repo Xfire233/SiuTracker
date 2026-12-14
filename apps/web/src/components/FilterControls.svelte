@@ -1,12 +1,19 @@
 <script lang="ts">
   import { PRIORITY_ORDER, type DueFilterState, type SortField, type TaskFilterSpec } from '@siutracker/core';
-  import { EFFECTIVE_PRIORITY_META, SORT_LABELS } from '../lib/priorityMeta';
+  import { onDestroy } from 'svelte';
+  import { EFFECTIVE_PRIORITY_META, SORT_LABELS, describeTaskFilter } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import ListModeSwitch from './ListModeSwitch.svelte';
 
-  let { sectionKey, allowCompleted = true }: { sectionKey?: string; allowCompleted?: boolean } = $props();
-  let listKey = $derived(sectionKey ?? store.plainListKey);
-  let plain = $derived(store.plainFor(listKey));
+  let { sectionKey, label, allowCompleted = true, open = $bindable(false), pageTrigger }: {
+    sectionKey?: string;
+    label?: string;
+    allowCompleted?: boolean;
+    open?: boolean;
+    pageTrigger?: HTMLElement | null;
+  } = $props();
+  let plain = $derived(sectionKey ? store.plainFor(sectionKey) : store.plainList);
 
   const DUE_OPTIONS: readonly { value: DueFilterState; label: string }[] = [
     { value: 'any', label: '不限截止' },
@@ -16,11 +23,14 @@
     { value: 'no-due', label: '无截止' },
   ];
 
-  let open = $state(false);
-  let trigger = $state<HTMLElement | null>(null);
+  let sectionTrigger = $state<HTMLElement | null>(null);
+  let trigger = $derived(pageTrigger ?? sectionTrigger);
   const panelId = $props.id();
   let filter = $derived(plain?.filter ?? store.taskDisplayFilter);
   let count = $derived(store.displayFilterCount(filter));
+
+  // The page trigger lives outside the keyed destination; never carry an open panel across lists.
+  onDestroy(() => { open = false; });
 
   function setFilter(next: TaskFilterSpec): void {
     if (sectionKey) store.updatePlainList(sectionKey, { filter: next });
@@ -29,9 +39,9 @@
 
   $effect(() => {
     if (!open) return;
-    const close = () => {
+    const close = (restoreFocus = true) => {
       open = false;
-      trigger?.focus();
+      if (restoreFocus) trigger?.focus();
     };
     store.closeOpenFilter = close;
     return () => {
@@ -45,59 +55,54 @@
 
   function clear(): void {
     setFilter({});
-    if (!open) trigger?.focus();
+    trigger?.focus();
   }
 </script>
 
-<div class="display-filter" role="group" aria-label="待办筛选">
-  <div class="display-filter-toolbar" role="group" aria-label="当前显示筛选">
-    <m3e-button
-      bind:this={trigger}
-      variant={open || count > 0 ? 'tonal' : 'outlined'}
-      size="small"
-      aria-expanded={open}
-      aria-controls={open ? panelId : undefined}
-      onclick={() => {
-        if (!open) store.closeOpenFilter?.();
-        open = !open;
-      }}
-    >
-      <Icon slot="icon" name="filterList" size={18} />
-      {plain ? '筛选' : '筛选待办'}{count ? ` (${count})` : ''}
-    </m3e-button>
-    {#if listKey && !sectionKey}
-      <m3e-button
-        class="plain-toggle"
-        variant="tonal"
-        size="small"
-        toggle
-        selected={Boolean(plain)}
-        title={plain ? '退出平铺' : '平铺：只看末级待办'}
-        oninput={() => store.updatePlainList(listKey!, { enabled: !plain })}
-      >
-        <Icon slot="icon" name={plain ? 'check' : 'checklist'} size={18} />
-        平铺
-      </m3e-button>
-    {/if}
-    {#if sectionKey && plain}
-      <select
-        class="native-input compact-select"
-        aria-label="区块平铺排序"
-        value={plain.sort}
-        onchange={(e) => store.updatePlainList(sectionKey!, { sort: e.currentTarget.value as SortField })}
-      >
-        <option value="manual">清单顺序</option>
-        <option value="priority">{SORT_LABELS.priority}</option>
-        <option value="due">{SORT_LABELS.due}</option>
-      </select>
-    {/if}
-    {#if count > 0}
-      <m3e-button variant="text" size="small" onclick={clear}>清除筛选</m3e-button>
-    {/if}
-  </div>
+<div class="display-filter">
+  {#if sectionKey}
+    <div class="display-filter-toolbar" role="group" aria-label="区块显示方式">
+      <ListModeSwitch
+        {label}
+        plain={Boolean(plain)}
+        onchange={(enabled) => store.updatePlainList(sectionKey, { enabled })}
+      />
+      {#if plain}
+        <div class="display-actions">
+          <select
+            class="native-input compact-select"
+            aria-label="区块平铺排序"
+            value={plain.sort}
+            onchange={(e) => store.updatePlainList(sectionKey, { sort: e.currentTarget.value as SortField })}
+          >
+            <option value="manual">清单顺序</option>
+            <option value="priority">{SORT_LABELS.priority}</option>
+            <option value="due">{SORT_LABELS.due}</option>
+          </select>
+          <m3e-button
+            bind:this={sectionTrigger}
+            variant="text"
+            size="small"
+            aria-expanded={open}
+            aria-controls={open ? panelId : undefined}
+            aria-label={count ? `筛选，已应用 ${count} 个条件` : '筛选'}
+            onclick={() => {
+              if (!open) store.closeOpenFilter?.(false);
+              open = !open;
+            }}
+          >
+            <span class="filter-label-content">
+              筛选
+              <span class="disclosure" class:open><Icon name="expandMore" size={16} /></span>
+            </span>
+          </m3e-button>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   {#if open}
-    <div id={panelId} class="filter-panel" role="group" aria-label="筛选条件">
+    <div id={sectionKey ? panelId : 'page-filter-panel'} class="filter-panel" role="group" aria-label="筛选条件">
       {#if sectionKey && plain && allowCompleted}
         <m3e-button
           variant="tonal"
@@ -171,6 +176,15 @@
       </div>
     </div>
   {/if}
+
+  {#if count && (!sectionKey || plain)}
+    {@const summary = describeTaskFilter(filter, store.state.tags)}
+    <div class="filter-summary">
+      <span class="filter-count">{count}</span>
+      <span class="conditions" title={summary}>{summary}</span>
+      <m3e-button variant="text" size="small" aria-label="清除筛选" onclick={clear}>清除</m3e-button>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -178,14 +192,84 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    container-type: inline-size;
   }
 
   .display-filter-toolbar,
+  .display-actions,
   m3e-filter-chip-set {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
+  }
+
+  .display-filter-toolbar {
+    gap: 4px 8px;
+  }
+
+  @container (max-width: 430px) {
+    .display-filter-toolbar {
+      --mode-padding: 6px;
+      justify-content: space-between;
+    }
+
+    .display-filter-toolbar .display-actions {
+      --m3e-button-leading-space: 4px;
+      --m3e-button-trailing-space: 4px;
+    }
+  }
+
+  .display-actions {
+    gap: 4px;
+    --m3e-button-container-height: max(48px, 2.5rem);
+    --m3e-button-leading-space: 6px;
+    --m3e-button-trailing-space: 6px;
+  }
+
+  .filter-label-content,
+  .disclosure {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .disclosure.open {
+    transform: rotate(180deg);
+  }
+
+  .filter-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding-inline-start: 8px;
+    color: var(--md-sys-color-on-surface-variant);
+    font-size: .875rem;
+  }
+
+  .conditions {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .filter-summary m3e-button {
+    min-height: 48px;
+    flex: none;
+  }
+
+  .filter-count {
+    flex: none;
+    min-width: 1.5em;
+    padding-inline: 4px;
+    border-radius: 100px;
+    color: var(--md-sys-color-on-primary-container);
+    background: var(--md-sys-color-primary-container);
+    font-size: .78rem;
+    font-weight: 700;
+    line-height: 1.5;
+    text-align: center;
   }
 
   .display-filter-group {
@@ -203,7 +287,7 @@
 
   .display-filter-toolbar m3e-button,
   .display-filter-toolbar select {
-    min-height: 44px;
+    min-height: 48px;
     max-width: 100%;
   }
 </style>

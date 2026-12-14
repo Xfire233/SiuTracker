@@ -2,10 +2,10 @@ import {
   collectFilteredTasks, collectSourceTasks, createTaskMatcher, projectBoardColumns, projectFilteredTasks, projectPlainRows,
   resolveDue, resolveEffectivePriority, resolveSectionSource, sortFilteredTasks,
   type BoardProjection, type ProjectedRow,
-  type DueFilterState, type PageSectionConfig, type SectionSource, type Task, type TaskFilterSpec,
+  type PageSectionConfig, type SectionSource, type Task,
 } from '@siutracker/core';
 import { formatDueLabel } from './dateFormat';
-import { BOARD_DIMENSION_LABELS, EFFECTIVE_PRIORITY_META, SORT_LABELS } from './priorityMeta';
+import { BOARD_DIMENSION_LABELS, EFFECTIVE_PRIORITY_META, SORT_LABELS, describeTaskFilter } from './priorityMeta';
 import { store } from './store.svelte';
 
 export function sectionKey(pageId: string, sectionId: string): string {
@@ -48,37 +48,16 @@ export function sourceLabel(source: SectionSource): string {
   return resolveSectionSource(source, store.state).label;
 }
 
-const dueLabels: Record<DueFilterState, string> = {
-  any: '', 'has-due': '有截止日期', 'no-due': '无截止日期', overdue: '已逾期', today: '今天截止',
-  week: '从今天起 7 天内截止', 'due-soon': '已逾期或从今天起 7 天内截止', 'later-or-none': '7 天后截止或无截止日期',
-};
-const statusLabels = { active: '进行中', inbox: '收集箱', done: '已完成', abandoned: '不再做' };
-
-function conditions(f: TaskFilterSpec): string {
-  const rules: string[] = [];
-  if (f.statuses?.length) rules.push(f.statuses.map((s) => statusLabels[s]).join(' / '));
-  if (f.query?.trim()) rules.push(`包含「${f.query.trim()}」`);
-  if (f.priorities?.length) rules.push(`优先级：${f.priorities.map((p) => EFFECTIVE_PRIORITY_META[p].label).join(' / ')}`);
-  if (f.dueState && f.dueState !== 'any') rules.push(dueLabels[f.dueState]);
-  if (f.dateState === 'has-date') rules.push('有计划或截止日期');
-  if (f.dateState === 'no-date') rules.push('无计划和截止日期');
-  if (f.tagIds?.length) rules.push(f.tagIds.map((id) => `#${store.state.tags[id]?.name ?? '失效标签'}`).join(f.tagMatch === 'all' ? ' 和 ' : ' 或 '));
-  if (f.focusedOnly) rules.push('今日焦点');
-  if (f.pinnedOnly) rules.push('已置顶');
-  if (f.leavesOnly) rules.push('仅末级待办');
-  return rules.join('，且');
-}
-
 export function sectionRules(sec: PageSectionConfig, key: string) {
   const plain = sec.presentation === 'list' && store.plainFor(key);
-  const extra = conditions(plain ? plain.filter : store.taskDisplayFilter);
+  const extra = describeTaskFilter(plain ? plain.filter : store.taskDisplayFilter, store.state.tags);
   const format = sec.presentation === 'board' ? `看板按${BOARD_DIMENSION_LABELS[sec.boardDimension ?? 'priority']}分列`
     : sec.presentation === 'agenda' ? '日程只显示有日期的待办' : plain ? '平铺只显示末级待办' : '列表';
   const sort = plain ? plain.sort : sec.sort;
   const completion = sec.filter.statuses?.length || sec.source.kind === 'focus' ? ''
     : (plain ? plain.showCompleted : store.viewConfig.showCompleted) ? '含已完成和不再做' : '隐藏已完成和不再做';
   return {
-    source: sourceLabel(sec.source), conditions: conditions(sec.filter) || '不限条件',
+    source: sourceLabel(sec.source), conditions: describeTaskFilter(sec.filter, store.state.tags) || '不限条件',
     display: [format, sort === 'manual' ? '手动顺序' : `按${SORT_LABELS[sort]}排序`, completion].filter(Boolean).join(' · '),
     extra: extra ? `${plain ? '平铺' : '页面'}还在筛选：${extra}` : '',
   };

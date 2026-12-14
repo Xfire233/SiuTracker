@@ -1,3 +1,4 @@
+import accountTree from '@ktibow/iconset-material-symbols/account-tree-rounded';
 import add from '@ktibow/iconset-material-symbols/add-rounded';
 import arrowBack from '@ktibow/iconset-material-symbols/arrow-back-rounded';
 import arrowDownward from '@ktibow/iconset-material-symbols/arrow-downward-rounded';
@@ -20,10 +21,12 @@ import edit from '@ktibow/iconset-material-symbols/edit-rounded';
 import errorIcon from '@ktibow/iconset-material-symbols/error-rounded';
 import event from '@ktibow/iconset-material-symbols/event-rounded';
 import expandMore from '@ktibow/iconset-material-symbols/expand-more-rounded';
+import filterAlt from '@ktibow/iconset-material-symbols/filter-alt';
 import filterList from '@ktibow/iconset-material-symbols/filter-list-rounded';
 import folder from '@ktibow/iconset-material-symbols/folder-rounded';
 import folderOpen from '@ktibow/iconset-material-symbols/folder-open-rounded';
 import flag from '@ktibow/iconset-material-symbols/flag-rounded';
+import formatListBulleted from '@ktibow/iconset-material-symbols/format-list-bulleted-rounded';
 import indentDecrease from '@ktibow/iconset-material-symbols/format-indent-decrease-rounded';
 import indentIncrease from '@ktibow/iconset-material-symbols/format-indent-increase-rounded';
 import inbox from '@ktibow/iconset-material-symbols/inbox-rounded';
@@ -80,6 +83,7 @@ interface IconGlyph {
 }
 
 export const ICONS = {
+  accountTree,
   add,
   arrowBack,
   arrowDownward,
@@ -102,10 +106,12 @@ export const ICONS = {
   error: errorIcon,
   event,
   expandMore,
+  filterAlt,
   filterList,
   flag,
   folder,
   folderOpen,
+  formatListBulleted,
   inbox,
   indentDecrease,
   indentIncrease,

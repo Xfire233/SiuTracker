@@ -236,6 +236,9 @@ describe('projection scope, identity and expansion', () => {
     const { state, nested, match, missingTag, work, action, sourceOnly, unscheduled } = makeFixture();
     state.tasks[nested]!.status = 'done';
     state.tasks[sourceOnly]!.nonCompletable = true;
+    state.tasks[sourceOnly]!.isFocused = true;
+    state.tasks[missingTag]!.isFocused = true;
+    state.tasks[unscheduled]!.isFocused = true;
     const options = { ...sortedOptions, index: buildTreeIndex(state.tasks), keyPrefix: 'p:', filter: {} };
     const source = { kind: 'parent' as const, parentId: match };
     const result = projectPlainRows(state, { ...options, source });
@@ -279,6 +282,46 @@ describe('projection scope, identity and expansion', () => {
       .toEqual([match]);
   });
 
+  it('puts focused plain leaves before local pins, keeping DFS ties and sorting within each set', () => {
+    const { state, root, missingTag, sourceOnly, unscheduled } = makeFixture();
+    const early = Object.values(state.tasks).find((t) => t.title === '已逾期')!;
+    const low = Object.values(state.tasks).find((t) => t.title === '低优先级')!;
+    Object.assign(state.tasks[sourceOnly]!, { isPinned: true, priority: 'low' });
+    Object.assign(state.tasks[missingTag]!, { isFocused: true, focusOrder: 3, priority: 'low' });
+    Object.assign(low, { isFocused: true, focusOrder: 2, parentId: null, order: 2 });
+    Object.assign(state.tasks[unscheduled]!, {
+      isFocused: true, focusOrder: 1, parentId: null, order: 3, priority: 'high', dueAt: '2026-12-09',
+    });
+    state.tasks[root]!.order = 1;
+    const options = { ...sortedOptions, index: buildTreeIndex(state.tasks), filter: {}, keyPrefix: 'p:',
+      source: { kind: 'all-active' as const } };
+    const manual = projectPlainRows(state, options);
+    expect(manual.totalMatched).toBe(5);
+    expect(taskIds(manual.rows)).toEqual([missingTag, low.id, unscheduled, sourceOnly, early.id]);
+    for (const sortField of ['priority', 'due'] as const) {
+      expect(taskIds(projectPlainRows(state, { ...options, sortField }).rows))
+        .toEqual([unscheduled, missingTag, low.id, early.id, sourceOnly]);
+    }
+  });
+
+  it('promotes only eligible direct hits once per plain tag group, including untagged leaves', () => {
+    const { state, work, action, match, missingTag, sourceOnly, unscheduled, inbox } = makeFixture();
+    const early = Object.values(state.tasks).find((t) => t.title === '已逾期')!;
+    const low = Object.values(state.tasks).find((t) => t.title === '低优先级')!;
+    Object.assign(state.tasks[unscheduled]!, { isFocused: true, tagIds: [work, action, work] });
+    Object.assign(state.tasks[sourceOnly]!, { isFocused: true, nonCompletable: true });
+    state.tasks[inbox]!.isFocused = true;
+    early.tagIds = [];
+    Object.assign(low, { isFocused: true, tagIds: [] });
+    const groups = projectTagGroups(state, new Set([`tag:${work}:${match}`]), new Set(), true,
+      CLOCK.todayYmd, CLOCK.nowLocalIso, buildTreeIndex(state.tasks), undefined, 'due');
+    const workGroup = groups.find((g) => g.tag?.id === work)!;
+    expect(workGroup.directCount).toBe(1);
+    expect(taskIds(workGroup.rows)).toEqual([unscheduled]);
+    expect(taskIds(groups.find((g) => g.tag?.id === action)!.rows)).toEqual([unscheduled, missingTag]);
+    expect(taskIds(groups.find((g) => g.tag === null)!.rows)).toEqual([low.id, early.id]);
+  });
+
   it('uses local pins in manual DFS and stable global priority and due order, including direct tag hits', () => {
     const { state, root, nested, match, missingTag, sourceOnly, unscheduled, work, action } = makeFixture();
     const a = state.tasks[missingTag]!;
@@ -286,6 +329,7 @@ describe('projection scope, identity and expansion', () => {
     const c = state.tasks[unscheduled]!;
     const closed = Object.values(state.tasks).find((t) => t.title === '已逾期')!;
     closed.status = 'done';
+    closed.isFocused = true;
     Object.assign(a, { tagIds: [action, work], order: 1 });
     Object.assign(b, { isPinned: true, priority: 'none', dueAt: null });
     Object.assign(c, { parentId: null, order: 0, priority: 'high', scheduledAt: CLOCK.todayYmd, clearDue: false });

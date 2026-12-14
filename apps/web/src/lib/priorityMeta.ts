@@ -1,12 +1,15 @@
 import type {
+  AppState,
   BoardDimension,
   CalendarMode,
+  DueFilterState,
   EffectivePriority,
   ExplicitPriority,
   ListDensity,
   RowQuickAction,
   RowFieldKey,
   SortField,
+  TaskFilterSpec,
 } from '@siutracker/core';
 import type { IconName } from './icons';
 
@@ -38,6 +41,27 @@ export const SORT_LABELS: Record<SortField, string> = {
   priority: '优先级',
   due: '截止日期',
 };
+
+const dueLabels: Record<DueFilterState, string> = {
+  any: '', 'has-due': '有截止日期', 'no-due': '无截止日期', overdue: '已逾期', today: '今天截止',
+  week: '从今天起 7 天内截止', 'due-soon': '已逾期或从今天起 7 天内截止', 'later-or-none': '7 天后截止或无截止日期',
+};
+const statusLabels = { active: '进行中', inbox: '收集箱', done: '已完成', abandoned: '不再做' };
+
+export function describeTaskFilter(f: TaskFilterSpec, tags: AppState['tags']): string {
+  const rules: string[] = [];
+  if (f.statuses?.length) rules.push(f.statuses.map((s) => statusLabels[s]).join(' / '));
+  if (f.query?.trim()) rules.push(`包含「${f.query.trim()}」`);
+  if (f.priorities?.length) rules.push(`优先级：${f.priorities.map((p) => EFFECTIVE_PRIORITY_META[p].label).join(' / ')}`);
+  if (f.dueState && f.dueState !== 'any') rules.push(dueLabels[f.dueState]);
+  if (f.dateState === 'has-date') rules.push('有计划或截止日期');
+  if (f.dateState === 'no-date') rules.push('无计划和截止日期');
+  if (f.tagIds?.length) rules.push(f.tagIds.map((id) => `#${tags[id]?.name ?? '失效标签'}`).join(f.tagMatch === 'all' ? ' 和 ' : ' 或 '));
+  if (f.focusedOnly) rules.push('今日焦点');
+  if (f.pinnedOnly) rules.push('已置顶');
+  if (f.leavesOnly) rules.push('仅末级待办');
+  return rules.join('，且');
+}
 
 export const ROW_FIELD_LABELS: Record<RowFieldKey, string> = {
   pin: '置顶图标',

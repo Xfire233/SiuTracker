@@ -228,27 +228,21 @@ body {
 }
 
 .top-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 0 12px;
   padding: 18px 28px 10px;
   min-height: 68px;
   flex-shrink: 0;
 }
 
 .header-leading {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-
-.title-stack {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 2px;
 }
 
 .breadcrumb-line {
@@ -266,16 +260,26 @@ body {
 
 .page-title {
   margin: 0;
+  /* Keep the title on the first line; only show the count if it fits in full. */
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  max-block-size: 1lh;
   font-size: clamp(1.38rem, 2vw, 1.72rem);
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.22;
+  overflow: hidden;
+}
+
+.title-name {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .title-count {
+  flex: none;
   font-size: 0.92rem;
   font-weight: 500;
   color: var(--md-sys-color-on-surface-variant, #404945);
@@ -287,7 +291,6 @@ body {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
 }
 
 .scroll-body {
@@ -3322,11 +3325,6 @@ input[type='time'].native-input {
 }
 
 @media (max-width: 760px) {
-  .header-actions {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
   .ai-dialog-body {
     min-width: 0;
   }

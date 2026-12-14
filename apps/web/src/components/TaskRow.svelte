@@ -902,6 +902,11 @@
         {/if}
 
         <span class="row-meta-inline">
+          {#if isPlain && row.task.isFocused && !isClosed && (store.selectionMode || !display.showQuickActions || !quickActionSlots.includes('focus'))}
+            <span class="plain-focus" role="img" aria-label="今日焦点" title="今日焦点">
+              <Icon name="star" size={17} />
+            </span>
+          {/if}
           {#each display.fieldOrder as field (field)}
             {#if display.visibleFields[field]}
               {#if field === 'pin' && row.task.isPinned && !isClosed}
@@ -1264,6 +1269,11 @@
 {/if}
 
 <style>
+  .plain-focus {
+    display: inline-flex;
+    color: var(--tone-focus-fg);
+  }
+
   .row-plain-source {
     display: flex;
     align-items: center;

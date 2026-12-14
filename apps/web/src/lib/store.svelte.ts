@@ -295,7 +295,7 @@ class AppStore {
     nowIso: () => this.nowIso(),
     nextId: () => generateId(),
   });
-  closeOpenFilter: (() => void) | null = null;
+  closeOpenFilter: ((restoreFocus?: boolean) => void) | null = null;
   private overlayBackHandlers: Array<() => boolean> = [];
 
   registerNativeBackHandler(handler: () => boolean): () => void {
@@ -411,7 +411,7 @@ class AppStore {
     const prev = this.plainLists[key] ?? { enabled: false, sort: 'manual', showCompleted: false, filter: {} };
     this.plainLists = { ...this.plainLists, [key]: { ...prev, ...change } };
     if (change.enabled !== undefined) {
-      this.closeOpenFilter?.();
+      this.closeOpenFilter?.(false);
       this.addingChildTarget = null;
       this.editingRowKey = null;
       this.endDrag();

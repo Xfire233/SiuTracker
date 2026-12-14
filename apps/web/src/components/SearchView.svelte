@@ -12,6 +12,7 @@
   import { EFFECTIVE_PRIORITY_META } from '../lib/priorityMeta';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import ListModeSwitch from './ListModeSwitch.svelte';
   import TreeList from './TreeList.svelte';
 
   const STATUS_OPTIONS: readonly { value: TaskStatus; label: string }[] = [
@@ -139,18 +140,20 @@
       >
         仅置顶
       </m3e-filter-chip>
-      <m3e-filter-chip
-        value="leaves"
-        selected={Boolean(store.searchFilter.leavesOnly)}
-        onclick={() => {
-          store.clearSelection();
-          store.activeSwipeRowKey = null;
-          store.searchFilter = { ...store.searchFilter, leavesOnly: !store.searchFilter.leavesOnly };
-        }}
-      >
-        平铺 · 仅末级待办
-      </m3e-filter-chip>
     </m3e-filter-chip-set>
+  </div>
+
+  <div class="filter-row">
+    <span class="filter-label">视图</span>
+    <ListModeSwitch
+      label="搜索结果视图"
+      plain={Boolean(store.searchFilter.leavesOnly)}
+      onchange={(leavesOnly) => {
+        store.clearSelection();
+        store.activeSwipeRowKey = null;
+        store.searchFilter = { ...store.searchFilter, leavesOnly };
+      }}
+    />
     {#if store.searchFilter.leavesOnly}
       <select class="native-input compact-select" aria-label="搜索平铺排序" bind:value={store.searchPlainSort}>
         <option value="manual">清单顺序</option>

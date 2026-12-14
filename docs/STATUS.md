@@ -4,8 +4,8 @@
 
 ## 当前阶段
 
-- **阶段**：M0–M4 已交付。1.3 新增平铺模式和自定义页面预览，修复四象限默认遗漏父项的问题。规则见 [产品规格 §2.7–2.8](./SPEC.md#27-多视图投影)。
-- **当前版本**：Android `1.3`（`versionCode = 4`），安装包见 [GitHub Releases](https://github.com/Xfire233/SiuTracker/releases/latest)。
+- **阶段**：M0–M4 已交付。1.4 调整清单顶栏，平铺时优先显示焦点待办。规则见 [产品规格 §2.7–2.8](./SPEC.md#27-多视图投影)。
+- **当前版本**：Android `1.4`（`versionCode = 5`），安装包见 [GitHub Releases](https://github.com/Xfire233/SiuTracker/releases/latest)。
 - **未决设计问题**：无（`ADR-0008` 已取代 `ADR-0004` 待决状态）。
 - **验证覆盖**：核心树、视图、导入导出、同步、提醒与 AI 提案；CLI / HTTP / MCP 与 Go 宿主；浏览器离线冷启动、窄屏与多窗口冲突；API 35 AVD 快录、滑动、整理、整支移动与系统文件保存。设备验收只用隔离测试数据，不代表真实网盘和长期后台行为已验收。
 

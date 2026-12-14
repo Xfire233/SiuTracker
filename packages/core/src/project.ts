@@ -416,8 +416,9 @@ export function orderPlainLeaves(
 
   // Stable ties preserve DFS order, including local pins, across branches.
   return ordered.sort((a, b) => {
-    const closed = Number(isTaskClosed(a.status)) - Number(isTaskClosed(b.status));
-    if (closed) return closed;
+    const aClosed = isTaskClosed(a.status);
+    if (aClosed !== isTaskClosed(b.status)) return aClosed ? 1 : -1;
+    if (!aClosed && a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1;
     if (sortField === 'due') return compareDue(resolveDue(a), resolveDue(b));
     if (sortField === 'priority') {
       return PRIORITY_RANK[resolveEffectivePriority(b.id, state.tasks, index.priorityMemo).value] -

@@ -79,19 +79,6 @@
           </div>
           {#if !result.missing}
             <div class="section-heading-actions">
-              {#if sec.presentation === 'list'}
-                <m3e-button
-                  size="small"
-                  variant={plain ? 'tonal' : 'text'}
-                  toggle
-                  selected={Boolean(plain)}
-                  aria-label={`平铺「${sec.title}」`}
-                  oninput={() => store.updatePlainList(keyPrefix, { enabled: !plain })}
-                >
-                  <Icon slot="icon" name={plain ? 'check' : 'checklist'} size={17} />
-                  平铺
-                </m3e-button>
-              {/if}
               <m3e-icon-button
                 size="small"
                 aria-label={`在「${sec.title}」新增待办`}
@@ -118,8 +105,12 @@
             {#if rules.extra}<p>{rules.extra}</p>{/if}
             <p>点右上角「编辑页面」调整规则。「+」新增的待办按实际属性归类，可能显示在其他区块。</p>
           </details>
-          {#if plain}
-            <FilterControls sectionKey={keyPrefix} allowCompleted={sec.source.kind !== 'focus' && !sec.filter.statuses?.length} />
+          {#if sec.presentation === 'list'}
+            <FilterControls
+              sectionKey={keyPrefix}
+              label={`「${sec.title}」视图`}
+              allowCompleted={sec.source.kind !== 'focus' && !sec.filter.statuses?.length}
+            />
           {/if}
           {#if addingSectionId === sec.id}
             <QuickAdd
@@ -246,10 +237,6 @@
   .custom-section .section-heading {
     min-width: 0;
     overflow-wrap: anywhere;
-  }
-
-  .section-heading-actions m3e-button {
-    min-height: 44px;
   }
 
   button.row-title {

@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.4] - 2026-12-14
+
+Android 侧载版 `1.4`（`versionCode = 5`）沿用 `1.3` 的签名轮换方案。[下载 APK](https://github.com/Xfire233/SiuTracker/releases/tag/v1.4)。
+
+### 修复与体验改进
+- 平铺时，符合筛选条件的焦点待办带星标，排在普通待办前。两组分别按选定方式排序，不重复显示焦点。
+- 「树状 / 平铺」切换、排序和筛选放在清单标题右侧，不再单独占一行。筛选收起后仍能看到生效的条件和数量，可一键清除。
+
 ## [1.3] - 2026-12-14
 
 Android 侧载版 `1.3`（`versionCode = 4`）首次通过 [GitHub Releases](https://github.com/Xfire233/SiuTracker/releases/tag/v1.3) 分发。升级前建议先导出 JSON 备份。

@@ -15,6 +15,7 @@
   import FilterControls from './components/FilterControls.svelte';
   import Icon from './components/Icon.svelte';
   import InboxView from './components/InboxView.svelte';
+  import ListModeSwitch from './components/ListModeSwitch.svelte';
   import Overlays from './components/Overlays.svelte';
   import QuickAdd from './components/QuickAdd.svelte';
   import TagsView from './components/TagsView.svelte';
@@ -108,6 +109,19 @@
     store.builtinRoute === 'tags' ||
     store.builtinRoute === 'board' || store.builtinRoute === 'calendar',
   );
+  let showHeaderControls = $derived(store.ready && !store.loadFailed && store.pinnedTargetStatus.status === 'ok' && supportsTaskFilter);
+  let pageFilterOpen = $state(false);
+  let pageFilterTrigger = $state<HTMLElement | null>(null);
+  let filterCount = $derived(store.displayFilterCount(store.taskDisplayFilter));
+  let sortLabel = $derived(store.plainList?.sort === 'manual' ? '清单顺序' : SORT_LABELS[store.plainList?.sort ?? store.currentLevelSort]);
+
+  function togglePageFilter(): void {
+    if (!pageFilterOpen) {
+      store.closeOpenFilter?.(false);
+      if (scrollBody) scrollBody.scrollTop = 0;
+    }
+    pageFilterOpen = !pageFilterOpen;
+  }
 
   let isWideView = $derived(
     store.pinnedTargetStatus.status === 'ok' &&
@@ -573,47 +587,43 @@
 
     <!-- Primary canvas -->
     <main class="canvas-pane">
-      <header class="top-header">
-        <div class="header-leading">
-          {#if store.isDrilledDown}
+      <header class="top-header" class:has-list-tools={showHeaderControls && !!store.plainListKey}>
+        {#if store.isDrilledDown}
+          <div class="header-leading">
             <m3e-icon-button
               aria-label="返回上一级"
               onclick={() => store.navigateBackOneLevel()}
             >
               <Icon name="arrowBack" size={22} />
             </m3e-icon-button>
-          {/if}
-
-          <div class="title-stack">
-            {#if store.isDrilledDown}
-              <nav class="breadcrumb-line" aria-label="路径">
-                {#if store.pinnedRootTaskId === null}
-                  <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(null)}>
-                    {store.builtinRoute === 'inbox' ? '收集箱' : '待办'}
-                  </m3e-button>
-                {/if}
-                {#each store.visibleZoomBreadcrumb as crumb, idx (crumb.id)}
-                  {#if store.pinnedRootTaskId === null || idx > 0}
-                    <span class="crumb-sep">/</span>
-                  {/if}
-                  <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(crumb.id)}>
-                    {crumb.title}
-                  </m3e-button>
-                {/each}
-              </nav>
-            {/if}
-            <h1 class="page-title">
-              {headerTitle}
-              {#if store.plainRows}
-                <span class="title-count">{store.plainRows.length}</span>
-              {:else if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0 && !store.taskDisplayMatches}
-                <span class="title-count">{store.counts.active}</span>
-              {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && !store.taskDisplayMatches && store.inboxMode === 'list'}
-                <span class="title-count">{store.counts.inboxRoots}</span>
+            <nav class="breadcrumb-line" aria-label="路径">
+              {#if store.pinnedRootTaskId === null}
+                <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(null)}>
+                  {store.builtinRoute === 'inbox' ? '收集箱' : '待办'}
+                </m3e-button>
               {/if}
-            </h1>
+              {#each store.visibleZoomBreadcrumb as crumb, idx (crumb.id)}
+                {#if store.pinnedRootTaskId === null || idx > 0}
+                  <span class="crumb-sep">/</span>
+                {/if}
+                <m3e-button variant="text" size="extra-small" onclick={() => store.zoomInto(crumb.id)}>
+                  {crumb.title}
+                </m3e-button>
+              {/each}
+            </nav>
           </div>
-        </div>
+        {/if}
+
+        <h1 class="page-title" title={headerTitle}>
+          <span class="title-name">{headerTitle}</span>
+          {#if store.plainRows}
+            <span class="title-count">{store.plainRows.length}</span>
+          {:else if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0 && !store.taskDisplayMatches}
+            <span class="title-count">{store.counts.active}</span>
+          {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && !store.taskDisplayMatches && store.inboxMode === 'list'}
+            <span class="title-count">{store.counts.inboxRoots}</span>
+          {/if}
+        </h1>
 
         <div class="header-actions">
           {#if store.activeCustomPage}
@@ -628,31 +638,45 @@
               编辑页面
             </m3e-button>
           {/if}
-
-          {#if store.ready && store.plainList && store.pinnedTargetStatus.status === 'ok'}
-            {@const label = store.plainList.sort === 'manual' ? '清单顺序' : SORT_LABELS[store.plainList.sort]}
+          {#if showHeaderControls}
+            {#if store.plainListKey}
+              {@const listKey = store.plainListKey}
+              <ListModeSwitch
+                plain={Boolean(store.plainList)}
+                onchange={(enabled) => store.updatePlainList(listKey, { enabled })}
+              />
+            {/if}
+            {#if supportsTreeToolbar || store.plainList}
+              <m3e-button
+                class="header-tool"
+                variant="text"
+                size="small"
+                aria-label={`${store.plainList ? '平铺排序' : '排序与显示'}：${sortLabel}`}
+                aria-haspopup="menu"
+                title={`排序与显示：${sortLabel}`}
+                onclick={(e: MouseEvent) => void sortMenuEl?.toggle(e.currentTarget as HTMLElement)}
+              >
+                <span class="tool-content"><Icon name="sort" size={22} /><span class="tool-label">{sortLabel}</span></span>
+              </m3e-button>
+            {/if}
             <m3e-button
-              class="plain-sort"
+              bind:this={pageFilterTrigger}
+              class="header-tool"
               variant="text"
               size="small"
-              aria-label={`平铺排序：${label}`}
-              aria-haspopup="menu"
-              onclick={(e: MouseEvent) => void sortMenuEl?.toggle(e.currentTarget as HTMLElement)}
+              aria-label={filterCount ? `筛选，已应用 ${filterCount} 个条件` : '筛选'}
+              aria-expanded={pageFilterOpen}
+              aria-controls={pageFilterOpen ? 'page-filter-panel' : undefined}
+              title={pageFilterOpen ? '收起筛选' : '展开筛选'}
+              onclick={togglePageFilter}
             >
-              <Icon slot="icon" name="sort" size={18} />
-              {label}
+              <span class="tool-content">
+                <span class="filter-symbol" class:filtered={filterCount > 0}><Icon name="filterAlt" size={22} /></span>
+                <span class="tool-label">筛选</span>
+                <span class="filter-arrow" class:open={pageFilterOpen}><Icon name="expandMore" size={16} /></span>
+              </span>
             </m3e-button>
-          {:else if store.ready && supportsTreeToolbar}
-            <m3e-icon-button
-              variant={store.currentLevelSort !== 'manual' || store.outlineMode ? 'tonal' : 'standard'}
-              aria-label="视图与排序"
-              title="视图与排序"
-              onclick={(e: MouseEvent) => void sortMenuEl?.toggle(e.currentTarget as HTMLElement)}
-            >
-              <Icon name="tune" size={20} />
-            </m3e-icon-button>
           {/if}
-
           {#if store.builtinRoute === 'trash' && store.trashItems.length > 0}
             <m3e-button variant="outlined" size="small" onclick={() => store.requestEmptyTrash()}>
               <Icon slot="icon" name="deleteForever" size={18} />
@@ -694,8 +718,8 @@
               onDetach={() => store.detachDeletedActiveDestination()}
             />
           {:else}
-            {#if supportsTaskFilter}
-              <FilterControls />
+            {#if supportsTaskFilter && (pageFilterOpen || filterCount)}
+              <FilterControls bind:open={pageFilterOpen} pageTrigger={pageFilterTrigger} />
             {/if}
 
             {#if store.outlineMode && supportsTreeToolbar}
@@ -1073,16 +1097,6 @@
     {#if supportsTreeToolbar || store.plainList}
       {@const plain = store.plainList}
       {@const listKey = store.plainListKey}
-      {#if listKey}
-        <m3e-menu-item onclick={() => {
-          sortMenuEl?.hide();
-          store.updatePlainList(listKey, { enabled: !plain });
-        }}>
-          <Icon slot="icon" name={plain ? 'layers' : 'checklist'} size={18} />
-          {plain ? '退出平铺' : '平铺 · 只看末级待办'}
-        </m3e-menu-item>
-        <m3e-divider></m3e-divider>
-      {/if}
       {#each ['manual', 'priority', 'due'] as SortField[] as field (field)}
         <m3e-menu-item-radio
           checked={(plain?.sort ?? store.currentLevelSort) === field}
@@ -1155,9 +1169,9 @@
   <div class="empty-state" role="status">
     <Icon name="checklist" size={32} />
     <p class="empty-title">没有可显示的末级待办</p>
-    <p class="empty-hint">平铺只显示没有子项的待办。退出平铺可查看上级清单。</p>
+    <p class="empty-hint">平铺只显示没有子项的待办。切回树状可查看上级清单。</p>
     {#if store.plainListKey}
-      <m3e-button variant="tonal" onclick={() => store.updatePlainList(store.plainListKey!, { enabled: false })}>退出平铺</m3e-button>
+      <m3e-button variant="tonal" onclick={() => store.updatePlainList(store.plainListKey!, { enabled: false })}>切回树状</m3e-button>
     {/if}
   </div>
 {/snippet}
@@ -1172,12 +1186,9 @@
 {/snippet}
 
 <style>
-  .plain-sort {
-    min-height: 44px;
-  }
-
   /* A deep zoom path must never displace the list or its controls. */
-  .title-stack .breadcrumb-line {
+  .header-leading .breadcrumb-line {
+    min-width: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: thin;
@@ -1185,6 +1196,73 @@
 
   .breadcrumb-line > * {
     flex-shrink: 0;
+  }
+
+  .header-tool {
+    min-width: 48px;
+    min-height: 48px;
+    --m3e-button-container-height: max(48px, 2.5rem);
+    --m3e-button-leading-space: 10px;
+    --m3e-button-trailing-space: 10px;
+  }
+
+  .tool-content, .filter-symbol, .filter-arrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .filter-arrow.open {
+    transform: rotate(180deg);
+  }
+
+  .filter-symbol.filtered {
+    position: relative;
+  }
+
+  .filter-symbol.filtered::after {
+    content: '';
+    position: absolute;
+    inset: -3px -4px auto auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--md-sys-color-primary);
+  }
+
+  @media (max-width: 680px) {
+    .header-tool {
+      --m3e-button-leading-space: 0px;
+      --m3e-button-trailing-space: 0px;
+    }
+
+    .tool-label, .filter-arrow {
+      display: none;
+    }
+
+    .header-tool[aria-expanded='true'] .tool-content {
+      border-bottom: 2px solid currentColor;
+      padding-block: 2px;
+    }
+
+    .header-actions {
+      gap: 0;
+      --mode-padding: 6px;
+    }
+
+    .has-list-tools {
+      column-gap: 4px;
+      padding-inline: calc(12px + env(safe-area-inset-left, 0px)) calc(6px + env(safe-area-inset-right, 0px));
+    }
+  }
+
+  @media (max-width: 359px) {
+    .header-actions {
+      --mode-direction: column;
+      --mode-height: max(56px, 3.5rem);
+      --m3e-segmented-button-start-shape: 14px;
+      --m3e-segmented-button-end-shape: 14px;
+    }
   }
 
   .destination-stack {
