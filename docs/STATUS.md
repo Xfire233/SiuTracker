@@ -4,8 +4,8 @@
 
 ## 当前阶段
 
-- **阶段**：M0–M4 已交付。数据保护、性能与移动体验改进见 [1.2](./CHANGELOG.md#12---2026-12-12)。
-- **当前版本**：Android 侧载版 `1.2`（`versionCode = 3`），兼容从 `1.1` 覆盖升级。上次实机安装验证为 `1.1`。
+- **阶段**：M0–M4 已交付。1.3 新增平铺模式和自定义页面预览，修复四象限默认遗漏父项的问题。规则见 [产品规格 §2.7–2.8](./SPEC.md#27-多视图投影)。
+- **当前版本**：Android `1.3`（`versionCode = 4`），安装包见 [GitHub Releases](https://github.com/Xfire233/SiuTracker/releases/latest)。
 - **未决设计问题**：无（`ADR-0008` 已取代 `ADR-0004` 待决状态）。
 - **验证覆盖**：核心树、视图、导入导出、同步、提醒与 AI 提案；CLI / HTTP / MCP 与 Go 宿主；浏览器离线冷启动、窄屏与多窗口冲突；API 35 AVD 快录、滑动、整理、整支移动与系统文件保存。设备验收只用隔离测试数据，不代表真实网盘和长期后台行为已验收。
 
@@ -40,5 +40,5 @@
 - **`@m3e/web@2.14.1` 实测特性**：`M3eSnackbar.open` 将 `<m3e-snackbar>` 挂在 `document.body`；应用将 `<m3e-theme>` 直接挂在 body 下，以组件生成的全局色彩令牌统一页面与 Snackbar。`m3e-badge` 仅 `medium`/`large` 显示数字文本；移动端导航需覆写 `--m3e-nav-bar-vertical-item-width`；`<m3e-nav-item>` 选中态通过 `syncSelected` action 同步。
 - **按需加载**：看板、日历、搜索、自定义页面、设置与 AI 助手按需加载。首次在线安装后应验证离线打开各视图，而不只是默认首页。
 - **Go / JDK 工具链**：构建 `apps/server`（M3c）需 Go 1.24+；构建 `apps/web/android`（Capacitor `9.1.1`）需 `JAVA_HOME` 指向 JDK 21+（如本机 JBR 25）。
-- **侧载签名**：覆盖安装须保持手机现有签名身份。本机测试版延用既有调试证书签署 Release 构建，不等同于应用商店正式发行签名；密钥与 APK 均不入库。
+- **侧载签名**：1.3 起使用签名轮换证明保留旧版升级路径。Android 9 及以上使用专用发布证书，Android 8.x 保留旧证书。后续版本必须保管好两套私钥和轮换证明，密钥与 APK 均不入库。
 - **清洁借鉴边界**：参考 `Mindwtr`、`OpenTodo`、`organice` 时仅借鉴设计思路，不复制 `AGPL-3.0` 源码以保持 `MIT` 纯净。

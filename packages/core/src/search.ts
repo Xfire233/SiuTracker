@@ -1,11 +1,15 @@
 import { resolveEffectivePriority } from './priority';
-import { buildTreeIndex, collectDescendants, projectMappedRows, sortDoneSiblings, sortUndoneSiblings, type TreeIndex } from './project';
+import {
+  buildTreeIndex, collectDescendants, makePlainTaskRow, orderPlainLeaves, projectMappedRows,
+  sortDoneSiblings, sortUndoneSiblings, type TreeIndex,
+} from './project';
 import { addDaysYmd, isDueOverdue, resolveDue } from './time';
 import { isTaskClosed } from './tree';
 import type {
   AppState,
   CreateTaskInput,
   ProjectedRow,
+  ProjectedTaskRow,
   SectionSource,
   SortField,
   Task,
@@ -110,6 +114,23 @@ export function matchesTaskFilter(
   return true;
 }
 
+function missingSource(state: AppState, source?: SectionSource): boolean {
+  return (source?.kind === 'parent' && state.tasks[source.parentId]?.deletedAt !== null) ||
+    (source?.kind === 'tag' && state.tags[source.tagId]?.deletedAt !== null);
+}
+
+// Parent scopes are bounded by the traversal itself. Closed tasks inherit
+// their inbox membership from the root rather than their own status.
+function matchesSource(task: Task, source: SectionSource | undefined, includeDone: boolean, index: TreeIndex): boolean {
+  const closed = isTaskClosed(task.status);
+  if (!includeDone && closed) return false;
+  if (!source || source.kind === 'parent') return true;
+  if (source.kind === 'focus') return task.isFocused && !closed;
+  if (source.kind === 'inbox') return index.inboxIds.has(task.id);
+  if (task.status === 'inbox' || (closed && index.inboxIds.has(task.id))) return false;
+  return source.kind !== 'tag' || task.tagIds.includes(source.tagId);
+}
+
 export function collectSourceTasks(
   state: AppState,
   source: SectionSource,
@@ -117,8 +138,7 @@ export function collectSourceTasks(
   index = buildTreeIndex(state.tasks),
   matches?: (task: Task) => boolean,
 ): { missing: boolean; tasks: Task[] } {
-  if ((source.kind === 'parent' && state.tasks[source.parentId]?.deletedAt !== null) ||
-      (source.kind === 'tag' && state.tags[source.tagId]?.deletedAt !== null)) {
+  if (missingSource(state, source)) {
     // Soft-delete protection: never fall back to full database.
     return { missing: true, tasks: [] };
   }
@@ -132,18 +152,8 @@ export function collectSourceTasks(
   }
   const tasks: Task[] = [];
   for (const task of index.liveTasks) {
-    const closed = isTaskClosed(task.status);
-    if (!includeDone && closed) continue;
-    if (source.kind === 'focus') {
-      if (!task.isFocused || closed) continue;
-    } else if (source.kind === 'inbox') {
-      if (!matches && task.parentId !== null) continue;
-      if (!index.inboxIds.has(task.id)) continue;
-    } else {
-      if (task.status === 'inbox' || (closed && index.inboxIds.has(task.id))) continue;
-      if (source.kind === 'tag' && !task.tagIds.includes(source.tagId)) continue;
-    }
-    if (!matches || matches(task)) tasks.push(task);
+    if (source.kind === 'inbox' && !matches && task.parentId !== null) continue;
+    if (matchesSource(task, source, includeDone, index) && (!matches || matches(task))) tasks.push(task);
   }
   return { missing: false, tasks };
 }
@@ -203,6 +213,22 @@ export function projectFilteredTasks(
       options.source?.kind === 'tag' || options.source?.kind === 'focus',
   });
   return { missingSource: false, rows, totalMatched: tasks.length };
+}
+
+export function projectPlainRows(
+  state: AppState,
+  options: Omit<ProjectFilteredOptions, 'expandedIds' | 'expandedDoneGroupKeys' | 'index'> & { index: TreeIndex },
+): { missingSource: boolean; rows: ProjectedTaskRow[]; totalMatched: number } {
+  const { index, source, filter, sortField, keyPrefix, todayYmd, nowLocalIso } = options;
+  if (missingSource(state, source)) return { missingSource: true, rows: [], totalMatched: 0 };
+  const includeDone = options.showCompleted || Boolean(filter.statuses?.length);
+  const matches = hasTaskFilter(filter) ? createTaskMatcher(filter, state, todayYmd, nowLocalIso, index) : undefined;
+  // Visit leaves in scope once; don't materialize all matches and walk the same tree again.
+  const ordered = orderPlainLeaves(state, index, sortField, (task) =>
+    matchesSource(task, source, includeDone, index) && (!matches || matches(task)) &&
+    (!options.matchesTask || options.matchesTask(task)), source?.kind === 'parent' ? source.parentId : null);
+  const rows = ordered.map((task) => makePlainTaskRow(state, index, task, keyPrefix, sortField, todayYmd, nowLocalIso));
+  return { missingSource: false, rows, totalMatched: rows.length };
 }
 
 /** Derives unambiguous creation defaults when adding a task inside a filtered Custom Page section. */

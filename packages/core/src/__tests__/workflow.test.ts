@@ -4,6 +4,7 @@ import {
   addNavEntry,
   applyUndo,
   buildAiScenarioContext,
+  buildCustomPageFromTemplate,
   buildProposal,
   collectSourceTasks,
   commitProposal,
@@ -15,6 +16,7 @@ import {
   createTag,
   createTask,
   createUndoEntry,
+  eisenhowerMode,
   exportSnapshot,
   getTaskReminderMs,
   isDateSkippedByRecurrence,
@@ -43,6 +45,7 @@ import {
   type HttpPort,
   type HttpRequest,
   type HttpResponse,
+  type TaskFilterSpec,
 } from '../index';
 
 const TODAY_THU = '2026-12-10'; // Thursday
@@ -134,7 +137,7 @@ function buildCompositeScenario() {
     tagIds: [tRoutine.tag!.id],
   });
 
-  // Actionable work leaves spanning all 4 Eisenhower quadrants
+  // Work items spanning all 4 Eisenhower quadrants
   const q1Overdue = add({
     title: '修复线上登录偶发超时',
     parentId: workDev.id,
@@ -160,6 +163,7 @@ function buildCompositeScenario() {
     status: 'active',
     priority: 'high',
     dueAt: '2026-12-28',
+    scheduledAt: TODAY_FRI, // Explicit later deadline wins over tomorrow's schedule.
     dueHasTime: false,
     tagIds: [tDev.tag!.id],
   });
@@ -178,6 +182,29 @@ function buildCompositeScenario() {
     dueAt: '2026-12-11',
     dueHasTime: false,
     tagIds: [tMeet.tag!.id],
+  });
+  const q3Child = add({
+    title: '核对验收附件',
+    parentId: q3Soon.id,
+    status: 'active',
+    priority: 'inherit',
+    scheduledAt: '2026-12-16', // Today + 6, inclusive.
+  });
+  const q4Range = add({
+    title: '汇总反馈',
+    parentId: workSync.id,
+    status: 'active',
+    priority: 'low',
+    scheduledAt: TODAY_FRI,
+    scheduledEndAt: '2026-12-17', // Today + 7, outside the urgent window.
+  });
+  const q4Cleared = add({
+    title: '可选回访',
+    parentId: workSync.id,
+    status: 'active',
+    priority: 'none',
+    scheduledAt: TODAY_FRI,
+    clearDue: true,
   });
   const q4NoDue = add({
     title: '归档旧版接口文档',
@@ -211,10 +238,8 @@ function buildCompositeScenario() {
   // Build 工作四象限 custom page
   const quadrantPage: CustomPageConfig = {
     id: 'page-work-quadrant',
+    ...buildCustomPageFromTemplate('eisenhower', { kind: 'parent', parentId: work.id }, id),
     title: '工作四象限',
-    icon: 'dashboard',
-    layout: 'grid-2',
-    sections: createEisenhowerSections({ kind: 'parent', parentId: work.id }, id),
   };
 
   state = {
@@ -239,6 +264,9 @@ function buildCompositeScenario() {
       q2Later: q2Later.id,
       q2NoDue: q2NoDue.id,
       q3Soon: q3Soon.id,
+      q3Child: q3Child.id,
+      q4Range: q4Range.id,
+      q4Cleared: q4Cleared.id,
       q4NoDue: q4NoDue.id,
       life: life.id,
       shopping: shopping.id,
@@ -287,49 +315,95 @@ describe('Default navigation and realistic work/life composite scenario', () => 
     expect(afterFri.state.tasks[ids.standup]!.scheduledAt).toBe('2026-12-14T09:45');
   });
 
-  it('partitions all nested actionable work tasks into four non-overlapping quadrants excluding containers and life items', () => {
+  it('restores and projects every scoped level exactly once, respecting effective dates and the 7-day boundary', () => {
     const { state, ids, quadrantPage } = buildCompositeScenario();
-    const [q1, q2, q3, q4] = quadrantPage.sections;
-    const matchIds = (sec: (typeof quadrantPage.sections)[number]) => {
-      const collected = collectSourceTasks(state, sec.source, false);
-      expect(collected.missing).toBe(false);
-      return collected.tasks
-        .filter((t) => matchesTaskFilter(t, sec.filter, state, TODAY_THU, NOW_LOCAL_THU))
-        .map((t) => t.id)
-        .sort();
+    const legacy = {
+      ...quadrantPage,
+      id: 'legacy',
+      sections: quadrantPage.sections.map((s) => ({ ...s, filter: { ...s.filter, leavesOnly: true } })),
     };
+    state.viewConfig.customPages.push(legacy);
+    const restored = parseSnapshotToState(exportSnapshot(state, NOW_THU));
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    const pages = restored.state.viewConfig.customPages;
+    const sections = pages.find((p) => p.id === quadrantPage.id)!.sections;
+    const oldSections = pages.find((p) => p.id === legacy.id)!.sections;
+    expect(eisenhowerMode(sections)).toBe('all');
+    expect(eisenhowerMode(oldSections)).toBe('leaves');
 
-    const m1 = matchIds(q1!);
-    const m2 = matchIds(q2!);
-    const m3 = matchIds(q3!);
-    const m4 = matchIds(q4!);
-
-    expect(m1).toEqual([ids.q1Overdue, ids.q1Soon].sort());
-    expect(m2).toEqual([ids.q2Later, ids.q2NoDue].sort());
-    expect(m3).toEqual([ids.dailyReport, ids.q3Soon, ids.standup].sort());
-    expect(m4).toEqual([ids.q4NoDue].sort());
-
-    const combined = [...m1, ...m2, ...m3, ...m4];
+    const project = (section: CustomPageConfig['sections'][number]) => {
+      const { rows, missingSource, totalMatched } = projectFilteredTasks(restored.state, {
+        source: section.source,
+        filter: section.filter,
+        sortField: section.sort,
+        expandedIds: new Set(),
+        expandedDoneGroupKeys: new Set(),
+        showCompleted: false,
+        todayYmd: TODAY_THU,
+        nowLocalIso: NOW_LOCAL_THU,
+        keyPrefix: section.id,
+      });
+      expect(missingSource).toBe(false);
+      const taskIds = rows.flatMap((row) => row.kind === 'task' ? [row.task.id] : []).sort();
+      expect(taskIds).toHaveLength(totalMatched);
+      return { rows, taskIds };
+    };
+    const projected = sections.map(project);
+    const groups = projected.map((p) => p.taskIds);
+    expect(groups).toEqual([
+      [ids.q1Overdue, ids.q1Soon].sort(),
+      [ids.q2Later, ids.q2NoDue].sort(),
+      [ids.dailyReport, ids.q3Soon, ids.q3Child, ids.standup].sort(),
+      [ids.workRoutine, ids.workDev, ids.workSync, ids.q4NoDue, ids.q4Range, ids.q4Cleared].sort(),
+    ]);
+    const combined = groups.flat();
+    const scoped = collectSourceTasks(restored.state, { kind: 'parent', parentId: ids.work }, false);
+    expect(combined.sort()).toEqual(scoped.tasks.map((t) => t.id).sort());
     expect(new Set(combined).size).toBe(combined.length);
-    for (const excluded of [ids.workRoutine, ids.workDev, ids.workSync, ids.life, ids.shopping, ids.milk, ids.haircut, ids.utility]) {
-      expect(combined).not.toContain(excluded);
-    }
+    expect(project(oldSections[2]!).taskIds).toEqual([ids.dailyReport, ids.q3Child, ids.standup].sort());
 
-    // Nested leaf displays breadcrumb context while staying inside its quadrant projection.
-    const projectedQ1 = projectFilteredTasks(state, {
-      source: q1!.source,
-      filter: q1!.filter,
-      sortField: q1!.sort,
-      expandedIds: new Set(),
-      expandedDoneGroupKeys: new Set(),
-      showCompleted: false,
-      todayYmd: TODAY_THU,
-      nowLocalIso: NOW_LOCAL_THU,
-      keyPrefix: 'q1:',
-    });
+    const projectedQ1 = projected[0]!;
     expect(projectedQ1.rows[0]?.kind).toBe('task');
     if (projectedQ1.rows[0]?.kind === 'task') {
       expect(projectedQ1.rows[0].breadcrumb.map((b) => b.title)).toEqual(['工作', '版本研发']);
+    }
+  });
+
+  it('recognizes reordered all-active quadrants with renamed lists and inactive filter defaults', () => {
+    const sections = createEisenhowerSections({ kind: 'all-active' }, makeIdGen()).reverse();
+    for (const section of sections) {
+      section.title = '改名';
+      section.sort = 'manual';
+      section.filter.priorities!.reverse();
+    }
+    sections[0]!.filter = {
+      ...sections[0]!.filter, query: '  ', statuses: [], tagIds: [], tagMatch: 'all', dateState: 'any',
+      focusedOnly: false, pinnedOnly: false, leavesOnly: false,
+    };
+    expect(eisenhowerMode(sections)).toBe('all');
+    for (const section of sections) section.filter.leavesOnly = true;
+    expect(eisenhowerMode(sections)).toBe('leaves');
+  });
+
+  it('does not offer a matrix switch for incomplete, mixed or customized sections', () => {
+    const sections = createEisenhowerSections({ kind: 'parent', parentId: 'work' }, makeIdGen());
+    const first = sections[0]!;
+    const rest = sections.slice(1);
+    expect(eisenhowerMode(rest)).toBeNull();
+    expect(eisenhowerMode([...sections, first])).toBeNull();
+    expect(eisenhowerMode([{ ...first, presentation: 'board' }, ...rest])).toBeNull();
+    expect(eisenhowerMode([{ ...first, source: { kind: 'parent', parentId: 'life' } }, ...rest])).toBeNull();
+    expect(eisenhowerMode([{ ...first, source: { kind: 'all-active' } }, ...rest])).toBeNull();
+    expect(eisenhowerMode(createEisenhowerSections({ kind: 'tag', tagId: 'work' }, makeIdGen()))).toBeNull();
+    const changes: TaskFilterSpec[] = [
+      { dueState: 'later-or-none' }, // Repeats the second quadrant with a distinct section ID.
+      { dueState: 'week' }, { priorities: ['urgent', 'urgent'] }, { priorities: ['high'] },
+      { priorities: ['high', 'urgent', 'low'] }, { leavesOnly: true }, { statuses: ['active'] },
+      { query: '工作' }, { tagIds: ['work'] }, { focusedOnly: true }, { pinnedOnly: true }, { dateState: 'has-date' },
+    ];
+    for (const change of changes) {
+      expect(eisenhowerMode([{ ...first, filter: { ...first.filter, ...change } }, ...rest])).toBeNull();
     }
   });
 
@@ -353,7 +427,7 @@ describe('Default navigation and realistic work/life composite scenario', () => 
       expect(state.tasks[ids.inboxEggs]!.parentId).toBe(ids.shopping);
     }
 
-    // Export and re-import preserves grid-2 layout, leavesOnly, due-soon, and mobile pinned work nav.
+    // Export and re-import preserves the all-level matrix and mobile pinned work nav.
     const json = exportSnapshot(state, NOW_THU);
     const parsed = parseSnapshotToState(json);
     expect(parsed.ok).toBe(true);
@@ -361,7 +435,7 @@ describe('Default navigation and realistic work/life composite scenario', () => 
     const page = parsed.state.viewConfig.customPages.find((p) => p.id === 'page-work-quadrant');
     expect(page?.layout).toBe('grid-2');
     expect(page?.sections[0]?.filter.dueState).toBe('due-soon');
-    expect(page?.sections[0]?.filter.leavesOnly).toBe(true);
+    for (const section of page!.sections) expect(section.filter.leavesOnly).toBeUndefined();
     expect(parsed.state.viewConfig.nav.mobile.some((e) => e.id === 'nav-work')).toBe(true);
     expect(parsed.state.viewConfig.nav.desktop.some((e) => e.id === 'nav-work')).toBe(false);
 

@@ -1,20 +1,32 @@
 import Dexie, { type EntityTable } from 'dexie';
 import {
   createEmptySyncMeta,
+  isPlainObject,
   normalizeViewConfig,
+  sanitizeFilter,
   type AppState,
   type ConflictRecord,
   type PeerCacheEntry,
+  type SortField,
   type StoragePort,
   type SyncMetadata,
   type Tag,
   type Task,
+  type TaskFilterSpec,
   type ThemePreference,
 } from '@siutracker/core';
+
+export interface PlainListPrefs {
+  enabled: boolean;
+  sort: SortField;
+  showCompleted: boolean;
+  filter: TaskFilterSpec;
+}
 
 export interface LocalUiPrefs {
   expandedIds: string[];
   expandedDoneGroupKeys: string[];
+  plainLists: Record<string, PlainListPrefs>;
   /** Device-local theme override; null follows synced viewConfig.theme. */
   localThemeOverride: ThemePreference | null;
   notificationsEnabled: boolean;
@@ -135,9 +147,26 @@ export const dexieStorage = {
 const DEFAULT_UI_PREFS: LocalUiPrefs = {
   expandedIds: [],
   expandedDoneGroupKeys: [],
+  plainLists: {},
   localThemeOverride: null,
   notificationsEnabled: false,
 };
+
+function readPlainLists(raw: unknown): Record<string, PlainListPrefs> {
+  const lists: Record<string, PlainListPrefs> = Object.create(null);
+  if (!isPlainObject(raw)) return lists;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isPlainObject(value)) continue;
+    const { tagIds, tagMatch, priorities, dueState } = sanitizeFilter(value.filter);
+    lists[key] = {
+      enabled: value.enabled === true,
+      sort: value.sort === 'priority' || value.sort === 'due' ? value.sort : 'manual',
+      showCompleted: value.showCompleted === true,
+      filter: { tagIds, tagMatch, priorities, dueState },
+    };
+  }
+  return lists;
+}
 
 export async function loadLocalUiPrefs(): Promise<LocalUiPrefs> {
   const row = await db.meta.get('ui');
@@ -158,6 +187,7 @@ export async function loadLocalUiPrefs(): Promise<LocalUiPrefs> {
   return {
     expandedIds: Array.isArray(val.expandedIds) ? val.expandedIds : [],
     expandedDoneGroupKeys: Array.isArray(val.expandedDoneGroupKeys) ? val.expandedDoneGroupKeys : [],
+    plainLists: readPlainLists(val.plainLists),
     localThemeOverride,
     notificationsEnabled: Boolean(val.notificationsEnabled),
   };
@@ -169,6 +199,7 @@ export async function saveLocalUiPrefs(prefs: LocalUiPrefs): Promise<void> {
     value: {
       expandedIds: [...prefs.expandedIds],
       expandedDoneGroupKeys: [...prefs.expandedDoneGroupKeys],
+      plainLists: prefs.plainLists,
       localThemeOverride: prefs.localThemeOverride,
       notificationsEnabled: prefs.notificationsEnabled,
     },

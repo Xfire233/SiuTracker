@@ -1,6 +1,7 @@
 # Local agent/session handoffs (never commit machine-specific state)
 .local/
 
+.smell-check/
 # Dependencies & caches
 node_modules/
 .pnpm-store/
@@ -26,6 +27,10 @@ local.properties
 *.aab
 *.keystore
 *.jks
+*.p12
+*.lineage
+*.idsig
+google-services.json
 .gradle/
 android/app/build/
 

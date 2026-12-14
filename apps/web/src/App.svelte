@@ -22,6 +22,7 @@
   import TreeList from './components/TreeList.svelte';
   import { asIconName } from './lib/icons';
   import { aiController } from './lib/aiController.svelte';
+  import { SORT_LABELS } from './lib/priorityMeta';
   import { generateId, store } from './lib/store.svelte';
 
   // Cached lazy chunks for secondary M2 views so default home transfer stays minimal.
@@ -54,10 +55,11 @@
     store.builtinRoute === 'board' || store.builtinRoute === 'calendar' || store.builtinRoute === 'search',
   );
 
+  let positionKey = $derived(store.plainList ? `plain:${destinationKey}` : destinationKey);
   // Keep each list's reading position across a quick tab change or drill-down.
   const positions = new SvelteMap<string, number>();
   $effect.pre(() => {
-    const key = destinationKey;
+    const key = positionKey;
     const el = scrollBody;
     if (!el) return;
     return () => {
@@ -69,7 +71,7 @@
 
   $effect(() => {
     const el = scrollBody;
-    const key = destinationKey;
+    const key = positionKey;
     if (!el) return;
     el.scrollTop = isLazyView ? 0 : positions.get(key) ?? 0;
   });
@@ -88,7 +90,7 @@
     return () => window.removeEventListener('beforeunload', warn);
   });
 
-  let triageCount = $derived(store.builtinRoute !== 'inbox' ? 0
+  let triageCount = $derived(store.builtinRoute !== 'inbox' || store.plainList ? 0
     : store.taskDisplayMatches ? store.inboxQueue.length : store.counts.inboxRoots);
 
   let supportsTreeToolbar = $derived(
@@ -97,8 +99,12 @@
         store.builtinRoute === 'tasks' ||
         (store.builtinRoute === 'inbox' && store.inboxMode === 'list')),
   );
+  let hasRegularSections = $derived.by(() => {
+    const page = store.activeCustomPage;
+    return page?.sections.some((s) => s.presentation !== 'list' || !store.plainFor(`cp:${page.id}:${s.id}:`));
+  });
   let supportsTaskFilter = $derived(
-    supportsTreeToolbar || store.activePinnedTag !== null || store.activeCustomPage !== null ||
+    supportsTreeToolbar || store.activePinnedTag !== null || hasRegularSections ||
     store.builtinRoute === 'tags' ||
     store.builtinRoute === 'board' || store.builtinRoute === 'calendar',
   );
@@ -130,7 +136,7 @@
 
   let pinnedTagProjection = $derived(
     store.activePinnedTag
-      ? projectFilteredTasks(store.state, {
+      ? store.plainRows ? { rows: store.plainRows } : projectFilteredTasks(store.state, {
           source: { kind: 'tag', tagId: store.activePinnedTag.id },
           filter: {},
           sortField: store.viewConfig.defaultSort,
@@ -398,7 +404,7 @@
       return;
     }
 
-    if (!store.outlineMode || !supportsTreeToolbar) return;
+    if (!store.outlineMode || !supportsTreeToolbar || store.plainList) return;
 
     const taskRows = store.visibleOutlineRows.filter((r) => r.kind === 'task');
     if (e.key === 'Escape') {
@@ -471,6 +477,11 @@
 
   onMount(() => {
     void store.init();
+    const removeMenuBack = store.registerNativeBackHandler(() => {
+      if (!sortMenuEl?.isOpen) return false;
+      sortMenuEl.hide();
+      return true;
+    });
     const onVis = () => {
       if (!store.ready) return;
       if (document.visibilityState === 'visible') {
@@ -486,6 +497,7 @@
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('online', onOnline);
     return () => {
+      removeMenuBack();
       clearNavPress();
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pagehide', onPageHide);
@@ -592,7 +604,9 @@
             {/if}
             <h1 class="page-title">
               {headerTitle}
-              {#if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0 && !store.taskDisplayMatches}
+              {#if store.plainRows}
+                <span class="title-count">{store.plainRows.length}</span>
+              {:else if store.builtinRoute === 'tasks' && store.zoomTask === null && store.counts.active > 0 && !store.taskDisplayMatches}
                 <span class="title-count">{store.counts.active}</span>
               {:else if store.builtinRoute === 'inbox' && store.zoomTask === null && store.counts.inboxRoots > 0 && !store.taskDisplayMatches && store.inboxMode === 'list'}
                 <span class="title-count">{store.counts.inboxRoots}</span>
@@ -615,7 +629,20 @@
             </m3e-button>
           {/if}
 
-          {#if store.ready && supportsTreeToolbar}
+          {#if store.ready && store.plainList && store.pinnedTargetStatus.status === 'ok'}
+            {@const label = store.plainList.sort === 'manual' ? '清单顺序' : SORT_LABELS[store.plainList.sort]}
+            <m3e-button
+              class="plain-sort"
+              variant="text"
+              size="small"
+              aria-label={`平铺排序：${label}`}
+              aria-haspopup="menu"
+              onclick={(e: MouseEvent) => void sortMenuEl?.toggle(e.currentTarget as HTMLElement)}
+            >
+              <Icon slot="icon" name="sort" size={18} />
+              {label}
+            </m3e-button>
+          {:else if store.ready && supportsTreeToolbar}
             <m3e-icon-button
               variant={store.currentLevelSort !== 'manual' || store.outlineMode ? 'tonal' : 'standard'}
               aria-label="视图与排序"
@@ -705,6 +732,8 @@
                 />
               {:else if store.taskDisplayMatches}
                 {@render noFilterMatches()}
+              {:else if store.plainList}
+                {@render noPlainItems()}
               {:else}
                 <div class="empty-state">
                   <p class="empty-title">暂无子项</p>
@@ -751,6 +780,8 @@
                 />
               {:else if store.taskDisplayMatches}
                 {@render noFilterMatches()}
+              {:else if store.plainList}
+                {@render noPlainItems()}
               {:else}
                 <div class="empty-state">
                   <Icon name="label" size={32} />
@@ -834,6 +865,8 @@
                 />
               {:else if store.taskDisplayMatches}
                 {#if store.focusRows.length === 0}{@render noFilterMatches()}{/if}
+              {:else if store.plainList}
+                {@render noPlainItems()}
               {:else}
                 <div class="empty-state">
                   <Icon name="checklist" size={32} />
@@ -852,6 +885,8 @@
             {:else if store.builtinRoute === 'inbox'}
               {#if store.inboxMode === 'list' && store.taskDisplayMatches && store.inboxRows.length === 0}
                 {@render noFilterMatches()}
+              {:else if store.plainRows?.length === 0}
+                {@render noPlainItems()}
               {:else}
                 <InboxView />
               {/if}
@@ -1035,41 +1070,57 @@
 
   <!-- View & sort menu -->
   <m3e-menu bind:this={sortMenuEl} position-x="before" position-y="below">
-    {#if supportsTreeToolbar}
+    {#if supportsTreeToolbar || store.plainList}
+      {@const plain = store.plainList}
+      {@const listKey = store.plainListKey}
+      {#if listKey}
+        <m3e-menu-item onclick={() => {
+          sortMenuEl?.hide();
+          store.updatePlainList(listKey, { enabled: !plain });
+        }}>
+          <Icon slot="icon" name={plain ? 'layers' : 'checklist'} size={18} />
+          {plain ? '退出平铺' : '平铺 · 只看末级待办'}
+        </m3e-menu-item>
+        <m3e-divider></m3e-divider>
+      {/if}
       {#each ['manual', 'priority', 'due'] as SortField[] as field (field)}
         <m3e-menu-item-radio
-          checked={store.currentLevelSort === field}
+          checked={(plain?.sort ?? store.currentLevelSort) === field}
           onclick={() => {
-            store.setCurrentLevelSort(field);
+            if (plain && listKey) store.updatePlainList(listKey, { sort: field });
+            else store.setCurrentLevelSort(field);
             sortMenuEl?.hide();
           }}
         >
-          {field === 'manual' ? '手动排序' : field === 'priority' ? '按优先级排序' : '按截止日期排序'}
+          {field === 'manual' ? (plain ? '按清单顺序' : '手动排序') : `按${SORT_LABELS[field]}排序`}
         </m3e-menu-item-radio>
       {/each}
 
-      <m3e-divider></m3e-divider>
-
-      <m3e-menu-item
-        onclick={() => {
-          store.patchViewConfig({ showCompleted: !store.viewConfig.showCompleted });
+      {#if listKey !== 'tags'}
+        {@const showCompleted = plain?.showCompleted ?? store.viewConfig.showCompleted}
+        <m3e-divider></m3e-divider>
+        <m3e-menu-item onclick={() => {
+          if (plain && listKey) store.updatePlainList(listKey, { showCompleted: !showCompleted });
+          else store.patchViewConfig({ showCompleted: !showCompleted });
           sortMenuEl?.hide();
-        }}
-      >
-        <Icon slot="icon" name={store.viewConfig.showCompleted ? 'visibilityOff' : 'visibility'} size={18} />
-        {store.viewConfig.showCompleted ? '隐藏已完成' : '显示已完成'}
-      </m3e-menu-item>
+        }}>
+          <Icon slot="icon" name={showCompleted ? 'visibilityOff' : 'visibility'} size={18} />
+          {showCompleted ? '隐藏已完成' : '显示已完成'}
+        </m3e-menu-item>
+      {/if}
 
-      <m3e-menu-item
-        class="desktop-only-menu-item"
-        onclick={() => {
-          store.toggleOutlineMode();
-          sortMenuEl?.hide();
-        }}
-      >
-        <Icon slot="icon" name="keyboard" size={18} />
-        {store.outlineMode ? '退出键盘整理' : '开启键盘整理'}
-      </m3e-menu-item>
+      {#if !plain}
+        <m3e-menu-item
+          class="desktop-only-menu-item"
+          onclick={() => {
+            store.toggleOutlineMode();
+            sortMenuEl?.hide();
+          }}
+        >
+          <Icon slot="icon" name="keyboard" size={18} />
+          {store.outlineMode ? '退出键盘整理' : '开启键盘整理'}
+        </m3e-menu-item>
+      {/if}
     {/if}
 
     {#if store.zoomTask}
@@ -1100,6 +1151,17 @@
   </div>
 {/snippet}
 
+{#snippet noPlainItems()}
+  <div class="empty-state" role="status">
+    <Icon name="checklist" size={32} />
+    <p class="empty-title">没有可显示的末级待办</p>
+    <p class="empty-hint">平铺只显示没有子项的待办。退出平铺可查看上级清单。</p>
+    {#if store.plainListKey}
+      <m3e-button variant="tonal" onclick={() => store.updatePlainList(store.plainListKey!, { enabled: false })}>退出平铺</m3e-button>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet noFilterMatches()}
   <div class="empty-state" role="status">
     <Icon name="filterList" size={32} />
@@ -1110,6 +1172,21 @@
 {/snippet}
 
 <style>
+  .plain-sort {
+    min-height: 44px;
+  }
+
+  /* A deep zoom path must never displace the list or its controls. */
+  .title-stack .breadcrumb-line {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+
+  .breadcrumb-line > * {
+    flex-shrink: 0;
+  }
+
   .destination-stack {
     min-width: 0;
     display: flex;

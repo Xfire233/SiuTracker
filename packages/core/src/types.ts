@@ -470,6 +470,7 @@ export interface ProjectedTaskRow {
   isContextOnlyDone: boolean;
   isCarriedFocus: boolean;
   breadcrumb: BreadcrumbItem[];
+  plainSource?: string;
   parentEffectiveSort: SortField;
 }
 

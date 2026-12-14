@@ -48,7 +48,7 @@ const BOARD_DESIGN_CONTRACT = `【自定义视图 / 看板设计扩展】
 - {"op":"create_custom_page","title":"页面标题(<=40字)","icon":"dashboard","layout":"stack|grid-2","pinToNav":false,"addToMenu":true,"sections":[{"title":"分区标题","source":{"kind":"all-active|focus|inbox|tag|parent","tagId":"...","tagName":"标签名","parentId":"...","parentTempId":"t0"},"filter":{"statuses":["active"],"priorities":["urgent","high"],"dueState":"any|has-due|no-due|overdue|today|week|due-soon|later-or-none","dateState":"any|has-date|no-date","focusedOnly":false,"pinnedOnly":false,"leavesOnly":false,"tagMatch":"any|all","tagIds":[],"tagNames":[],"query":""},"presentation":"list|board|agenda","boardDimension":"priority|tag|due-bucket|parent","boardParentId":"...|null","boardParentTempId":"t0","sort":"manual|priority|due"}]}
 设计原则：
 1. 优先复用已有标签或容器（isList/nonCompletable: true 的待办）。若需流程阶段列（如「待处理 / 进行中 / 已完成」），可先 create_task 建父容器（设 "nonCompletable":true 与 "tempId":"board_root"）及各阶段子列（parentTempId:"board_root"，同样设 "nonCompletable":true），再用 create_custom_page 的分区设 presentation:"board"、boardDimension:"parent"、boardParentTempId:"board_root"。
-2. 四象限等宫格对比页可用 layout:"grid-2" 搭配多个 list 分区（常用 leavesOnly:true + priorities + dueState）。
+2. 四象限用 layout:"grid-2" 和四个同源（同一 parent 或 all-active）的 list 分区。将 priorities 的 ["urgent","high"]、["medium","low","none"] 两组与 dueState 的 "due-soon"、"later-or-none" 两种取值交叉组合。默认父子项分别归类，不限末级，不加其他筛选。
 3. 主题/标签聚合可直接用 source.kind:"tag" + tagName 或 filter.tagNames（支持自动建标签）；日程流可用 presentation:"agenda"。`;
 
 function compactTask(state: AppState, task: Task, todayYmd: string, nowLocalIso: string, tagNameById: Map<string, string>,

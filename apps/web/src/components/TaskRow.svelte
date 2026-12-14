@@ -113,6 +113,7 @@
   let dragX = 0;
   let dragY = 0;
   let display = $derived(resolveEffectiveRowDisplay(store.rowDisplay, rowDisplayOverride));
+  let isPlain = $derived(row.plainSource !== undefined);
   let isEditing = $derived(store.editingRowKey === row.rowKey);
   let isActive = $derived(store.outlineMode && store.activeRowKey === row.rowKey);
   let isDone = $derived(row.task.status === 'done');
@@ -136,9 +137,9 @@
   let showPrioPill = $derived(row.effectivePriority !== 'none' || row.task.priority === 'none');
   let noteSummary = $derived(row.task.note ? stripMarkdownSummary(row.task.note, 56) : '');
   let recurrenceLabel = $derived(row.task.recurrence ? formatRecurrenceLabel(row.task.recurrence) : '');
-  let isDragging = $derived(store.draggingTaskId === row.task.id && store.draggingContext === context);
+  let isDragging = $derived(!isPlain && store.draggingTaskId === row.task.id && store.draggingContext === context);
   let dropPos = $derived(
-    store.dropTarget?.rowKey === row.rowKey && store.dropTarget.context === context
+    !isPlain && store.dropTarget?.rowKey === row.rowKey && store.dropTarget.context === context
       ? store.dropTarget.position
       : null,
   );
@@ -307,7 +308,7 @@
     const draggedId = store.draggingTaskId;
     const target = store.dropTarget;
     store.endDrag();
-    if (!draggedId || !target || draggedId === target.taskId) return;
+    if (isPlain || !draggedId || !target || draggedId === target.taskId) return;
 
     if (target.context === 'focus') {
       if (target.position === 'before') {
@@ -364,7 +365,8 @@
         break;
       }
     }
-    if (!targetEl) {
+    // Custom sections can share a drag context even when only one is flat.
+    if (!targetEl || targetEl.dataset.plain === 'true') {
       store.dropTarget = null;
       return;
     }
@@ -393,6 +395,11 @@
   }
 
   function handleDragStart(e: DragEvent): void {
+    if (isPlain) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     clearTimers();
     activePointerId = null;
     mouseLongPressTriggered = false;
@@ -410,6 +417,12 @@
   }
 
   function handleDragOver(e: DragEvent): void {
+    if (isPlain) {
+      e.stopPropagation();
+      store.dropTarget = null;
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      return;
+    }
     if (boardColumnId) return;
     if (!store.draggingTaskId || store.draggingTaskId === row.task.id) return;
     if (context === 'focus' && store.draggingContext !== 'focus') return;
@@ -427,6 +440,12 @@
   }
 
   function handleDrop(e: DragEvent): void {
+    if (isPlain) {
+      e.preventDefault();
+      e.stopPropagation();
+      store.endDrag();
+      return;
+    }
     if (boardColumnId) return;
     e.preventDefault();
     commitTaskDrop();
@@ -565,7 +584,7 @@
     }
 
     if (pointerMode === 'hold') {
-      if (!hadSelectionBeforeHold && Math.hypot(dx, dy) >= 12) {
+      if (!isPlain && !hadSelectionBeforeHold && Math.hypot(dx, dy) >= 12) {
         if (holdSelectedThisPress) {
           store.clearSelection();
           holdSelectedThisPress = false;
@@ -639,7 +658,7 @@
   }
 
   function handleGripPointerDown(e: PointerEvent): void {
-    if (boardColumnId || isEditing) return;
+    if (isPlain || boardColumnId || isEditing) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.stopPropagation();
     if (e.cancelable) e.preventDefault();
@@ -758,11 +777,12 @@
     data-row-key={row.rowKey}
     data-task-id={row.task.id}
     data-context={context}
+    data-plain={isPlain ? 'true' : undefined}
     data-depth={row.depth}
     data-is-list={isList ? 'true' : 'false'}
     data-prio={isClosed ? 'none' : row.effectivePriority}
     data-prio-inherited={row.priorityInherited ? 'true' : 'false'}
-    draggable={!isEditing && !store.selectionMode && !isCoarsePointer}
+    draggable={!isPlain && !isEditing && !store.selectionMode && !isCoarsePointer}
     ondragstart={handleDragStart}
     ondragover={handleDragOver}
     ondrop={handleDrop}
@@ -770,21 +790,23 @@
     onclick={handleRowClick}
     role="presentation"
   >
-    <span class="expand-slot">
-      {#if row.hasChildren}
-        <m3e-icon-button
-          size="extra-small"
-          aria-label={row.isExpanded ? '折叠子项' : '展开子项'}
-          aria-expanded={row.isExpanded}
-          onclick={(e: MouseEvent) => {
-            e.stopPropagation();
-            store.toggleExpand(expandKey);
-          }}
-        >
-          <Icon name="chevronRight" class="disclosure-icon" size={18} />
-        </m3e-icon-button>
-      {/if}
-    </span>
+    {#if !isPlain}
+      <span class="expand-slot">
+        {#if row.hasChildren}
+          <m3e-icon-button
+            size="extra-small"
+            aria-label={row.isExpanded ? '折叠子项' : '展开子项'}
+            aria-expanded={row.isExpanded}
+            onclick={(e: MouseEvent) => {
+              e.stopPropagation();
+              store.toggleExpand(expandKey);
+            }}
+          >
+            <Icon name="chevronRight" class="disclosure-icon" size={18} />
+          </m3e-icon-button>
+        {/if}
+      </span>
+    {/if}
 
     {#if store.selectionMode}
       <m3e-checkbox
@@ -838,7 +860,7 @@
     {/if}
 
     <div class="row-body" onclick={handleRowBodyClick} role="presentation">
-      {#if display.showBreadcrumb && row.breadcrumb.length > 0}
+      {#if !isPlain && display.showBreadcrumb && row.breadcrumb.length > 0}
         <div class="row-breadcrumb">
           {row.breadcrumb.map((b) => b.title).join(' / ')}
         </div>
@@ -984,6 +1006,13 @@
         </span>
       </div>
 
+      {#if isPlain}
+        <div class="row-plain-source" role="group" title={row.plainSource} aria-label={`来源：${row.plainSource}`}>
+          <Icon name="folder" size={14} />
+          <span><bdi dir="ltr">{row.plainSource}</bdi></span>
+        </div>
+      {/if}
+
       {#if display.visibleFields.note && noteSummary}
         <div class="row-note-summary">
           <Icon name="notes" size={13} />
@@ -993,7 +1022,7 @@
     </div>
 
     {#if store.selectionMode}
-      {#if !boardColumnId}
+      {#if !isPlain && !boardColumnId}
         <div class="row-actions" onclick={(e) => e.stopPropagation()} role="presentation">
           <span
             class="row-drag-handle"
@@ -1235,6 +1264,32 @@
 {/if}
 
 <style>
+  .row-plain-source {
+    display: flex;
+    align-items: center;
+    gap: 0.3em;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--md-sys-color-on-surface-variant, #404945);
+    font-size: 0.75rem;
+    line-height: 1.35;
+  }
+
+  .row-plain-source :global(.siu-icon) {
+    flex: none;
+    width: 1.15em;
+    height: 1.15em;
+  }
+
+  .row-plain-source > span {
+    /* Keep the nearest parent visible; bdi preserves the path's reading order. */
+    direction: rtl;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .task-status-check {
     --_status-color: var(--task-icon-color, var(--md-sys-color-on-surface-variant, #404945));
     --m3e-checkbox-unselected-outline-color: var(--_status-color);

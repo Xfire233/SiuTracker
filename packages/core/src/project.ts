@@ -391,6 +391,59 @@ export function groupTasksByTag(tasks: readonly Task[]): Map<string | null, Task
   return groups;
 }
 
+/** Manual order is a traversal, not a comparison of unrelated sibling orders.
+ * Only the selected subtree needs visiting for a parent-bound section. */
+export function orderPlainLeaves(
+  state: AppState,
+  index: TreeIndex,
+  sortField: SortField,
+  accept: (task: Task) => boolean,
+  rootId: string | null = null,
+): Task[] {
+  const ordered: Task[] = [];
+  const stack: Task[] = [];
+  function pushLevel(items: Task[]): void {
+    const siblings = items.length < 2 ? items : sortUndoneSiblings(items, 'manual', state.tasks, index);
+    for (let i = siblings.length - 1; i >= 0; i--) stack.push(siblings[i]!);
+  }
+  pushLevel(index.childrenByParent.get(rootId) ?? []);
+  while (stack.length) {
+    const task = stack.pop()!;
+    const children = index.childrenByParent.get(task.id);
+    if (children) pushLevel(children);
+    else if (!task.nonCompletable && accept(task)) ordered.push(task);
+  }
+
+  // Stable ties preserve DFS order, including local pins, across branches.
+  return ordered.sort((a, b) => {
+    const closed = Number(isTaskClosed(a.status)) - Number(isTaskClosed(b.status));
+    if (closed) return closed;
+    if (sortField === 'due') return compareDue(resolveDue(a), resolveDue(b));
+    if (sortField === 'priority') {
+      return PRIORITY_RANK[resolveEffectivePriority(b.id, state.tasks, index.priorityMemo).value] -
+        PRIORITY_RANK[resolveEffectivePriority(a.id, state.tasks, index.priorityMemo).value];
+    }
+    return 0;
+  });
+}
+
+export function makePlainTaskRow(
+  state: AppState, index: TreeIndex, task: Task, keyPrefix: string, sortField: SortField,
+  todayYmd: string, nowLocalIso: string,
+): ProjectedTaskRow {
+  const row = makeTaskRow(task, keyPrefix, 0, false, false, true, sortField, index,
+    state.tasks, todayYmd, nowLocalIso, true);
+  let source: string | undefined;
+  return Object.defineProperty(row, 'plainSource', {
+    enumerable: true,
+    get() {
+      return source ??= row.breadcrumb.length
+        ? row.breadcrumb.map((part) => part.title).join(' / ')
+        : task.status === 'inbox' ? '收集箱' : '待办';
+    },
+  });
+}
+
 export function projectTagGroups(
   state: AppState,
   expandedIds: ReadonlySet<string>,
@@ -400,12 +453,18 @@ export function projectTagGroups(
   nowLocalIso: string,
   index = buildTreeIndex(state.tasks),
   matchesTask?: (task: Task) => boolean,
+  plainSort?: SortField,
 ): ProjectedTagGroup[] {
-  const byTag = groupTasksByTag(index.liveTasks.filter((t) => t.status === 'active' && (!matchesTask || matchesTask(t))));
+  const byTag = groupTasksByTag(plainSort
+    ? orderPlainLeaves(state, index, plainSort, (t) => t.status === 'active' && (!matchesTask || matchesTask(t)))
+    : index.liveTasks.filter((t) => t.status === 'active' && (!matchesTask || matchesTask(t))));
   const tags = listActiveTags(state.tags);
   const groups: ProjectedTagGroup[] = [];
 
   const buildGroupRows = (matched: Task[], keyPrefix: string): ProjectedRow[] => {
+    if (plainSort) {
+      return matched.map((task) => makePlainTaskRow(state, index, task, keyPrefix, plainSort, todayYmd, nowLocalIso));
+    }
     const sortField = state.viewConfig.defaultSort;
     return projectMappedRows(state, index, sortUndoneSiblings(matched, sortField, state.tasks, index), {
       keyPrefix, sortField, expandedIds, expandedDoneGroupKeys, showCompleted, todayYmd, nowLocalIso,

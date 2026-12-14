@@ -370,7 +370,7 @@ function sanitizeSectionSource(raw: unknown): SectionSource {
   return { kind: 'all-active' };
 }
 
-function sanitizeFilter(raw: unknown): TaskFilterSpec {
+export function sanitizeFilter(raw: unknown): TaskFilterSpec {
   if (!isPlainObject(raw)) return {};
   const filter: TaskFilterSpec = {};
   if (typeof raw.query === 'string') filter.query = raw.query;
@@ -1030,46 +1030,53 @@ export function resolveEffectiveRowDisplay(
   };
 }
 
+const IMPORTANT = ['urgent', 'high'] as const;
+const OTHER_PRIORITIES = ['medium', 'low', 'none'] as const;
+const EISENHOWER_QUADRANTS = [
+  { title: '重要且紧急 · 马上做', priorities: IMPORTANT, dueState: 'due-soon', sort: 'due' },
+  { title: '重要不紧急 · 排期做', priorities: IMPORTANT, dueState: 'later-or-none', sort: 'due' },
+  { title: '紧急不重要 · 尽快处理', priorities: OTHER_PRIORITIES, dueState: 'due-soon', sort: 'due' },
+  { title: '不重要不紧急 · 有空再看', priorities: OTHER_PRIORITIES, dueState: 'later-or-none', sort: 'priority' },
+] as const;
+
 /** Builds four non-overlapping Eisenhower matrix sections (importance x urgency within 7 days). */
 export function createEisenhowerSections(
   source: SectionSource,
   nextId: () => string,
 ): PageSectionConfig[] {
-  const cloneSource = (): SectionSource => ({ ...source });
-  return [
-    {
-      id: nextId(),
-      title: '重要且紧急 · 马上做',
-      source: cloneSource(),
-      filter: { priorities: ['urgent', 'high'], dueState: 'due-soon', leavesOnly: true },
-      presentation: 'list',
-      sort: 'due',
-    },
-    {
-      id: nextId(),
-      title: '重要不紧急 · 排期做',
-      source: cloneSource(),
-      filter: { priorities: ['urgent', 'high'], dueState: 'later-or-none', leavesOnly: true },
-      presentation: 'list',
-      sort: 'due',
-    },
-    {
-      id: nextId(),
-      title: '紧急不重要 · 尽快处理',
-      source: cloneSource(),
-      filter: { priorities: ['medium', 'low', 'none'], dueState: 'due-soon', leavesOnly: true },
-      presentation: 'list',
-      sort: 'due',
-    },
-    {
-      id: nextId(),
-      title: '不重要不紧急 · 有空再看',
-      source: cloneSource(),
-      filter: { priorities: ['medium', 'low', 'none'], dueState: 'later-or-none', leavesOnly: true },
-      presentation: 'list',
-      sort: 'priority',
-    },
-  ];
+  return EISENHOWER_QUADRANTS.map(({ title, priorities, dueState, sort }) => ({
+    id: nextId(),
+    title,
+    source: { ...source },
+    filter: { priorities: [...priorities], dueState },
+    presentation: 'list',
+    sort,
+  }));
+}
+
+/** Recognize standard matrices for rule hints and an explicit mode switch, never migration. */
+export function eisenhowerMode(sections: readonly PageSectionConfig[]): 'all' | 'leaves' | null {
+  if (sections.length !== EISENHOWER_QUADRANTS.length) return null;
+  const first = sections[0]!;
+  const scope = first.source;
+  if (scope.kind !== 'all-active' && !(scope.kind === 'parent' && scope.parentId.trim())) return null;
+  const leaves = first.filter.leavesOnly === true;
+  const seen = new Set<number>();
+  for (const { presentation, source, filter } of sections) {
+    if (presentation !== 'list' || source.kind !== scope.kind ||
+        (scope.kind === 'parent' && (source.kind !== 'parent' || source.parentId !== scope.parentId))) return null;
+    if ((filter.leavesOnly === true) !== leaves || filter.query?.trim() || filter.statuses?.length ||
+        filter.tagIds?.length || filter.focusedOnly || filter.pinnedOnly ||
+        (filter.dateState && filter.dateState !== 'any')) return null;
+
+    const priorities = filter.priorities;
+    if (!priorities) return null;
+    const index = EISENHOWER_QUADRANTS.findIndex((q) => q.dueState === filter.dueState &&
+      q.priorities.length === priorities.length && q.priorities.every((p) => priorities.includes(p)));
+    if (index < 0 || seen.has(index)) return null;
+    seen.add(index);
+  }
+  return leaves ? 'leaves' : 'all';
 }
 
 export const CUSTOM_PAGE_TEMPLATES: readonly CustomPageTemplateMeta[] = [
@@ -1085,11 +1092,11 @@ export const CUSTOM_PAGE_TEMPLATES: readonly CustomPageTemplateMeta[] = [
   {
     id: 'eisenhower',
     title: '重要紧急四象限',
-    description: '按优先级和 7 天内截止日期，把待办自动分成四个象限',
+    description: '父子项分别按有效优先级和截止日期归类。逾期、今天及后 6 天算紧急，未设截止时默认沿用计划日期。',
     icon: 'dashboard',
     layout: 'grid-2',
     supportsSource: true,
-    previewSections: ['重要且紧急 · 马上做', '重要不紧急 · 排期做', '紧急不重要 · 尽快处理', '不重要不紧急 · 有空再看'],
+    previewSections: EISENHOWER_QUADRANTS.map((q) => q.title),
   },
   {
     id: 'weekly-sprint',

@@ -12,6 +12,7 @@ import {
   projectCalendar,
   projectFilteredTasks,
   projectFocusRows,
+  projectPlainRows,
   projectTagGroups,
   projectTrashItems,
   projectTreeRows,
@@ -231,6 +232,85 @@ describe('projection scope, identity and expansion', () => {
     expect(taskIds(rows).slice(0, 3)).toEqual([sourceOnly, unscheduled, match]);
   });
 
+  it('keeps plain leaves inside the selected subtree and intersects tag, section and display filters', () => {
+    const { state, nested, match, missingTag, work, action, sourceOnly, unscheduled } = makeFixture();
+    state.tasks[nested]!.status = 'done';
+    state.tasks[sourceOnly]!.nonCompletable = true;
+    const options = { ...sortedOptions, index: buildTreeIndex(state.tasks), keyPrefix: 'p:', filter: {} };
+    const source = { kind: 'parent' as const, parentId: match };
+    const result = projectPlainRows(state, { ...options, source });
+    expect(result.totalMatched).toBe(1);
+    expect(result.rows).toMatchObject([{
+      rowKey: `p:${missingTag}`, depth: 0, hasChildren: false, isExpanded: false,
+      plainSource: '工作清单 / 折叠的子清单 / 提交材料',
+    }]);
+    expect(projectPlainRows(state, { ...options, source, matchesTask: (t) => t.id !== missingTag }).rows).toEqual([]);
+    expect(taskIds(projectPlainRows(state, { ...options, source: { kind: 'all-active' } }).rows)).not.toContain(sourceOnly);
+    const section = projectPlainRows(state, {
+      ...options, source: { kind: 'tag', tagId: work }, filter: { tagIds: [action], priorities: ['high'] },
+      matchesTask: (t) => t.dueAt === null || t.dueAt === CLOCK.todayYmd,
+    });
+    expect(taskIds(section.rows)).toEqual([unscheduled]);
+    expect(projectPlainRows(state, { ...options, source: { kind: 'parent', parentId: 'gone' } }))
+      .toEqual({ missingSource: true, rows: [], totalMatched: 0 });
+    expect(projectPlainRows(state, { ...options, source: { kind: 'tag', tagId: 'gone' } }).missingSource).toBe(true);
+  });
+
+  it('distinguishes inbox and active roots, hidden closed children, deleted children and explicit statuses', () => {
+    const { state, match, missingTag, inbox, unscheduled } = makeFixture();
+    state.tasks[unscheduled]!.parentId = null;
+    state.tasks[missingTag]!.status = 'abandoned';
+    const options = { ...sortedOptions, index: buildTreeIndex(state.tasks), filter: {}, keyPrefix: 's:' };
+    const search = projectPlainRows(state, options).rows;
+    expect(search.find((r) => r.task.id === inbox)?.plainSource).toBe('收集箱');
+    expect(search.find((r) => r.task.id === unscheduled)?.plainSource).toBe('待办');
+    expect(taskIds(search)).not.toContain(match);
+    expect(taskIds(search)).not.toContain(missingTag);
+    const filter = { statuses: ['abandoned'] } satisfies TaskFilterSpec;
+    expect(taskIds(projectPlainRows(state, { ...options, filter }).rows)).toEqual([missingTag]);
+    expect(taskIds(projectPlainRows(state, { ...options, filter, source: { kind: 'all-active' } }).rows)).toEqual([missingTag]);
+    state.tasks[match]!.parentId = inbox;
+    state.tasks[match]!.status = 'inbox';
+    const moved = { ...options, index: buildTreeIndex(state.tasks), showCompleted: true };
+    expect(taskIds(projectPlainRows(state, { ...moved, source: { kind: 'inbox' } }).rows)).toEqual([missingTag]);
+    expect(taskIds(projectPlainRows(state, { ...moved, source: { kind: 'all-active' } }).rows)).not.toContain(missingTag);
+    state.tasks[missingTag]!.deletedAt = NOW;
+    expect(taskIds(projectPlainRows(state, { ...options, index: buildTreeIndex(state.tasks), source: { kind: 'focus' } }).rows))
+      .toEqual([match]);
+  });
+
+  it('uses local pins in manual DFS and stable global priority and due order, including direct tag hits', () => {
+    const { state, root, nested, match, missingTag, sourceOnly, unscheduled, work, action } = makeFixture();
+    const a = state.tasks[missingTag]!;
+    const b = state.tasks[sourceOnly]!;
+    const c = state.tasks[unscheduled]!;
+    const closed = Object.values(state.tasks).find((t) => t.title === '已逾期')!;
+    closed.status = 'done';
+    Object.assign(a, { tagIds: [action, work], order: 1 });
+    Object.assign(b, { isPinned: true, priority: 'none', dueAt: null });
+    Object.assign(c, { parentId: null, order: 0, priority: 'high', scheduledAt: CLOCK.todayYmd, clearDue: false });
+    Object.assign(state.tasks[root]!, { order: 9, isPinned: true });
+    state.tasks[nested]!.childSortOverride = 'due';
+    const early = Object.values(state.tasks).find((t) => t.title === '低优先级')!;
+    Object.assign(early, { parentId: null, order: 1, dueAt: '2026-12-09', tagIds: [] });
+    const matchesTask = (t: Task) => [match, a.id, b.id, c.id, closed.id, early.id].includes(t.id);
+    const index = buildTreeIndex(state.tasks);
+    const options = { ...sortedOptions, index, matchesTask, filter: {}, keyPrefix: 'p:', showCompleted: true };
+    expect(taskIds(projectPlainRows(state, options).rows)).toEqual([b.id, a.id, c.id, early.id, closed.id]);
+    for (const sortField of ['priority', 'due'] as const) {
+      const expected = sortField === 'priority' ? [a.id, c.id, early.id] : [early.id, a.id, c.id];
+      expect(taskIds(projectPlainRows(state, { ...options, sortField }).rows)).toEqual([...expected, b.id, closed.id]);
+      const groups = projectTagGroups(state, new Set([`tag:${work}:${match}`]), new Set(), true,
+        CLOCK.todayYmd, CLOCK.nowLocalIso, index, matchesTask, sortField);
+      const group = groups.find((g) => g.tag?.id === work)!;
+      expect(group.directCount).toBe(3);
+      expect(taskIds(group.rows)).toEqual([a.id, c.id, b.id]);
+      expect(group.rows[0]).toMatchObject({ rowKey: `tag:${work}:${a.id}`, plainSource: '工作清单 / 折叠的子清单 / 提交材料' });
+      expect(taskIds(groups.find((g) => g.tag?.id === action)!.rows)).toEqual([a.id, c.id]);
+      expect(taskIds(groups.find((g) => g.tag === null)!.rows)).toEqual([early.id]);
+    }
+  });
+
   it('projects deeply nested closed parents, leaf filters and trash without recursive descent', () => {
     const state = createEmptyState();
     const seed = makeFixture().state;
@@ -253,6 +333,12 @@ describe('projection scope, identity and expansion', () => {
     });
     expect(taskIds(result.rows)).toEqual([leafId]);
     expect(result.rows[0]?.kind === 'task' && result.rows[0].breadcrumb.length).toBe(depth - 1);
+    const plain = projectPlainRows(state, {
+      ...sortedOptions, index: buildTreeIndex(state.tasks, 8), filter: {}, keyPrefix: 'plain:',
+    });
+    expect(taskIds(plain.rows)).toEqual([leafId]);
+    expect(plain.rows[0]!.plainSource).toBe(`… / ${Array(8).fill(base.title).join(' / ')}`);
+    expect(plain.rows[0]!.breadcrumb.at(-1)?.id).toBe(String(depth - 2));
     const compact = projectFilteredTasks(state, {
       ...sortedOptions, index: buildTreeIndex(state.tasks, 8), filter: {}, keyPrefix: 'compact:',
     });

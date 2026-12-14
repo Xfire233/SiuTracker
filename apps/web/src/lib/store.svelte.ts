@@ -53,6 +53,7 @@ import {
   parseSnapshotToState,
   projectFocusRows,
   projectInboxQueue,
+  projectPlainRows,
   projectTagGroups,
   projectTrashItems,
   projectTreeRows,
@@ -118,7 +119,7 @@ import { AndroidController } from './androidController.svelte';
 import { formatShortDate } from './dateFormat';
 import {
   dexieStorage, loadLocalUiPrefs, loadReminderActionIds, saveLocalUiPrefs,
-  StaleSnapshotError, type SyncLocalStore, type LocalUiPrefs,
+  StaleSnapshotError, type SyncLocalStore, type LocalUiPrefs, type PlainListPrefs,
 } from './db';
 import { loadIcsOverlayRaw, removeIcsOverlayRaw, saveIcsOverlayRaw } from './icsOverlayCache';
 import { SORT_LABELS } from './priorityMeta';
@@ -206,8 +207,10 @@ class AppStore {
   calendarMode = $state<CalendarMode>('month');
   calendarAnchorYmd = $state(formatLocalYmd(new Date()));
   calendarSidebarOpen = $state(false);
-  taskDisplayFilter = $state<TaskFilterSpec>({});
+  private regularFilter = $state<TaskFilterSpec>({});
+  private plainLists = $state.raw<LocalUiPrefs['plainLists']>({});
   searchFilter = $state<TaskFilterSpec>({});
+  searchPlainSort = $state<SortField>('manual');
 
   expandedIds = new SvelteSet<string>();
   expandedDoneGroupKeys = new SvelteSet<string>();
@@ -235,6 +238,7 @@ class AppStore {
   batchPriorityMenu = $state<{ anchor: HTMLElement; nonce: number } | null>(null);
   onboardingOpen = $state(false);
   editingCustomPageId = $state<string | null>(null);
+  customPageBack: (() => void) | null = null;
   syncingIcsIds = $state<Record<string, boolean>>({});
   icsOverlayVersion = $state(0);
   settingsFocusSection = $state<'ics-subscriptions' | 'backup' | null>(null);
@@ -357,14 +361,30 @@ class AppStore {
   counts = $derived(countTasksByStatus(this.taskRecords));
   tags = $derived(listActiveTags(this.state.tags));
 
-  taskDisplayFilterCount = $derived(
-    (this.taskDisplayFilter.tagIds?.length ?? 0) +
-    (this.taskDisplayFilter.priorities?.length ?? 0) +
-    (this.taskDisplayFilter.dueState && this.taskDisplayFilter.dueState !== 'any' ? 1 : 0),
-  );
+  // Pinned and drilled-down entries for the same list share one local preference.
+  plainListKey = $derived.by(() => {
+    if (this.zoomTask) return `task:${this.zoomTask.id}`;
+    if (this.activePinnedTag) return `tag:${this.activePinnedTag.id}`;
+    if (this.builtinRoute === 'tasks' || this.builtinRoute === 'tags' ||
+        (this.builtinRoute === 'inbox' && this.inboxMode === 'list')) return this.builtinRoute;
+    return null;
+  });
+
+  plainFor(key: string | null): PlainListPrefs | undefined {
+    const prefs = key ? this.plainLists[key] : undefined;
+    return prefs?.enabled ? prefs : undefined;
+  }
+
+  plainList = $derived(this.plainFor(this.plainListKey));
+  taskDisplayFilter = $derived(this.plainList?.filter ?? this.regularFilter);
+
+  displayFilterCount(filter: TaskFilterSpec): number {
+    return (filter.tagIds?.length ?? 0) + (filter.priorities?.length ?? 0) +
+      (filter.dueState && filter.dueState !== 'any' ? 1 : 0);
+  }
 
   taskDisplayMatches = $derived.by(() => {
-    if (this.taskDisplayFilterCount === 0) return undefined;
+    if (!this.displayFilterCount(this.taskDisplayFilter)) return undefined;
     const filter = this.taskDisplayFilter;
     const state = this.state;
     const todayYmd = this.todayYmd;
@@ -373,10 +393,46 @@ class AppStore {
   });
 
   setTaskDisplayFilter(filter: TaskFilterSpec): void {
-    this.taskDisplayFilter = filter;
+    if (this.plainList && this.plainListKey) {
+      this.updatePlainList(this.plainListKey, { filter });
+      return;
+    }
+    this.regularFilter = filter;
+    this.clearListSelection();
+  }
+
+  private clearListSelection(): void {
     this.activeSwipeRowKey = null;
-    this.outlineMode = false;
+    this.toggleOutlineMode(false);
     if (this.selectionMode) this.clearSelection();
+  }
+
+  updatePlainList(key: string, change: Partial<PlainListPrefs>): void {
+    const prev = this.plainLists[key] ?? { enabled: false, sort: 'manual', showCompleted: false, filter: {} };
+    this.plainLists = { ...this.plainLists, [key]: { ...prev, ...change } };
+    if (change.enabled !== undefined) {
+      this.closeOpenFilter?.();
+      this.addingChildTarget = null;
+      this.editingRowKey = null;
+      this.endDrag();
+    }
+    this.clearListSelection();
+    this.persistUi();
+  }
+
+  private prunePlainTags(): void {
+    let next: LocalUiPrefs['plainLists'] | undefined;
+    for (const [key, prefs] of Object.entries(this.plainLists)) {
+      const ids = prefs.filter.tagIds;
+      if (!ids?.some((id) => this.state.tags[id]?.deletedAt !== null)) continue;
+      next ??= { ...this.plainLists };
+      const tagIds = ids.filter((id) => this.state.tags[id]?.deletedAt === null);
+      next[key] = { ...prefs, filter: { ...prefs.filter, tagIds } };
+    }
+    if (next) {
+      this.plainLists = next;
+      this.persistUi();
+    }
   }
 
   builtinRoute = $derived<BuiltinViewId | null>(
@@ -440,7 +496,7 @@ class AppStore {
   selectionMode = $derived(this.selectedTaskIds.size > 0);
 
   focusRows = $derived(
-    this.builtinRoute === 'tasks' && this.zoomTask === null
+    this.builtinRoute === 'tasks' && this.zoomTask === null && !this.plainList
       ? projectFocusRows(
           this.state,
           this.expandedIds,
@@ -456,8 +512,21 @@ class AppStore {
   focusRoots = $derived(this.focusRows.filter((row) => row.kind === 'task' && row.depth === 0));
   carriedFocusCount = $derived(this.focusRoots.filter((row) => row.kind === 'task' && row.isCarriedFocus).length);
 
+  plainRows = $derived.by(() => {
+    const prefs = this.plainList;
+    if (!prefs || !this.plainListKey || this.plainListKey === 'tags') return undefined;
+    const source: SectionSource = this.zoomTask ? { kind: 'parent', parentId: this.zoomTask.id }
+      : this.activePinnedTag ? { kind: 'tag', tagId: this.activePinnedTag.id }
+      : { kind: this.builtinRoute === 'inbox' ? 'inbox' : 'all-active' };
+    return projectPlainRows(this.state, {
+      source, index: this.treeIndex, filter: prefs.filter, sortField: prefs.sort,
+      showCompleted: prefs.showCompleted, todayYmd: this.todayYmd, nowLocalIso: this.nowLocalIso,
+      keyPrefix: `plain:${this.plainListKey}:`,
+    }).rows;
+  });
+
   mainRows = $derived(
-    projectTreeRows(this.state, {
+    this.plainRows ?? projectTreeRows(this.state, {
       index: this.treeIndex,
       scope: this.zoomTask && isInInboxScope(this.state.tasks, this.zoomTask.id) ? 'inbox' : 'active',
       rootId: this.zoomTask?.id ?? null,
@@ -471,7 +540,7 @@ class AppStore {
   );
 
   inboxRows = $derived(
-    projectTreeRows(this.state, {
+    this.plainRows ?? projectTreeRows(this.state, {
       index: this.treeIndex,
       scope: 'inbox',
       expandedIds: this.expandedIds,
@@ -504,6 +573,7 @@ class AppStore {
           this.nowLocalIso,
           this.treeIndex,
           this.taskDisplayMatches,
+          this.plainList?.sort,
         )
       : [],
   );
@@ -565,6 +635,8 @@ class AppStore {
     for (const key of ui.expandedDoneGroupKeys) this.expandedDoneGroupKeys.add(key);
     this.localThemeOverride = ui.localThemeOverride;
     this.notificationsEnabled = ui.notificationsEnabled;
+    this.plainLists = ui.plainLists;
+    this.prunePlainTags();
     this.notificationPermission = getNotificationPermission();
   }
 
@@ -821,7 +893,8 @@ class AppStore {
       return true;
     }
     if (this.editingCustomPageId) {
-      this.editingCustomPageId = null;
+      if (this.customPageBack) this.customPageBack();
+      else this.editingCustomPageId = null;
       return true;
     }
     if (this.navEditorOpen) {
@@ -954,6 +1027,7 @@ class AppStore {
     void saveLocalUiPrefs({
       expandedIds: [...this.expandedIds],
       expandedDoneGroupKeys: [...this.expandedDoneGroupKeys],
+      plainLists: this.plainLists,
       localThemeOverride: this.localThemeOverride,
       notificationsEnabled: this.notificationsEnabled,
     }).catch(() => M3eSnackbar.open('未能保存本机显示偏好。', { duration: 3000 }));
@@ -988,7 +1062,8 @@ class AppStore {
     if (this.detailTaskId && !this.getTaskById(this.detailTaskId)) this.detailTaskId = null;
     if (this.addingChildTarget && !this.getTaskById(this.addingChildTarget.parentId)) this.addingChildTarget = null;
     if (prev.tags !== next.tags) {
-      for (const filter of [this.taskDisplayFilter, this.searchFilter]) {
+      this.prunePlainTags();
+      for (const filter of [this.regularFilter, this.searchFilter]) {
         if (filter.tagIds?.some((id) => next.tags[id]?.deletedAt !== null)) {
           filter.tagIds = filter.tagIds.filter((id) => next.tags[id]?.deletedAt === null);
         }
@@ -1190,6 +1265,7 @@ class AppStore {
   }
 
   toggleOutlineMode(force?: boolean): void {
+    if (this.plainList && force !== false) return;
     this.outlineMode = force ?? !this.outlineMode;
     if (this.outlineMode && !this.activeRowKey) {
       const first = this.visibleOutlineRows.find((r) => r.kind === 'task');
@@ -1349,6 +1425,7 @@ class AppStore {
           createDefaults, fuzzyTimes, trashRetentionDays,
         });
         this.localThemeOverride = null;
+        this.plainLists = {};
         this.persistUi();
         this.persistentMenuOpen = false;
         M3eSnackbar.open('已恢复默认布局。', { duration: 2400 });
@@ -1557,14 +1634,21 @@ class AppStore {
   }
 
   updateCustomPage(pageId: string, updater: (page: CustomPageConfig) => CustomPageConfig): void {
+    const config = this.state.viewConfig;
+    const original = config.customPages.find((p) => p.id === pageId);
+    if (!original) return;
+    const page = updater(original);
+    // Keep the generated entry in sync without overwriting user-defined aliases.
+    const relabel = (entry: NavEntryRef) => entry.kind === 'custom-page' &&
+      entry.pageId === pageId && entry.label === original.title ? { ...entry, label: page.title } : entry;
     this.setViewConfig({
-      ...this.state.viewConfig,
-      customPages: this.state.viewConfig.customPages.map((p) => (p.id === pageId ? updater(p) : p)),
+      ...config,
+      customPages: config.customPages.map((p) => (p.id === pageId ? page : p)),
+      ...(page.title !== original.title ? {
+        nav: { mobile: config.nav.mobile.map(relabel), desktop: config.nav.desktop.map(relabel) },
+        menu: config.menu.map((group) => ({ ...group, items: group.items.map(relabel) })),
+      } : {}),
     });
-  }
-
-  addSectionToPage(pageId: string, section: PageSectionConfig): void {
-    this.updateCustomPage(pageId, (p) => ({ ...p, sections: [...p.sections, section] }));
   }
 
   deleteCustomPage(pageId: string): void {
@@ -2263,8 +2347,10 @@ class AppStore {
     this.undoStack = [];
     this.restoreEpoch += 1;
     this.resetListInteraction();
-    this.taskDisplayFilter = {};
+    this.regularFilter = {};
+    this.plainLists = {};
     this.searchFilter = {};
+    this.searchPlainSort = 'manual';
     this.boardParentId = null;
     this.boardTagFilter = [];
     this.expandedIds.clear();

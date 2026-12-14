@@ -3,6 +3,7 @@
     PRIORITY_ORDER,
     hasTaskFilter,
     projectFilteredTasks,
+    projectPlainRows,
     type DateFilterState,
     type DueFilterState,
     type EffectivePriority,
@@ -37,8 +38,8 @@
     { value: 'no-date', label: '无日期' },
   ];
 
-  let result = $derived(
-    projectFilteredTasks(store.state, {
+  let result = $derived.by(() => {
+    const options = {
       index: store.treeIndex,
       filter: store.searchFilter,
       sortField: store.viewConfig.defaultSort,
@@ -48,8 +49,11 @@
       todayYmd: store.todayYmd,
       nowLocalIso: store.nowLocalIso,
       keyPrefix: 'search:',
-    }),
-  );
+    };
+    return store.searchFilter.leavesOnly
+      ? projectPlainRows(store.state, { ...options, sortField: store.searchPlainSort })
+      : projectFilteredTasks(store.state, options);
+  });
 
   let hasFilter = $derived(hasTaskFilter(store.searchFilter));
 
@@ -138,11 +142,22 @@
       <m3e-filter-chip
         value="leaves"
         selected={Boolean(store.searchFilter.leavesOnly)}
-        onclick={() => (store.searchFilter = { ...store.searchFilter, leavesOnly: !store.searchFilter.leavesOnly })}
+        onclick={() => {
+          store.clearSelection();
+          store.activeSwipeRowKey = null;
+          store.searchFilter = { ...store.searchFilter, leavesOnly: !store.searchFilter.leavesOnly };
+        }}
       >
-        仅末级待办
+        平铺 · 仅末级待办
       </m3e-filter-chip>
     </m3e-filter-chip-set>
+    {#if store.searchFilter.leavesOnly}
+      <select class="native-input compact-select" aria-label="搜索平铺排序" bind:value={store.searchPlainSort}>
+        <option value="manual">清单顺序</option>
+        <option value="priority">优先级</option>
+        <option value="due">截止日期</option>
+      </select>
+    {/if}
   </div>
 
   {#if store.tags.length > 0}
